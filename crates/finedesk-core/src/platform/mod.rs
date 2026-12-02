@@ -1,0 +1,139 @@
+#[cfg(windows)]
+pub mod windows;
+
+use crate::model::{
+    DisplayModeInfo, GpuAdapterInfo, ProxyAuditStatus, RdpAuditStatus, SunshineServiceStatus,
+};
+
+pub const RECOMMENDED_CLASH_SNIPPET: &str = r#"# FineDesk 推荐 Clash / Mihomo TUN 避让覆写片段
+dns:
+  fake-ip-filter:
+    - "+.tailscale.com"
+    - "+.tailscale.io"
+
+tun:
+  route-exclude-address:
+    - 100.64.0.0/10
+
+rules:
+  - PROCESS-NAME,tailscaled.exe,DIRECT
+  - PROCESS-NAME,tailscale.exe,DIRECT
+  - PROCESS-NAME,sunshine.exe,DIRECT
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamHotkey {
+    SwitchMonitor1,
+    SwitchMonitor2,
+    ToggleStatsOverlay,
+    QuitStream,
+}
+
+pub fn probe_gpus() -> Vec<GpuAdapterInfo> {
+    #[cfg(windows)]
+    {
+        windows::gpu::probe_gpus()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn probe_displays() -> Vec<DisplayModeInfo> {
+    #[cfg(windows)]
+    {
+        windows::display::probe_displays()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub async fn probe_sunshine_service() -> SunshineServiceStatus {
+    #[cfg(windows)]
+    {
+        windows::service::probe_sunshine_service().await
+    }
+    #[cfg(not(windows))]
+    {
+        SunshineServiceStatus {
+            installed: false,
+            service_running: false,
+            service_binary_path: None,
+            real_config_path: None,
+            config_exists: false,
+            ports_open: vec![],
+            all_required_ports_open: false,
+        }
+    }
+}
+
+pub fn probe_proxy_environment() -> ProxyAuditStatus {
+    #[cfg(windows)]
+    {
+        windows::proxy::probe_proxy_environment()
+    }
+    #[cfg(not(windows))]
+    {
+        ProxyAuditStatus {
+            proxy_process_detected: vec![],
+            tailscale_dns_ip: None,
+            fake_ip_hijack_detected: false,
+            recommended_rules_snippet: RECOMMENDED_CLASH_SNIPPET.to_string(),
+        }
+    }
+}
+
+pub fn probe_rdp_status() -> RdpAuditStatus {
+    #[cfg(windows)]
+    {
+        windows::firewall::probe_rdp_status()
+    }
+    #[cfg(not(windows))]
+    {
+        RdpAuditStatus {
+            enabled_in_registry: false,
+            port_3389_listening: false,
+            scoped_firewall_rule_present: false,
+            reboot_hint_needed: false,
+        }
+    }
+}
+
+pub fn configure_overlay_window_native(hwnd_raw: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::configure_overlay_hwnd(hwnd_raw)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        Ok(())
+    }
+}
+
+pub fn get_cursor_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::get_cursor_pos()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::send_stream_hotkey(hotkey)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hotkey;
+        Err("Hotkey injection is not yet implemented on this OS".to_string())
+    }
+}

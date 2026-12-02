@@ -1,0 +1,57 @@
+use tauri::{AppHandle, Manager};
+
+use finedesk_core::platform::{self, StreamHotkey};
+
+use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window};
+use crate::state::{ActiveOverlaySession, AppState};
+
+#[tauri::command]
+pub async fn trigger_overlay_hotkey(
+    app: AppHandle,
+    hotkey: StreamHotkey,
+) -> Result<(), String> {
+    let is_preview = {
+        let state = app.state::<AppState>();
+        state
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.is_preview_mode))
+            .unwrap_or(true)
+    };
+
+    if hotkey == StreamHotkey::QuitStream {
+        if !is_preview {
+            let _ = platform::send_stream_hotkey(StreamHotkey::QuitStream);
+        }
+        destroy_overlay_window(&app)?;
+        return Ok(());
+    }
+
+    if is_preview {
+        return Ok(());
+    }
+
+    platform::send_stream_hotkey(hotkey)
+}
+
+#[tauri::command]
+pub async fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(), String> {
+    if let Some(ov) = app.get_webview_window(OVERLAY_LABEL) {
+        ov.set_ignore_cursor_events(ignore)
+            .map_err(|e| format!("设置悬浮条穿透失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_overlay_session_state(
+    app: AppHandle,
+) -> Result<ActiveOverlaySession, String> {
+    let state = app.state::<AppState>();
+    let guard = state
+        .active_session
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?;
+    Ok(guard.clone().unwrap_or_default())
+}

@@ -1,0 +1,34 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Build & Dependencies
+node_modules/
+dist/
+build/
+out/
+target/
+bin/
+obj/
+*.tsbuildinfo
+*.exe
+*.msi
+*.dll
+*.zip
+*.7z
+*.pdb
+
+# Logs & Runtime Configs / Secrets
+*.log
+*.bak
+*.tmp
+*authkey*
+*tskey*
+*.env
+.env.*
+sunshine_state.json
+credentials/
+installers/

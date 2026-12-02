@@ -1,0 +1,165 @@
+export type CheckSeverity = "pass" | "warn" | "fail";
+export type GpuVendor = "nvidia" | "intel" | "amd" | "microsoft_basic" | "unknown";
+export type VideoCodec = "h264" | "hevc" | "av1";
+export type WindowMode = "fullscreen" | "borderless_fullscreen" | "windowed";
+export type StreamHotkey =
+  | "switch_monitor1"
+  | "switch_monitor2"
+  | "toggle_stats_overlay"
+  | "quit_stream";
+
+export interface GpuAdapterInfo {
+  name: string;
+  vendor: GpuVendor;
+  vendor_id: number;
+  device_id: number;
+  dedicated_vram_mb: number;
+  supports_nvenc: boolean;
+  supports_hevc_444_decode: boolean;
+  supports_av1_decode: boolean;
+  capability_note: string;
+}
+
+export interface DisplayModeInfo {
+  device_name: string;
+  friendly_name: string;
+  is_primary: boolean;
+  current_width: number;
+  current_height: number;
+  current_refresh_hz: number;
+  max_refresh_hz: number;
+  max_refresh_at_1080p_hz: number | null;
+  suspected_virtual_display: boolean;
+}
+
+export interface SunshineServiceStatus {
+  installed: boolean;
+  service_running: boolean;
+  service_binary_path: string | null;
+  real_config_path: string | null;
+  config_exists: boolean;
+  ports_open: number[];
+  all_required_ports_open: boolean;
+}
+
+export interface ProxyAuditStatus {
+  proxy_process_detected: string[];
+  tailscale_dns_ip: string | null;
+  fake_ip_hijack_detected: boolean;
+  recommended_rules_snippet: string;
+}
+
+export interface RdpAuditStatus {
+  enabled_in_registry: boolean;
+  port_3389_listening: boolean;
+  scoped_firewall_rule_present: boolean;
+  reboot_hint_needed: boolean;
+}
+
+export interface TailscalePeerSummary {
+  host_name: string;
+  dns_name: string;
+  ipv4: string | null;
+  online: boolean;
+  connection_kind: string;
+  relay_code: string | null;
+  key_expiry: string | null;
+}
+
+export interface TailscaleStatus {
+  installed: boolean;
+  backend_state: string;
+  self_ipv4: string | null;
+  self_hostname: string | null;
+  key_expiry: string | null;
+  peers: TailscalePeerSummary[];
+}
+
+export interface HostHardwareProfile {
+  os_arch: string;
+  hostname: string;
+  gpus: GpuAdapterInfo[];
+  displays: DisplayModeInfo[];
+  primary_max_refresh_hz: number;
+  sunshine: SunshineServiceStatus;
+  proxy: ProxyAuditStatus;
+  rdp: RdpAuditStatus;
+  tailscale: TailscaleStatus;
+}
+
+export interface PreflightItem {
+  id: string;
+  title: string;
+  severity: CheckSeverity;
+  summary: string;
+  detail: string;
+  remediation: string | null;
+}
+
+export interface PreflightReport {
+  generated_at: string;
+  items: PreflightItem[];
+  profile: HostHardwareProfile;
+  recommended_client_fps: number;
+  recommended_codec: string;
+  ready_for_host_mode: boolean;
+}
+
+export interface DeviceCard {
+  id: string;
+  name: string;
+  tailscale_ip: string;
+  app_name: string;
+  host_max_refresh_hz: number;
+  preferred_width: number;
+  preferred_height: number;
+  target_fps: number;
+  bitrate_kbps: number;
+  yuv444: boolean;
+  rdp_fallback_enabled: boolean;
+}
+
+export interface StreamLaunchConfig {
+  host: string;
+  app: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+  video_codec: VideoCodec;
+  yuv444: boolean;
+  force_hardware_decode: boolean;
+  window_mode: WindowMode;
+  game_opts: boolean;
+  absolute_mouse: boolean;
+  capture_sys_keys_fullscreen: boolean;
+  vsync: boolean;
+  frame_pacing: boolean;
+  adjustments_notes: string[];
+}
+
+export interface SunshineDiffPreview {
+  target_path: string;
+  merged_content: string;
+  diff_lines: string[];
+}
+
+export interface PortableClientBundle {
+  schema_version: number;
+  exported_at: string;
+  device: DeviceCard;
+  stream_config: StreamLaunchConfig;
+  tailscale_auth_key: string | null;
+  security_warning: string;
+}
+
+export interface ActiveOverlaySession {
+  host_name: string;
+  host_ip: string;
+  connection_kind: string;
+  latency_ms: number | null;
+  resolution_label: string;
+  fps: number;
+  bitrate_mbps: number;
+  is_preview_mode: boolean;
+}

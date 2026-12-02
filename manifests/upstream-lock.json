@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "verified_at": "2026-12-02",
+  "components": {
+    "sunshine_windows_amd64": {
+      "name": "Sunshine",
+      "version": "v2026.914.233613",
+      "license": "GPL-3.0",
+      "filename": "Sunshine-Windows-AMD64-installer.msi",
+      "size_bytes": 33710080,
+      "sha256": "1d7fed8beecd5889dc7ff14cf9f42d6d38f37c3066c13c6c2a5f4e91847e0ccf",
+      "url": "https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi",
+      "source_repo": "https://github.com/SunshineStream/Sunshine"
+    },
+    "moonlight_portable_windows_x64": {
+      "name": "Moonlight Qt Portable",
+      "version": "v6.2.0",
+      "license": "GPL-3.0",
+      "filename": "MoonlightPortable-x64-6.2.0.zip",
+      "size_bytes": 37242232,
+      "sha256": "6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf",
+      "url": "https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip",
+      "source_repo": "https://github.com/moonlight-stream/moonlight-qt"
+    },
+    "tailscale_windows_amd64": {
+      "name": "Tailscale Windows MSI",
+      "version": "1.104.7",
+      "license": "BSD-3-Clause",
+      "filename": "tailscale-setup-1.104.7-amd64.msi",
+      "size_bytes": null,
+      "sha256": null,
+      "signature_policy": "authenticode_tailscale_inc",
+      "url": "https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi",
+      "source_repo": "https://github.com/tailscale/tailscale"
+    }
+  }
+}

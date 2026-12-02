@@ -1,0 +1,25 @@
+[package]
+name = "finedesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "finedesk_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[features]
+# Required by Tauri v2 production builds to embed `dist/` instead of connecting to `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+finedesk-core = { path = "../crates/finedesk-core" }
+tauri = { version = "2.13.0", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
