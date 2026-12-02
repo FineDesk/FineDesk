@@ -2,17 +2,19 @@ use std::ffi::c_void;
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_F1,
     VK_F2, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_Q, VK_S,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsWindowVisible, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use windows::core::BOOL;
 
 use crate::platform::StreamHotkey;
 
@@ -56,6 +58,54 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+struct FindPidCtx {
+    target_pid: u32,
+    found_hwnd: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_windows_by_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut FindPidCtx) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == ctx.target_pid && unsafe { IsWindowVisible(hwnd).as_bool() } {
+        ctx.found_hwnd = Some(hwnd);
+        return BOOL(0); // stop enumeration
+    }
+    BOOL(1)
+}
+
+fn find_visible_window_for_pid(pid: u32) -> Option<HWND> {
+    let mut ctx = FindPidCtx {
+        target_pid: pid,
+        found_hwnd: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_windows_by_pid),
+            LPARAM(&mut ctx as *mut FindPidCtx as isize),
+        );
+    }
+    ctx.found_hwnd
+}
+
+pub fn focus_window_by_pid(pid: u32) -> bool {
+    if let Some(hwnd) = find_visible_window_for_pid(pid) {
+        unsafe { SetForegroundWindow(hwnd).as_bool() }
+    } else {
+        false
+    }
+}
+
+pub fn close_window_by_pid(pid: u32) -> bool {
+    if let Some(hwnd) = find_visible_window_for_pid(pid) {
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
+    } else {
+        false
+    }
+}
+
 fn make_scancode_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
     let mut flags = KEYEVENTF_SCANCODE;
@@ -75,6 +125,17 @@ fn make_scancode_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
             },
         },
     }
+}
+
+/// Focus the target Moonlight PID window (if given) and inject hardware-scancode
+/// `Ctrl + Alt + Shift + <Key>` combo so SDL/Moonlight reliably captures it.
+pub fn send_stream_hotkey_to_pid(target_pid: Option<u32>, hotkey: StreamHotkey) -> Result<(), String> {
+    if let Some(pid) = target_pid {
+        if focus_window_by_pid(pid) {
+            thread::sleep(Duration::from_millis(35));
+        }
+    }
+    send_stream_hotkey(hotkey)
 }
 
 /// Inject hardware-scancode `Ctrl + Alt + Shift + <Key>` combo into foreground stream window.

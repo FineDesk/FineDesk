@@ -149,6 +149,71 @@ pub fn build_stream_launch_spec(
     }
 }
 
+/// Build `Moonlight.exe pair <host> [--pin <4-digit>]` spec bound to portable WorkingDirectory.
+pub fn build_pair_launch_spec(
+    moonlight_dir: &Path,
+    host: &str,
+    pin: Option<&str>,
+) -> MoonlightLaunchSpec {
+    let mut args = vec!["pair".to_string(), host.trim().to_string()];
+    if let Some(p) = pin.map(str::trim).filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_digit())) {
+        args.push("--pin".to_string());
+        args.push(p.to_string());
+    }
+    MoonlightLaunchSpec {
+        executable: moonlight_dir.join("Moonlight.exe"),
+        working_dir: moonlight_dir.to_path_buf(),
+        args,
+    }
+}
+
+/// Build `Moonlight.exe quit <host>` spec to gracefully terminate a remote app session.
+pub fn build_quit_launch_spec(moonlight_dir: &Path, host: &str) -> MoonlightLaunchSpec {
+    MoonlightLaunchSpec {
+        executable: moonlight_dir.join("Moonlight.exe"),
+        working_dir: moonlight_dir.to_path_buf(),
+        args: vec!["quit".to_string(), host.trim().to_string()],
+    }
+}
+
+/// Check whether `Moonlight.ini` already contains a saved paired host entry matching `host`.
+pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
+    let ini = portable_ini_path(moonlight_dir);
+    let Ok(content) = fs::read_to_string(ini) else {
+        return false;
+    };
+    let needle = host.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    content.contains(needle) && content.contains("servercert=")
+}
+
+/// Launch built-in Windows Remote Desktop (`mstsc.exe`) as emergency fallback over Tailscale IP.
+pub fn launch_emergency_rdp(host: &str) -> Result<(), String> {
+    let clean = host.trim();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
+    {
+        return Err("无效的主机地址，已拒绝启动应急远程桌面。".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("mstsc.exe")
+            .arg(format!("/v:{clean}"))
+            .spawn()
+            .map_err(|e| format!("启动系统远程桌面 (mstsc.exe) 失败: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("应急 RDP 启动目前仅支持 Windows 客户端。".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

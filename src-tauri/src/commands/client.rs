@@ -1,15 +1,33 @@
 use std::fs;
 use std::path::PathBuf;
 
-use tauri::AppHandle;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, Theme};
 
+use finedesk_core::engines::installer::{
+    MoonlightRuntimeStatus, default_moonlight_runtime_dir, download_and_install_moonlight,
+    extract_moonlight_zip, inspect_moonlight_runtime, load_moonlight_component,
+};
+use finedesk_core::engines::moonlight::launch_emergency_rdp;
 use finedesk_core::engines::negotiator::negotiate_stream_config;
-use finedesk_core::engines::tailscale::query_local_tailscale;
+use finedesk_core::engines::tailscale::{
+    TailscalePingResult, ping_tailscale_peer, query_local_tailscale,
+};
 use finedesk_core::model::{DeviceCard, StreamLaunchConfig, TailscaleStatus};
 use finedesk_core::platform;
 
 use crate::overlay_manager::{destroy_overlay_window, spawn_overlay_window};
-use crate::state::ActiveOverlaySession;
+use crate::state::{ActiveOverlaySession, AppState};
+use crate::stream_manager::{
+    PairLaunchInfo, start_managed_stream, start_pairing_session, stop_managed_stream,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadProgressEvent {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub stage: String, // "downloading" | "verifying" | "extracting" | "done"
+}
 
 /// Portable data file next to executable (`finedesk-data/devices.json`), avoiding C: clutter.
 fn devices_store_path() -> PathBuf {
@@ -18,6 +36,15 @@ fn devices_store_path() -> PathBuf {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("finedesk-data").join("devices.json")
+}
+
+#[tauri::command]
+pub async fn set_window_theme(app: AppHandle, dark: bool) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }))
+            .map_err(|e| format!("同步窗口主题失败: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -39,6 +66,108 @@ pub async fn save_devices(cards: Vec<DeviceCard>) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&cards)
         .map_err(|e| format!("序列化设备列表失败: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("保存设备列表失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn get_moonlight_runtime_status() -> Result<MoonlightRuntimeStatus, String> {
+    let dir = default_moonlight_runtime_dir();
+    Ok(inspect_moonlight_runtime(&dir))
+}
+
+#[tauri::command]
+pub async fn install_moonlight_online(app: AppHandle) -> Result<MoonlightRuntimeStatus, String> {
+    let dir = default_moonlight_runtime_dir();
+    let app_clone = app.clone();
+    download_and_install_moonlight(&dir, move |downloaded, total, stage| {
+        let _ = app_clone.emit(
+            "runtime://moonlight-progress",
+            DownloadProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                stage: stage.to_string(),
+            },
+        );
+    })
+    .await?;
+
+    let _ = app.emit(
+        "runtime://moonlight-progress",
+        DownloadProgressEvent {
+            downloaded_bytes: 1,
+            total_bytes: Some(1),
+            stage: "done".to_string(),
+        },
+    );
+    Ok(inspect_moonlight_runtime(&dir))
+}
+
+#[tauri::command]
+pub async fn install_moonlight_from_local_zip(
+    zip_path: String,
+    strict_sha256: bool,
+) -> Result<MoonlightRuntimeStatus, String> {
+    let dir = default_moonlight_runtime_dir();
+    let expected_sha = if strict_sha256 {
+        load_moonlight_component().ok().and_then(|c| c.sha256)
+    } else {
+        None
+    };
+
+    let zip_buf = PathBuf::from(zip_path.trim().trim_matches('"'));
+    let dir_clone = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_moonlight_zip(&zip_buf, &dir_clone, expected_sha.as_deref())
+    })
+    .await
+    .map_err(|e| format!("离线安装任务异常: {e}"))??;
+
+    Ok(inspect_moonlight_runtime(&dir))
+}
+
+#[tauri::command]
+pub async fn launch_managed_stream(
+    app: AppHandle,
+    card: DeviceCard,
+) -> Result<StreamLaunchConfig, String> {
+    start_managed_stream(&app, card).await
+}
+
+#[tauri::command]
+pub async fn stop_active_stream(app: AppHandle) -> Result<(), String> {
+    stop_managed_stream(&app).await
+}
+
+#[tauri::command]
+pub async fn pair_host_device(host_ip: String) -> Result<PairLaunchInfo, String> {
+    start_pairing_session(&host_ip)
+}
+
+#[tauri::command]
+pub async fn launch_rdp_fallback(host_ip: String) -> Result<(), String> {
+    launch_emergency_rdp(&host_ip)
+}
+
+#[tauri::command]
+pub async fn ping_device_latency(host_ip: String) -> Result<TailscalePingResult, String> {
+    tokio::task::spawn_blocking(move || ping_tailscale_peer(&host_ip))
+        .await
+        .map_err(|e| format!("延迟探测失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn is_stream_active(app: AppHandle) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    let mut guard = state
+        .managed_stream
+        .lock()
+        .map_err(|_| "状态锁异常".to_string())?;
+    if let Some(proc_info) = guard.as_mut() {
+        if proc_info.child.try_wait().ok().flatten().is_none() {
+            return Ok(true);
+        }
+        *guard = None;
+    }
+    Ok(false)
 }
 
 #[tauri::command]

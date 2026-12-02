@@ -11,6 +11,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101.0", features = [

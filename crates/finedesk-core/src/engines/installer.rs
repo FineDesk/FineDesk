@@ -1,0 +1,360 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+const EMBEDDED_LOCK_JSON: &str = include_str!("../../../../manifests/upstream-lock.json");
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpstreamComponent {
+    pub name: String,
+    pub version: String,
+    pub license: String,
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpstreamLockFile {
+    components: std::collections::HashMap<String, UpstreamComponent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoonlightRuntimeStatus {
+    pub ready: bool,
+    pub runtime_dir: String,
+    pub exe_path: Option<String>,
+    pub portable_dat_present: bool,
+    pub locked_version: String,
+    pub locked_size_mb: f64,
+    pub detected_local_archive: Option<String>,
+}
+
+pub fn load_moonlight_component() -> Result<UpstreamComponent, String> {
+    let parsed: UpstreamLockFile =
+        serde_json::from_str(EMBEDDED_LOCK_JSON).map_err(|e| format!("解析锁定清单失败: {e}"))?;
+    parsed
+        .components
+        .get("moonlight_portable_windows_x64")
+        .cloned()
+        .ok_or_else(|| "锁定清单缺少 moonlight_portable_windows_x64 项".to_string())
+}
+
+/// Default portable runtime directory right beside the FineDesk executable (`finedesk-runtime/moonlight`).
+pub fn default_moonlight_runtime_dir() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("finedesk-runtime").join("moonlight")
+}
+
+/// Search a few safe, known local locations for a pre-downloaded official Moonlight Portable zip
+/// so users with slow GitHub access can install offline in 1 second.
+fn detect_existing_moonlight_archive(filename: &str) -> Option<String> {
+    let mut candidates = vec![
+        PathBuf::from(r"D:\Tools\RemoteHost\installers").join(filename),
+        PathBuf::from(r"D:\FineDesk\installers").join(filename),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("installers").join(filename));
+            candidates.push(dir.join(filename));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        candidates.push(PathBuf::from(profile).join("Downloads").join(filename));
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn inspect_moonlight_runtime(runtime_dir: &Path) -> MoonlightRuntimeStatus {
+    let comp = load_moonlight_component().ok();
+    let locked_version = comp
+        .as_ref()
+        .map(|c| c.version.clone())
+        .unwrap_or_else(|| "v6.2.0".into());
+    let locked_size_mb = comp
+        .as_ref()
+        .and_then(|c| c.size_bytes)
+        .map(|b| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0)
+        .unwrap_or(35.5);
+    let filename = comp
+        .as_ref()
+        .map(|c| c.filename.as_str())
+        .unwrap_or("MoonlightPortable-x64-6.2.0.zip");
+
+    let exe = runtime_dir.join("Moonlight.exe");
+    let portable = runtime_dir.join("portable.dat");
+    let ready = exe.is_file();
+
+    MoonlightRuntimeStatus {
+        ready,
+        runtime_dir: runtime_dir.to_string_lossy().into_owned(),
+        exe_path: ready.then(|| exe.to_string_lossy().into_owned()),
+        portable_dat_present: portable.is_file(),
+        locked_version,
+        locked_size_mb,
+        detected_local_archive: detect_existing_moonlight_archive(filename),
+    }
+}
+
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| format!("打开文件校验失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取文件校验失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
+    let actual = compute_file_sha256(path)?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "SHA256 校验失败！文件可能不完整或被篡改。\n期望: {}\n实际: {}",
+            expected_hex.trim(),
+            actual
+        ));
+    }
+    Ok(actual)
+}
+
+/// Safely extract a Moonlight Portable zip into `target_dir` with Zip-Slip path validation,
+/// optional strict SHA256 verification, and automatic `portable.dat` creation.
+pub fn extract_moonlight_zip(
+    zip_path: &Path,
+    target_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<PathBuf, String> {
+    if !zip_path.is_file() {
+        return Err(format!("未找到压缩包文件: {}", zip_path.display()));
+    }
+
+    if let Some(expected) = expected_sha256 {
+        verify_file_sha256(zip_path, expected)?;
+    }
+
+    let file = File::open(zip_path).map_err(|e| format!("无法打开压缩包: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("压缩包格式无效或已损坏: {e}"))?;
+
+    fs::create_dir_all(target_dir).map_err(|e| format!("创建运行时目录失败: {e}"))?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let entry_name = entry
+            .name()
+            .map_err(|e| format!("读取压缩包条目路径失败: {e}"))?
+            .into_owned();
+        let rel_path = Path::new(&entry_name);
+
+        // Reject Zip-Slip traversal or absolute paths
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(format!("拦截不安全的压缩包路径: {entry_name}"));
+        }
+
+        let out_path = target_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| format!("创建子目录失败: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+            }
+            let mut out_file =
+                File::create(&out_path).map_err(|e| format!("写入解压文件失败: {e}"))?;
+            io::copy(&mut entry, &mut out_file).map_err(|e| format!("解压内容写入失败: {e}"))?;
+        }
+    }
+
+    // Ensure portable.dat exists right next to Moonlight.exe
+    let exe_path = find_moonlight_exe(target_dir).ok_or_else(|| {
+        "解压完成，但未在压缩包内找到 Moonlight.exe，请确认选择的是官方 MoonlightPortable Windows 压缩包。"
+            .to_string()
+    })?;
+
+    if let Some(exe_dir) = exe_path.parent() {
+        let marker = exe_dir.join("portable.dat");
+        if !marker.exists() {
+            let mut f = File::create(&marker).map_err(|e| format!("创建 portable.dat 失败: {e}"))?;
+            let _ = f.write_all(b"");
+        }
+        // If zip extracted inside a nested subfolder, flatten or return actual exe dir
+        return Ok(exe_dir.to_path_buf());
+    }
+
+    Ok(target_dir.to_path_buf())
+}
+
+fn find_moonlight_exe(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("Moonlight.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let nested = p.join("Moonlight.exe");
+                if nested.is_file() {
+                    return Some(nested);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Stream-download official Moonlight Portable zip (automatically honoring Windows system proxy),
+/// verify SHA256 against `upstream-lock.json`, and extract into `runtime_dir`.
+pub async fn download_and_install_moonlight<F>(
+    runtime_dir: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>, &'static str),
+{
+    let comp = load_moonlight_component()?;
+    let cache_dir = runtime_dir
+        .parent()
+        .unwrap_or(runtime_dir)
+        .join("downloads");
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+
+    let final_zip = cache_dir.join(&comp.filename);
+    let part_zip = cache_dir.join(format!("{}.part", comp.filename));
+
+    // Reuse cached zip if already present and passes SHA256
+    if final_zip.is_file() {
+        if let Some(expected) = comp.sha256.as_deref() {
+            if verify_file_sha256(&final_zip, expected).is_ok() {
+                on_progress(comp.size_bytes.unwrap_or(0), comp.size_bytes, "extracting");
+                return extract_moonlight_zip(&final_zip, runtime_dir, Some(expected));
+            }
+        }
+    }
+
+    on_progress(0, comp.size_bytes, "downloading");
+
+    let client = reqwest::Client::builder()
+        .user_agent("FineDesk/0.1 (GPL-3.0)")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let mut resp = client
+        .get(&comp.url)
+        .send()
+        .await
+        .map_err(|e| format!("连接官方下载源失败（可改用本地压缩包离线导入）: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("官方下载源返回异常 HTTP 状态码: {}", resp.status()));
+    }
+
+    let total = resp.content_length().or(comp.size_bytes);
+    let mut out = tokio::fs::File::create(&part_zip)
+        .await
+        .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("下载中途断流: {e}"))?
+    {
+        out.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入下载缓存失败: {e}"))?;
+        downloaded += chunk.len() as u64;
+        if downloaded - last_reported >= 256 * 1024 || total.is_some_and(|t| downloaded >= t) {
+            last_reported = downloaded;
+            on_progress(downloaded, total, "downloading");
+        }
+    }
+    out.flush()
+        .await
+        .map_err(|e| format!("刷新下载缓存失败: {e}"))?;
+    drop(out);
+
+    on_progress(downloaded, total, "verifying");
+    if let Some(expected) = comp.sha256.as_deref() {
+        if let Err(err) = verify_file_sha256(&part_zip, expected) {
+            let _ = fs::remove_file(&part_zip);
+            return Err(err);
+        }
+    }
+
+    if final_zip.exists() {
+        let _ = fs::remove_file(&final_zip);
+    }
+    fs::rename(&part_zip, &final_zip).map_err(|e| format!("移动校验后压缩包失败: {e}"))?;
+
+    on_progress(downloaded, total, "extracting");
+    extract_moonlight_zip(&final_zip, runtime_dir, comp.sha256.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn loads_locked_moonlight_manifest() {
+        let comp = load_moonlight_component().unwrap();
+        assert_eq!(comp.version, "v6.2.0");
+        assert_eq!(
+            comp.sha256.as_deref(),
+            Some("6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf")
+        );
+    }
+
+    #[test]
+    fn verifies_sha256_and_extracts_portable_zip() {
+        let tmp = std::env::temp_dir().join(format!("finedesk_zip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let zip_file = tmp.join("mock_moonlight.zip");
+        {
+            let f = File::create(&zip_file).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("Moonlight.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"mock-moonlight-binary").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let sha = compute_file_sha256(&zip_file).unwrap();
+        // Tampered sha must fail
+        assert!(verify_file_sha256(&zip_file, "00000000").is_err());
+
+        let dest = tmp.join("runtime");
+        let extracted_dir = extract_moonlight_zip(&zip_file, &dest, Some(&sha)).unwrap();
+        assert!(extracted_dir.join("Moonlight.exe").is_file());
+        assert!(extracted_dir.join("portable.dat").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -32,5 +32,29 @@ fn main() {
         return;
     }
 
+    // Headless SHA256 check against locked upstream manifest:
+    // FineDesk.exe --verify-moonlight-zip "<path.zip>"
+    if let Some(idx) = args.iter().position(|a| a == "--verify-moonlight-zip") {
+        if let Some(zip_arg) = args.get(idx + 1) {
+            let comp = finedesk_core::engines::installer::load_moonlight_component()
+                .expect("locked manifest");
+            let expected = comp.sha256.expect("expected sha256");
+            match finedesk_core::engines::installer::verify_file_sha256(
+                &PathBuf::from(zip_arg),
+                &expected,
+            ) {
+                Ok(hash) => {
+                    println!("SHA256_OK: {hash}");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("SHA256_ERR: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        std::process::exit(2);
+    }
+
     finedesk_app_lib::run();
 }

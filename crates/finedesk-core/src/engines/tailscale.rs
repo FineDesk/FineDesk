@@ -156,6 +156,106 @@ pub fn query_local_tailscale() -> TailscaleStatus {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TailscalePingResult {
+    pub reachable: bool,
+    pub connection_kind: String, // "direct_p2p" | "derp_relay" | "unreachable"
+    pub latency_ms: Option<u32>,
+    pub detail: String,
+}
+
+/// Parse single-line `tailscale ping` output, e.g.:
+/// `pong from office-pc (100.68.249.16) via 116.25.10.8:41641 in 11ms`
+/// or `pong from office-pc (100.68.249.16) via DERP(hkg) in 38.4ms`
+pub fn parse_tailscale_ping_output(stdout: &str) -> TailscalePingResult {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("pong from ") {
+            continue;
+        }
+        let connection_kind = if trimmed.contains(" via DERP(") {
+            "derp_relay"
+        } else if trimmed.contains(" via ") {
+            "direct_p2p"
+        } else {
+            "unknown"
+        }
+        .to_string();
+
+        let latency_ms = trimmed.rsplit(" in ").next().and_then(|dur| {
+            let s = dur.trim();
+            if let Some(ms_str) = s.strip_suffix("ms") {
+                ms_str.parse::<f64>().ok().map(|v| v.round().max(1.0) as u32)
+            } else if let Some(us_str) = s.strip_suffix("µs").or_else(|| s.strip_suffix("us")) {
+                us_str.parse::<f64>().ok().map(|_| 1u32)
+            } else if let Some(sec_str) = s.strip_suffix('s') {
+                sec_str.parse::<f64>().ok().map(|v| (v * 1000.0).round() as u32)
+            } else {
+                None
+            }
+        });
+
+        return TailscalePingResult {
+            reachable: true,
+            connection_kind,
+            latency_ms,
+            detail: trimmed.to_string(),
+        };
+    }
+
+    TailscalePingResult {
+        reachable: false,
+        connection_kind: "unreachable".into(),
+        latency_ms: None,
+        detail: stdout.trim().to_string(),
+    }
+}
+
+/// Run a single lightweight `tailscale ping -c 1 --timeout=3s <target>` probe.
+pub fn ping_tailscale_peer(target_ip: &str) -> TailscalePingResult {
+    let clean = target_ip.trim();
+    if clean.is_empty() {
+        return TailscalePingResult {
+            reachable: false,
+            connection_kind: "unreachable".into(),
+            latency_ms: None,
+            detail: "Empty target IP".into(),
+        };
+    }
+
+    let candidates = [
+        "tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+        r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+    ];
+    for bin in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(["ping", "-c", "1", "--timeout=3s", clean]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        if let Ok(output) = cmd.output() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return parse_tailscale_ping_output(&combined);
+        }
+    }
+
+    TailscalePingResult {
+        reachable: false,
+        connection_kind: "unreachable".into(),
+        latency_ms: None,
+        detail: "Tailscale CLI not found".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +306,22 @@ mod tests {
             .find(|p| p.host_name == "relay-node")
             .unwrap();
         assert_eq!(relay.connection_kind, "derp_relay");
+    }
+
+    #[test]
+    fn parses_direct_and_derp_ping_latency() {
+        let p2p = parse_tailscale_ping_output(
+            "pong from office-pc (100.68.249.16) via 116.25.10.8:41641 in 11.4ms\n",
+        );
+        assert!(p2p.reachable);
+        assert_eq!(p2p.connection_kind, "direct_p2p");
+        assert_eq!(p2p.latency_ms, Some(11));
+
+        let derp = parse_tailscale_ping_output(
+            "pong from office-pc (100.68.249.16) via DERP(hkg) in 42ms\n",
+        );
+        assert!(derp.reachable);
+        assert_eq!(derp.connection_kind, "derp_relay");
+        assert_eq!(derp.latency_ms, Some(42));
     }
 }

@@ -20,13 +20,20 @@ export default function OverlayBar() {
       void setOverlayClickThrough(true);
     }, 2500);
 
-    const unlistenPromise = listen<boolean>("overlay://hover-state", (event) => {
+    const unlistenHover = listen<boolean>("overlay://hover-state", (event) => {
       setExpanded(event.payload);
     });
+    const unlistenSession = listen<ActiveOverlaySession>(
+      "overlay://session-update",
+      (event) => {
+        setSession(event.payload);
+      },
+    );
 
     return () => {
       clearTimeout(initialCollapse);
-      void unlistenPromise.then((fn) => fn());
+      void unlistenHover.then((fn) => fn());
+      void unlistenSession.then((fn) => fn());
     };
   }, []);
 
@@ -44,9 +51,21 @@ export default function OverlayBar() {
         }`}
       >
         <div className="flex items-center gap-1.5 border-r border-slate-200 pr-2.5 dark:border-white/10">
-          <Wifi className="h-3.5 w-3.5 text-emerald-500" />
-          <span className="font-medium text-emerald-600 dark:text-emerald-400">
-            {session?.connection_kind === "direct_p2p" ? "直连" : "中继"}
+          <Wifi
+            className={`h-3.5 w-3.5 ${
+              session?.connection_kind === "derp_relay"
+                ? "text-amber-500"
+                : "text-emerald-500"
+            }`}
+          />
+          <span
+            className={`font-medium ${
+              session?.connection_kind === "derp_relay"
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-emerald-600 dark:text-emerald-400"
+            }`}
+          >
+            {session?.connection_kind === "derp_relay" ? "中继" : "直连"}
           </span>
           {session?.latency_ms != null && (
             <span className="font-mono text-slate-600 dark:text-slate-300">
@@ -83,7 +102,7 @@ export default function OverlayBar() {
 
         <button
           onClick={() => fire("quit_stream")}
-          title="断开连接 (Ctrl+Alt+Shift+Q)"
+          title="安全断开连接 (Ctrl+Alt+Shift+Q)"
           className="ml-0.5 inline-flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1 font-medium text-rose-600 transition hover:bg-rose-100 dark:bg-rose-500/20 dark:text-rose-300 dark:hover:bg-rose-500/35"
         >
           <Power className="h-3.5 w-3.5" />

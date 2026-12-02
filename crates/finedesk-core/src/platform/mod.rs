@@ -127,13 +127,32 @@ pub fn get_cursor_position() -> Option<(i32, i32)> {
 }
 
 pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
+    send_stream_hotkey_to_pid(None, hotkey)
+}
+
+pub fn send_stream_hotkey_to_pid(
+    target_pid: Option<u32>,
+    hotkey: StreamHotkey,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows::overlay_win32::send_stream_hotkey(hotkey)
+        windows::overlay_win32::send_stream_hotkey_to_pid(target_pid, hotkey)
     }
     #[cfg(not(windows))]
     {
-        let _ = hotkey;
+        let _ = (target_pid, hotkey);
         Err("Hotkey injection is not yet implemented on this OS".to_string())
+    }
+}
+
+pub fn close_window_by_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::close_window_by_pid(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
     }
 }

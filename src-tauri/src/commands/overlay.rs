@@ -4,27 +4,35 @@ use finedesk_core::platform::{self, StreamHotkey};
 
 use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window};
 use crate::state::{ActiveOverlaySession, AppState};
+use crate::stream_manager::stop_managed_stream;
 
 #[tauri::command]
 pub async fn trigger_overlay_hotkey(
     app: AppHandle,
     hotkey: StreamHotkey,
 ) -> Result<(), String> {
-    let is_preview = {
+    let (is_preview, target_pid) = {
         let state = app.state::<AppState>();
-        state
+        let preview = state
             .active_session
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.is_preview_mode))
-            .unwrap_or(true)
+            .unwrap_or(true);
+        let pid = state
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.pid));
+        (preview, pid)
     };
 
     if hotkey == StreamHotkey::QuitStream {
-        if !is_preview {
-            let _ = platform::send_stream_hotkey(StreamHotkey::QuitStream);
+        if is_preview {
+            destroy_overlay_window(&app)?;
+        } else {
+            stop_managed_stream(&app).await?;
         }
-        destroy_overlay_window(&app)?;
         return Ok(());
     }
 
@@ -32,7 +40,7 @@ pub async fn trigger_overlay_hotkey(
         return Ok(());
     }
 
-    platform::send_stream_hotkey(hotkey)
+    platform::send_stream_hotkey_to_pid(target_pid, hotkey)
 }
 
 #[tauri::command]

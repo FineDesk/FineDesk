@@ -153,6 +153,40 @@ export interface PortableClientBundle {
   security_warning: string;
 }
 
+export interface MoonlightRuntimeStatus {
+  ready: boolean;
+  runtime_dir: string;
+  exe_path: string | null;
+  portable_dat_present: boolean;
+  locked_version: string;
+  locked_size_mb: number;
+  detected_local_archive: string | null;
+}
+
+export interface DownloadProgressEvent {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  stage: string;
+}
+
+export interface PairLaunchInfo {
+  host: string;
+  pin: string;
+}
+
+export interface TailscalePingResult {
+  reachable: boolean;
+  connection_kind: string;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface StreamStateEvent {
+  streaming: boolean;
+  host_name: string | null;
+  host_ip: string | null;
+}
+
 export interface ActiveOverlaySession {
   host_name: string;
   host_ip: string;

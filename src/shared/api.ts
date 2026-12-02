@@ -2,11 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
   DeviceCard,
+  MoonlightRuntimeStatus,
+  PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
   StreamHotkey,
   StreamLaunchConfig,
   SunshineDiffPreview,
+  TailscalePingResult,
   TailscaleStatus,
 } from "./types";
 
@@ -34,12 +37,58 @@ export function exportPortableBundle(
   });
 }
 
+export function setWindowTheme(dark: boolean): Promise<void> {
+  return invoke<void>("set_window_theme", { dark });
+}
+
 export function loadSavedDevices(): Promise<DeviceCard[]> {
   return invoke<DeviceCard[]>("load_saved_devices");
 }
 
 export function saveDevices(cards: DeviceCard[]): Promise<void> {
   return invoke<void>("save_devices", { cards });
+}
+
+export function getMoonlightRuntimeStatus(): Promise<MoonlightRuntimeStatus> {
+  return invoke<MoonlightRuntimeStatus>("get_moonlight_runtime_status");
+}
+
+export function installMoonlightOnline(): Promise<MoonlightRuntimeStatus> {
+  return invoke<MoonlightRuntimeStatus>("install_moonlight_online");
+}
+
+export function installMoonlightFromLocalZip(
+  zipPath: string,
+  strictSha256 = true,
+): Promise<MoonlightRuntimeStatus> {
+  return invoke<MoonlightRuntimeStatus>("install_moonlight_from_local_zip", {
+    zipPath,
+    strictSha256,
+  });
+}
+
+export function launchManagedStream(card: DeviceCard): Promise<StreamLaunchConfig> {
+  return invoke<StreamLaunchConfig>("launch_managed_stream", { card });
+}
+
+export function stopActiveStream(): Promise<void> {
+  return invoke<void>("stop_active_stream");
+}
+
+export function pairHostDevice(hostIp: string): Promise<PairLaunchInfo> {
+  return invoke<PairLaunchInfo>("pair_host_device", { hostIp });
+}
+
+export function launchRdpFallback(hostIp: string): Promise<void> {
+  return invoke<void>("launch_rdp_fallback", { hostIp });
+}
+
+export function pingDeviceLatency(hostIp: string): Promise<TailscalePingResult> {
+  return invoke<TailscalePingResult>("ping_device_latency", { hostIp });
+}
+
+export function isStreamActive(): Promise<boolean> {
+  return invoke<boolean>("is_stream_active");
 }
 
 export function negotiateCardLaunch(card: DeviceCard): Promise<StreamLaunchConfig> {
