@@ -2,10 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
   DeviceCard,
+  HostPairingStatusView,
   MoonlightRuntimeStatus,
   PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
+  SmartConnectResult,
   StreamHotkey,
   StreamLaunchConfig,
   SunshineDiffPreview,
@@ -69,6 +71,56 @@ export function installMoonlightFromLocalZip(
 
 export function launchManagedStream(card: DeviceCard): Promise<StreamLaunchConfig> {
   return invoke<StreamLaunchConfig>("launch_managed_stream", { card });
+}
+
+export function smartConnectDevice(
+  card: DeviceCard,
+  accessPassword: string | null = null,
+  askHostApproval = false,
+): Promise<SmartConnectResult> {
+  return invoke<SmartConnectResult>("smart_connect_device", {
+    card,
+    accessPassword,
+    askHostApproval,
+  });
+}
+
+export function getHostPairingStatus(): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("get_host_pairing_status");
+}
+
+export function bindSunshineCredentials(
+  username: string,
+  password: string,
+): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("bind_sunshine_credentials", {
+    username,
+    password,
+  });
+}
+
+export function updateHostAccessPassword(
+  accessPassword: string | null,
+  allowPasswordPairing: boolean,
+): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("update_host_access_password", {
+    accessPassword,
+    allowPasswordPairing,
+  });
+}
+
+export function decideIncomingPairRequest(
+  requestId: string,
+  approve: boolean,
+): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("decide_incoming_pair_request", {
+    requestId,
+    approve,
+  });
+}
+
+export function allowPairingBridgeFirewall(): Promise<void> {
+  return invoke<void>("allow_pairing_bridge_firewall");
 }
 
 export function stopActiveStream(): Promise<void> {

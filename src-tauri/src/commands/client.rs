@@ -19,7 +19,8 @@ use finedesk_core::platform;
 use crate::overlay_manager::{destroy_overlay_window, spawn_overlay_window};
 use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::{
-    PairLaunchInfo, start_managed_stream, start_pairing_session, stop_managed_stream,
+    PairLaunchInfo, SmartConnectResult, smart_connect_flow, start_managed_stream,
+    start_pairing_session, stop_managed_stream,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +123,16 @@ pub async fn install_moonlight_from_local_zip(
     .map_err(|e| format!("离线安装任务异常: {e}"))??;
 
     Ok(inspect_moonlight_runtime(&dir))
+}
+
+#[tauri::command]
+pub async fn smart_connect_device(
+    app: AppHandle,
+    card: DeviceCard,
+    access_password: Option<String>,
+    ask_host_approval: bool,
+) -> Result<SmartConnectResult, String> {
+    smart_connect_flow(&app, card, access_password, ask_host_approval).await
 }
 
 #[tauri::command]

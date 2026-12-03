@@ -22,6 +22,8 @@ pub struct ElevatedApplyPlan {
     pub use_nvenc: bool,
     pub restart_sunshine_service: bool,
     pub enable_scoped_rdp_100_64: bool,
+    #[serde(default)]
+    pub enable_pairing_bridge_fw_100_64: bool,
     pub status_output_path: String,
 }
 
@@ -212,6 +214,46 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
             _ => {
                 all_ok = false;
                 logs.push("配置应急 RDP 防火墙规则失败".into());
+            }
+        }
+    }
+
+    // 4. Strictly scoped FineDesk pairing bridge rule (ONLY 100.64.0.0/10 TCP 47995)
+    if all_ok && plan.enable_pairing_bridge_fw_100_64 {
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=FineDesk-PairingBridge-TailscaleOnly",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        let fw = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=FineDesk-PairingBridge-TailscaleOnly",
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                "localport=47995",
+                "remoteip=100.64.0.0/10",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        match fw {
+            Ok(s) if s.success() => {
+                logs.push("已放行仅限 Tailscale (100.64.0.0/10) 的内网自动配对端口 47995".into());
+            }
+            _ => {
+                all_ok = false;
+                logs.push("配置内网配对端口防火墙规则失败".into());
             }
         }
     }

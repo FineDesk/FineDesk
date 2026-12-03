@@ -187,6 +187,35 @@ export interface StreamStateEvent {
   host_ip: string | null;
 }
 
+export interface IncomingPairApproval {
+  request_id: string;
+  client_name: string;
+  client_ip: string;
+  pin: string;
+  status: string;
+  error: string | null;
+}
+
+export interface HostPairingStatusView {
+  access_password: string;
+  allow_password_pairing: boolean;
+  sunshine_bound: boolean;
+  sunshine_username: string | null;
+  bridge_listen_ip: string | null;
+  bridge_port: number;
+  pending_requests: IncomingPairApproval[];
+}
+
+export type SmartConnectResult =
+  | { outcome: "connected"; config: StreamLaunchConfig }
+  | {
+      outcome: "needs_pairing";
+      bridge_online: boolean;
+      bridge_sunshine_bound: boolean;
+      allow_password_pairing: boolean;
+    }
+  | { outcome: "manual_pin_fallback"; pin: string; reason: string };
+
 export interface ActiveOverlaySession {
   host_name: string;
   host_ip: string;

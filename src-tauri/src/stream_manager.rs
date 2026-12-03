@@ -5,16 +5,23 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use finedesk_core::engines::installer::{default_moonlight_runtime_dir, inspect_moonlight_runtime};
+use finedesk_core::engines::installer::{
+    default_moonlight_runtime_dir, download_and_install_moonlight, extract_moonlight_zip,
+    inspect_moonlight_runtime, load_moonlight_component,
+};
 use finedesk_core::engines::moonlight::{
     build_pair_launch_spec, build_quit_launch_spec, build_stream_launch_spec,
-    ensure_portable_config,
+    ensure_portable_config, is_host_paired_in_ini,
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
+use finedesk_core::engines::pairing_bridge::{
+    PairRequestPayload, poll_remote_pair_status, probe_remote_bridge, send_remote_pair_request,
+};
 use finedesk_core::engines::tailscale::ping_tailscale_peer;
 use finedesk_core::model::{DeviceCard, StreamLaunchConfig};
 use finedesk_core::platform::{self, StreamHotkey};
 
+use crate::commands::client::DownloadProgressEvent;
 use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window, spawn_overlay_window};
 use crate::state::{ActiveOverlaySession, AppState, ManagedStreamProcess};
 
@@ -29,6 +36,241 @@ pub struct StreamStateEvent {
 pub struct PairLaunchInfo {
     pub host: String,
     pub pin: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SmartConnectResult {
+    Connected {
+        config: StreamLaunchConfig,
+    },
+    NeedsPairing {
+        bridge_online: bool,
+        bridge_sunshine_bound: bool,
+        allow_password_pairing: bool,
+    },
+    ManualPinFallback {
+        pin: String,
+        reason: String,
+    },
+}
+
+/// Ensure Moonlight Portable is ready with zero popups whenever a local official zip exists,
+/// or auto-download seamlessly with progress events.
+pub async fn ensure_moonlight_silently(app: &AppHandle) -> Result<PathBuf, String> {
+    let runtime_dir = default_moonlight_runtime_dir();
+    let status = inspect_moonlight_runtime(&runtime_dir);
+    if status.ready {
+        return Ok(runtime_dir);
+    }
+
+    let expected_sha = load_moonlight_component().ok().and_then(|c| c.sha256);
+
+    // 1. Silent 1-second offline extraction if local official zip exists beside exe or in known paths
+    if let Some(local_zip) = status.detected_local_archive {
+        let zip_path = PathBuf::from(&local_zip);
+        let dir_clone = runtime_dir.clone();
+        let sha_clone = expected_sha.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_moonlight_zip(&zip_path, &dir_clone, sha_clone.as_deref())
+        })
+        .await
+        .map_err(|e| format!("初始化引擎任务异常: {e}"))?;
+
+        if extracted.is_ok() {
+            return Ok(runtime_dir);
+        }
+    }
+
+    // 2. Otherwise stream-download directly from official locked release
+    let app_clone = app.clone();
+    download_and_install_moonlight(&runtime_dir, move |downloaded, total, stage| {
+        let _ = app_clone.emit(
+            "runtime://moonlight-progress",
+            DownloadProgressEvent {
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                stage: stage.to_string(),
+            },
+        );
+    })
+    .await?;
+
+    let _ = app.emit(
+        "runtime://moonlight-progress",
+        DownloadProgressEvent {
+            downloaded_bytes: 1,
+            total_bytes: Some(1),
+            stage: "done".to_string(),
+        },
+    );
+    Ok(runtime_dir)
+}
+
+/// Unified one-click "Connect Desktop" orchestrator:
+/// 1) Silently prepares Moonlight Portable (zero modal if local zip present)
+/// 2) Automatically checks if this host is already paired
+/// 3) If paired -> launches stream directly
+/// 4) If unpaired -> uses ToDesk-style password or one-click host approval over Tailscale,
+///    waits for pairing completion, then seamlessly enters fullscreen desktop!
+pub async fn smart_connect_flow(
+    app: &AppHandle,
+    card: DeviceCard,
+    access_password: Option<String>,
+    ask_host_approval: bool,
+) -> Result<SmartConnectResult, String> {
+    let runtime_dir = ensure_moonlight_silently(app).await?;
+    let host_ip = card.tailscale_ip.trim().to_string();
+
+    if is_host_paired_in_ini(&runtime_dir, &host_ip) {
+        let cfg = start_managed_stream(app, card).await?;
+        return Ok(SmartConnectResult::Connected { config: cfg });
+    }
+
+    let has_pwd = access_password
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    // First click on an unpaired host: probe remote FineDesk bridge and ask user for ToDesk password / one-click allow
+    if !has_pwd && !ask_host_approval {
+        let bridge = probe_remote_bridge(&host_ip).await;
+        return Ok(SmartConnectResult::NeedsPairing {
+            bridge_online: bridge.is_some(),
+            bridge_sunshine_bound: bridge.as_ref().is_some_and(|b| b.sunshine_bound),
+            allow_password_pairing: bridge.as_ref().is_some_and(|b| b.allow_password_pairing),
+        });
+    }
+
+    // Start pairing process with a fresh 4-digit PIN
+    let pin = generate_four_digit_pin();
+    let pair_spec = build_pair_launch_spec(&runtime_dir, &host_ip, Some(&pin));
+    let mut pair_child = Command::new(&pair_spec.executable)
+        .current_dir(&pair_spec.working_dir)
+        .args(&pair_spec.args)
+        .spawn()
+        .map_err(|e| format!("启动 Moonlight 配对进程失败: {e}"))?;
+
+    // Give Moonlight ~450ms to submit the pairing handshake to Sunshine before bridge approves it
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let my_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "FineDesk-Client".to_string());
+
+    let bridge_res = send_remote_pair_request(
+        &host_ip,
+        &PairRequestPayload {
+            client_name: my_name,
+            pin: pin.clone(),
+            access_password: access_password.clone(),
+        },
+    )
+    .await;
+
+    match bridge_res {
+        Ok(resp) if resp.status == "approved" => {
+            // Wait for Moonlight.exe pair process to exit cleanly and save host cert into Moonlight.ini
+            wait_for_pair_child_and_connect(app, &mut pair_child, card).await
+        }
+        Ok(resp) if resp.status == "pending_approval" => {
+            let req_id = resp
+                .request_id
+                .ok_or_else(|| "对方未返回配对审批编号".to_string())?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = pair_child.kill();
+                    return Err("等待对方点击「一键允许」超时，请重试或改用连接密码。".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                if let Ok(st) = poll_remote_pair_status(&host_ip, &req_id).await {
+                    match st.status.as_str() {
+                        "approved" => {
+                            return wait_for_pair_child_and_connect(app, &mut pair_child, card)
+                                .await;
+                        }
+                        "rejected" | "failed" | "error" => {
+                            let _ = pair_child.kill();
+                            return Err(st.message);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            let _ = pair_child.kill();
+            Err(resp.message)
+        }
+        Err(bridge_err) => {
+            // Seamless fallback: keep Moonlight pair running and show 4-digit PIN;
+            // once the user finishes entering PIN in Sunshine WebUI, auto-launch stream!
+            let app_clone = app.clone();
+            let card_clone = card.clone();
+            tauri::async_runtime::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+                loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    match pair_child.try_wait() {
+                        Ok(Some(status)) if status.success() => {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let _ = start_managed_stream(&app_clone, card_clone).await;
+                            break;
+                        }
+                        Ok(Some(_)) => break,
+                        _ => tokio::time::sleep(Duration::from_millis(500)).await,
+                    }
+                }
+            });
+
+            Ok(SmartConnectResult::ManualPinFallback {
+                pin,
+                reason: bridge_err,
+            })
+        }
+    }
+}
+
+async fn wait_for_pair_child_and_connect(
+    app: &AppHandle,
+    pair_child: &mut std::process::Child,
+    card: DeviceCard,
+) -> Result<SmartConnectResult, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match pair_child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err("配对已由对方批准，但本地 Moonlight 保存证书失败，请重试一次。".to_string());
+                }
+                break;
+            }
+            Ok(None) => {
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = pair_child.kill();
+                    return Err("等待本地 Moonlight 完成配对超时，请重试。".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => return Err(format!("检测配对进程状态失败: {e}")),
+        }
+    }
+
+    // Small settle delay for Moonlight.ini flush
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cfg = start_managed_stream(app, card).await?;
+    Ok(SmartConnectResult::Connected { config: cfg })
+}
+
+fn generate_four_digit_pin() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(4219);
+    format!("{:04}", (nanos % 9000) + 1000)
 }
 
 /// Launch a real managed Moonlight stream session with:
@@ -168,7 +410,6 @@ pub async fn start_managed_stream(
                 break;
             }
 
-            // Every ~6 seconds (and immediately on tick 2), refresh live Tailscale P2P/DERP RTT
             if tick_count == 2 || tick_count % 12 == 0 {
                 let target = host_ip.clone();
                 if let Ok(ping) =
@@ -216,13 +457,11 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
     };
 
     if let Some((pid, host_ip, runtime_dir)) = target_info {
-        // 1. Prefer safe Ctrl+Alt+Shift+Q so Moonlight & Sunshine cleanly revert display mode
         let _ = platform::send_stream_hotkey_to_pid(Some(pid), StreamHotkey::QuitStream);
         tokio::time::sleep(Duration::from_millis(1600)).await;
 
         let mut exited = check_exited(app, pid);
 
-        // 2. Fallback: WM_CLOSE + `Moonlight.exe quit <host>`
         if !exited {
             let _ = platform::close_window_by_pid(pid);
             let quit_spec = build_quit_launch_spec(&runtime_dir, &host_ip);
@@ -234,7 +473,6 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
             exited = check_exited(app, pid);
         }
 
-        // 3. Final safeguard: terminate stuck child process
         if !exited {
             let state = app.state::<AppState>();
             if let Ok(mut guard) = state.managed_stream.lock() {
@@ -281,13 +519,7 @@ pub fn start_pairing_session(host: &str) -> Result<PairLaunchInfo, String> {
         return Err("MOONLIGHT_NOT_READY".to_string());
     }
 
-    // Generate deterministic-free 4-digit PIN from system clock nanos
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(4219);
-    let pin = format!("{:04}", (nanos % 9000) + 1000);
-
+    let pin = generate_four_digit_pin();
     let spec = build_pair_launch_spec(&runtime_dir, host, Some(&pin));
     Command::new(&spec.executable)
         .current_dir(&spec.working_dir)
