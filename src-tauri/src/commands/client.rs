@@ -213,6 +213,12 @@ pub async fn open_overlay_preview(
             resolution_label: format!("{}x{}", c.preferred_width, c.preferred_height),
             fps: c.target_fps.min(c.host_max_refresh_hz.max(60)),
             bitrate_mbps: c.bitrate_kbps / 1000,
+            video_codec_label: if c.yuv444 {
+                "HEVC 4:4:4".into()
+            } else {
+                "HEVC 4:2:0".into()
+            },
+            pixel_aligned: true,
             is_preview_mode: true,
         },
         None => ActiveOverlaySession::default(),

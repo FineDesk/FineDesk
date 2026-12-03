@@ -3,8 +3,12 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use finedesk_core::engines::diagnostics::{
+    DiagnosticExportResult, default_diagnostics_output_dir, export_sanitized_diagnostics_zip,
+};
 use finedesk_core::engines::installer::{
-    HostInstallerAvailability, ensure_verified_component_file, inspect_host_installers,
+    HostInstallerAvailability, default_moonlight_runtime_dir, ensure_verified_component_file,
+    inspect_host_installers,
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
@@ -22,7 +26,8 @@ use finedesk_core::engines::tailscale::query_local_tailscale;
 use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport};
 
 use crate::state::{
-    AppState, is_host_credentials_encrypted_on_disk, save_host_pairing_config,
+    AppState, host_pairing_config_path, is_host_credentials_encrypted_on_disk,
+    save_host_pairing_config,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -389,6 +394,9 @@ pub async fn one_click_enable_host(
                 || takeover_creds.is_some(),
             enable_scoped_rdp_100_64: need_rdp,
             enable_pairing_bridge_fw_100_64: need_fw_47995,
+            restore_sunshine_conf_from_latest_bak: false,
+            remove_finedesk_firewall_rules: false,
+            stop_sunshine_service: false,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -637,6 +645,164 @@ pub async fn decide_incoming_pair_request(
     get_host_pairing_status(app).await
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreHostResult {
+    pub success: bool,
+    pub logs: Vec<String>,
+    pub restored_from_bak: Option<String>,
+    pub pairing_status: HostPairingStatusView,
+}
+
+#[tauri::command]
+pub async fn export_diagnostics_zip() -> Result<DiagnosticExportResult, String> {
+    let report = run_host_preflight().await;
+    let out_dir = default_diagnostics_output_dir();
+    let ml_dir = default_moonlight_runtime_dir();
+    let pairing_path = host_pairing_config_path();
+    let (fw_47995, encrypted) = tokio::task::spawn_blocking(|| {
+        (
+            finedesk_core::platform::probe_pairing_bridge_firewall_rule(),
+            is_host_credentials_encrypted_on_disk(),
+        )
+    })
+    .await
+    .map_err(|e| format!("读取安全状态失败: {e}"))?;
+
+    tokio::task::spawn_blocking(move || {
+        export_sanitized_diagnostics_zip(&out_dir, &report, &ml_dir, &pairing_path, fw_47995, encrypted)
+    })
+    .await
+    .map_err(|e| format!("打包诊断日志任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reveal_file_in_explorer(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || !std::path::Path::new(trimmed).exists() {
+            return Err("目标文件不存在".to_string());
+        }
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{trimmed}"))
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Zero-residue host rollback & disable:
+/// - Optionally clears DPAPI-stored managed credentials from `host-pairing.json`
+/// - Optionally deletes all FineDesk Windows Firewall rules (`47995` & `3389`)
+/// - Optionally restores `sunshine.conf` from the latest `sunshine.conf.bak.*`
+/// - Optionally stops `SunshineService`
+#[tauri::command]
+pub async fn one_click_restore_host(
+    app: AppHandle,
+    restore_sunshine_conf: bool,
+    remove_firewall_rules: bool,
+    clear_local_credentials: bool,
+    stop_sunshine_service: bool,
+) -> Result<RestoreHostResult, String> {
+    let mut logs = Vec::new();
+    let mut restored_from_bak = None;
+
+    if clear_local_credentials {
+        let state = app.state::<AppState>();
+        let mut cfg = state.pairing_bridge.get_config();
+        cfg.sunshine_username = None;
+        cfg.sunshine_password = None;
+        save_host_pairing_config(&cfg)?;
+        state.pairing_bridge.update_config(cfg);
+        logs.push("已清空本机保存的 DPAPI 托管服务凭据".into());
+    }
+
+    let need_uac = restore_sunshine_conf || remove_firewall_rules || stop_sunshine_service;
+
+    #[cfg(windows)]
+    if need_uac {
+        use finedesk_core::platform::windows::uac::{
+            ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+        };
+
+        let ss_probe = finedesk_core::platform::probe_sunshine_service().await;
+        let tmp = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let plan_path = tmp.join(format!("finedesk_restore_plan_{stamp}.json"));
+        let out_path = tmp.join(format!("finedesk_restore_out_{stamp}.json"));
+
+        let plan = ElevatedApplyPlan {
+            install_sunshine_msi_path: None,
+            install_tailscale_msi_path: None,
+            sunshine_config_path: if restore_sunshine_conf {
+                ss_probe.real_config_path
+            } else {
+                None
+            },
+            apply_optimal_sunshine_config: false,
+            sync_refresh_rate: true,
+            use_nvenc: true,
+            reset_sunshine_creds: None,
+            restart_sunshine_service: false,
+            enable_scoped_rdp_100_64: false,
+            enable_pairing_bridge_fw_100_64: false,
+            restore_sunshine_conf_from_latest_bak: restore_sunshine_conf,
+            remove_finedesk_firewall_rules: remove_firewall_rules,
+            stop_sunshine_service,
+            status_output_path: out_path.to_string_lossy().into_owned(),
+        };
+
+        let raw = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("序列化无残留还原计划失败: {e}"))?;
+        std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时还原计划失败: {e}"))?;
+        if let Err(err) = launch_self_elevated(&plan_path) {
+            let _ = std::fs::remove_file(&plan_path);
+            return Err(err);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let elevated_res: ElevatedApplyResult = loop {
+            if out_path.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&out_path) {
+                    if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                        let _ = std::fs::remove_file(&out_path);
+                        break parsed;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err("等待系统还原执行超时（60 秒）".into());
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        };
+
+        logs.extend(elevated_res.logs);
+        restored_from_bak = elevated_res.backup_path;
+        if !elevated_res.success {
+            return Err(format!("还原操作未全部完成：\n{}", logs.join("\n")));
+        }
+    }
+
+    let pairing_status = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", pairing_status.clone());
+
+    Ok(RestoreHostResult {
+        success: true,
+        logs,
+        restored_from_bak,
+        pairing_status,
+    })
+}
+
 #[tauri::command]
 pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
     #[cfg(windows)]
@@ -662,6 +828,9 @@ pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
             restart_sunshine_service: false,
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: true,
+            restore_sunshine_conf_from_latest_bak: false,
+            remove_finedesk_firewall_rules: false,
+            stop_sunshine_service: false,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)

@@ -261,6 +261,20 @@ export type SmartConnectResult =
     }
   | { outcome: "manual_pin_fallback"; pin: string; reason: string };
 
+export interface DiagnosticExportResult {
+  zip_path: string;
+  size_bytes: number;
+  included_files: string[];
+  redacted_entries_count: number;
+}
+
+export interface RestoreHostResult {
+  success: boolean;
+  logs: string[];
+  restored_from_bak: string | null;
+  pairing_status: HostPairingStatusView;
+}
+
 export interface ActiveOverlaySession {
   host_name: string;
   host_ip: string;
@@ -269,5 +283,7 @@ export interface ActiveOverlaySession {
   resolution_label: string;
   fps: number;
   bitrate_mbps: number;
+  video_codec_label: string;
+  pixel_aligned: boolean;
   is_preview_mode: boolean;
 }

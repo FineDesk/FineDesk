@@ -16,6 +16,8 @@ pub struct ActiveOverlaySession {
     pub resolution_label: String,
     pub fps: u32,
     pub bitrate_mbps: u32,
+    pub video_codec_label: String,
+    pub pixel_aligned: bool,
     pub is_preview_mode: bool,
 }
 
@@ -29,6 +31,8 @@ impl Default for ActiveOverlaySession {
             resolution_label: "1920x1080".into(),
             fps: 120,
             bitrate_mbps: 60,
+            video_codec_label: "HEVC 4:4:4".into(),
+            pixel_aligned: true,
             is_preview_mode: true,
         }
     }

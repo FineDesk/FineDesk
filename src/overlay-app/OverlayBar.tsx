@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Activity, Monitor, Power, Wifi } from "lucide-react";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { Activity, Monitor, Power, Sparkles, Wifi } from "lucide-react";
 import {
   getOverlaySessionState,
   setOverlayClickThrough,
@@ -15,12 +16,18 @@ export default function OverlayBar() {
   useEffect(() => {
     void getOverlaySessionState().then(setSession);
 
-    const initialCollapse = setTimeout(() => {
+    // Deterministic 3-second initial idle collapse safeguard; cancelled immediately if user hovers
+    let initialTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       setExpanded(false);
       void setOverlayClickThrough(true);
-    }, 2500);
+    }, 3000);
 
-    const unlistenHover = listen<boolean>("overlay://hover-state", (event) => {
+    const win = getCurrentWebviewWindow();
+    const unlistenHover = win.listen<boolean>("overlay://hover-state", (event) => {
+      if (initialTimer) {
+        clearTimeout(initialTimer);
+        initialTimer = null;
+      }
       setExpanded(event.payload);
     });
     const unlistenSession = listen<ActiveOverlaySession>(
@@ -31,7 +38,7 @@ export default function OverlayBar() {
     );
 
     return () => {
-      clearTimeout(initialCollapse);
+      if (initialTimer) clearTimeout(initialTimer);
       void unlistenHover.then((fn) => fn());
       void unlistenSession.then((fn) => fn());
     };
@@ -41,15 +48,19 @@ export default function OverlayBar() {
     void triggerOverlayHotkey(hotkey);
   };
 
+  const codecLabel = session?.video_codec_label || "HEVC 4:4:4";
+  const is444 = codecLabel.includes("4:4:4");
+
   return (
     <div className="flex h-full w-full items-start justify-center bg-transparent">
       <div
-        className={`flex items-center gap-1.5 rounded-b-2xl border border-t-0 border-slate-200/80 bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-lg backdrop-blur-md transition-all duration-200 dark:border-white/15 dark:bg-slate-900/92 dark:text-slate-100 ${
+        className={`flex items-center gap-1.5 rounded-b-2xl border border-t-0 border-slate-200/85 bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-lg backdrop-blur-md transition-all duration-300 ease-out dark:border-white/15 dark:bg-slate-900/92 dark:text-slate-100 ${
           expanded
             ? "translate-y-0 opacity-100"
-            : "-translate-y-[calc(100%-2px)] opacity-40"
+            : "-translate-y-[calc(100%-2px)] opacity-15"
         }`}
       >
+        {/* Transport status + RTT */}
         <div className="flex items-center gap-1.5 border-r border-slate-200 pr-2.5 dark:border-white/10">
           <Wifi
             className={`h-3.5 w-3.5 ${
@@ -65,13 +76,37 @@ export default function OverlayBar() {
                 : "text-emerald-600 dark:text-emerald-400"
             }`}
           >
-            {session?.connection_kind === "derp_relay" ? "中继" : "直连"}
+            {session?.connection_kind === "derp_relay" ? "中继" : "P2P直连"}
           </span>
           {session?.latency_ms != null && (
             <span className="font-mono text-slate-600 dark:text-slate-300">
               {session.latency_ms}ms
             </span>
           )}
+        </div>
+
+        {/* Transparent Clarity Badge (HEVC 4:4:4 · 1:1 · FPS) */}
+        <div className="flex items-center gap-1 border-r border-slate-200 pr-2.5 dark:border-white/10">
+          <span
+            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+              is444
+                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+            }`}
+          >
+            {is444 && <Sparkles className="h-2.5 w-2.5" />}
+            {codecLabel}
+          </span>
+          {session?.pixel_aligned && (
+            <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+              1:1
+            </span>
+          )}
+          {session?.fps ? (
+            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              {session.fps}Hz
+            </span>
+          ) : null}
         </div>
 
         <button

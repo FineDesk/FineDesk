@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   FolderArchive,
+  FolderOpen,
   KeyRound,
   Laptop,
   Lock,
@@ -24,6 +25,7 @@ import {
   Power,
   Radio,
   RefreshCw,
+  RotateCcw,
   Settings2,
   Share2,
   Shield,
@@ -43,6 +45,7 @@ import {
   bindSunshineCredentials,
   closeOverlayPreview,
   decideIncomingPairRequest,
+  exportDiagnosticsZip,
   exportPortableBundle,
   getHostPairingStatus,
   getHostSetupOverview,
@@ -54,10 +57,12 @@ import {
   launchTailscaleLogin,
   loadSavedDevices,
   oneClickEnableHost,
+  oneClickRestoreHost,
   openOverlayPreview,
   pairHostDevice,
   pingDeviceLatency,
   previewSunshineConfDiff,
+  revealFileInExplorer,
   runPreflight,
   saveDevices,
   setWindowTheme,
@@ -68,6 +73,7 @@ import {
 import type {
   CheckSeverity,
   DeviceCard,
+  DiagnosticExportResult,
   DownloadProgressEvent,
   HostPairingStatusView,
   HostSetupOverview,
@@ -78,6 +84,7 @@ import type {
   PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
+  RestoreHostResult,
   StreamStateEvent,
   SunshineDiffPreview,
   TailscalePeerSummary,
@@ -220,6 +227,17 @@ export default function App() {
   const [exportedBundle, setExportedBundle] = useState<PortableClientBundle | null>(null);
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [copiedRules, setCopiedRules] = useState(false);
+
+  // Diagnostics ZIP export & zero-residue host restore state
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagExportResult, setDiagExportResult] = useState<DiagnosticExportResult | null>(null);
+  const [restoreClearCreds, setRestoreClearCreds] = useState(true);
+  const [restoreRemoveFw, setRestoreRemoveFw] = useState(true);
+  const [restoreConfBak, setRestoreConfBak] = useState(false);
+  const [restoreStopSvc, setRestoreStopSvc] = useState(false);
+  const [restoringHost, setRestoringHost] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreHostResult | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   const showToast = (text: string, isError = false) => {
     setToastMsg({ text, isError });
@@ -825,6 +843,53 @@ export default function App() {
     setTimeout(() => setCopiedRules(false), 1800);
   };
 
+  const handleExportDiagZip = async () => {
+    setExportingDiag(true);
+    try {
+      const res = await exportDiagnosticsZip();
+      setDiagExportResult(res);
+      showToast(`诊断包已导出（已自动脱敏 ${res.redacted_entries_count} 项敏感字段）`);
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
+  const handleRevealDiagZip = async (path: string) => {
+    try {
+      await revealFileInExplorer(path);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleRestoreHost = async () => {
+    if (!restoreClearCreds && !restoreRemoveFw && !restoreConfBak && !restoreStopSvc) {
+      setRestoreError("请至少勾选一项需要还原或清理的内容");
+      return;
+    }
+    setRestoreError(null);
+    setRestoreResult(null);
+    setRestoringHost(true);
+    try {
+      const res = await oneClickRestoreHost({
+        restoreSunshineConf: restoreConfBak,
+        removeFirewallRules: restoreRemoveFw,
+        clearLocalCredentials: restoreClearCreds,
+        stopSunshineService: restoreStopSvc,
+      });
+      setRestoreResult(res);
+      setHostPairing(res.pairing_status);
+      void refreshAll();
+      showToast("无残留还原清理已完成！");
+    } catch (err) {
+      setRestoreError(String(err));
+    } finally {
+      setRestoringHost(false);
+    }
+  };
+
   const progressPercent = useMemo(() => {
     if (!downloadProgress) return 0;
     if (downloadProgress.stage === "done") return 100;
@@ -1246,14 +1311,45 @@ export default function App() {
                   以下底层防坑参数均由系统自动维护，仅在排查网络或画质异常时查看即可
                 </p>
               </div>
-              <button
-                onClick={refreshAll}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-                重新检测
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleExportDiagZip}
+                  disabled={exportingDiag}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-60"
+                >
+                  <FolderArchive className="h-3.5 w-3.5" />
+                  {exportingDiag ? "打包脱敏中..." : "导出脱敏诊断 ZIP"}
+                </button>
+                <button
+                  onClick={refreshAll}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                  重新检测
+                </button>
+              </div>
             </div>
+
+            {diagExportResult && (
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/85 p-3.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                <div className="min-w-0">
+                  <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                    脱敏诊断日志已导出（含 {diagExportResult.included_files.length} 个文件 · 已自动剥离{" "}
+                    {diagExportResult.redacted_entries_count} 项凭据/证书）
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
+                    {diagExportResult.zip_path}
+                  </div>
+                </div>
+                <button
+                  onClick={() => void handleRevealDiagZip(diagExportResult.zip_path)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  打开文件夹
+                </button>
+              </div>
+            )}
 
             <div className="flex items-center justify-between rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
               <div>
@@ -1412,6 +1508,83 @@ export default function App() {
                         </div>
                       ))}
                     </div>
+                  </div>
+                </div>
+
+                {/* Zero-Residue Host Restore / Disable Card */}
+                <div className="rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
+                        <RotateCcw className="h-4 w-4 text-rose-500" />
+                        无残留停用与系统还原
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        清理 FineDesk 在本机写入的防火墙规则、DPAPI 托管凭据或恢复备份前的原始配置，不留系统垃圾。
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
+                      <input
+                        type="checkbox"
+                        checked={restoreClearCreds}
+                        onChange={(e) => setRestoreClearCreds(e.target.checked)}
+                        className="rounded border-slate-300 text-rose-600"
+                      />
+                      <span>清空本机 DPAPI 托管凭据</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
+                      <input
+                        type="checkbox"
+                        checked={restoreRemoveFw}
+                        onChange={(e) => setRestoreRemoveFw(e.target.checked)}
+                        className="rounded border-slate-300 text-rose-600"
+                      />
+                      <span>清理 FineDesk 防火墙规则 (47995/3389)</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
+                      <input
+                        type="checkbox"
+                        checked={restoreConfBak}
+                        onChange={(e) => setRestoreConfBak(e.target.checked)}
+                        className="rounded border-slate-300 text-rose-600"
+                      />
+                      <span>从最近 .bak 还原 sunshine.conf</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
+                      <input
+                        type="checkbox"
+                        checked={restoreStopSvc}
+                        onChange={(e) => setRestoreStopSvc(e.target.checked)}
+                        className="rounded border-slate-300 text-rose-600"
+                      />
+                      <span>同时停止后台被控引擎服务</span>
+                    </label>
+                  </div>
+
+                  {restoreError && (
+                    <div className="mt-2.5 rounded-xl bg-rose-50 p-2.5 text-xs text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">
+                      {restoreError}
+                    </div>
+                  )}
+
+                  {restoreResult && (
+                    <pre className="mt-2.5 max-h-28 overflow-auto rounded-xl bg-slate-900 p-2.5 font-mono text-[11px] text-emerald-300">
+                      {restoreResult.logs.join("\n")}
+                    </pre>
+                  )}
+
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      disabled={restoringHost}
+                      onClick={handleRestoreHost}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-60 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                    >
+                      <RotateCcw className={`h-3.5 w-3.5 ${restoringHost ? "animate-spin" : ""}`} />
+                      {restoringHost ? "正在执行无残留清理..." : "执行无残留清理 / 还原"}
+                    </button>
                   </div>
                 </div>
               </>
@@ -1854,7 +2027,7 @@ export default function App() {
                       <div className="text-slate-500 dark:text-slate-400">
                         {hostOverview?.pairing_bridge_fw_ready
                           ? "已放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口 47995。"
-                          : "将自动放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口，严禁公网暴露。"}
+                          : "将自动放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口，绝不暴露公网。"}
                       </div>
                       <label className="flex cursor-pointer items-center gap-2 pt-0.5">
                         <input

@@ -323,6 +323,19 @@ pub async fn start_managed_stream(
         .map_err(|e| format!("启动 Moonlight 失败: {e}"))?;
     let pid = child.id();
 
+    let codec_label = match (cfg.video_codec, cfg.yuv444) {
+        (finedesk_core::model::VideoCodec::Hevc, true) => "HEVC 4:4:4",
+        (finedesk_core::model::VideoCodec::Hevc, false) => "HEVC 4:2:0",
+        (finedesk_core::model::VideoCodec::Av1, true) => "AV1 4:4:4",
+        (finedesk_core::model::VideoCodec::Av1, false) => "AV1 4:2:0",
+        (finedesk_core::model::VideoCodec::H264, true) => "H.264 4:4:4",
+        (finedesk_core::model::VideoCodec::H264, false) => "H.264",
+    };
+    let pixel_aligned = matches!(
+        cfg.window_mode,
+        finedesk_core::model::WindowMode::BorderlessFullscreen
+    ) && cfg.game_opts;
+
     let session = ActiveOverlaySession {
         host_name: card.name.clone(),
         host_ip: cfg.host.clone(),
@@ -331,6 +344,8 @@ pub async fn start_managed_stream(
         resolution_label: format!("{}x{}", cfg.width, cfg.height),
         fps: cfg.fps,
         bitrate_mbps: cfg.bitrate_kbps / 1000,
+        video_codec_label: codec_label.into(),
+        pixel_aligned,
         is_preview_mode: false,
     };
 

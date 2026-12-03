@@ -42,6 +42,12 @@ pub struct ElevatedApplyPlan {
     pub enable_scoped_rdp_100_64: bool,
     #[serde(default)]
     pub enable_pairing_bridge_fw_100_64: bool,
+    #[serde(default)]
+    pub restore_sunshine_conf_from_latest_bak: bool,
+    #[serde(default)]
+    pub remove_finedesk_firewall_rules: bool,
+    #[serde(default)]
+    pub stop_sunshine_service: bool,
     pub status_output_path: String,
 }
 
@@ -139,6 +145,24 @@ fn resolve_sunshine_exe_from_conf(conf_path: &Path) -> PathBuf {
         }
     }
     PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe")
+}
+
+fn find_latest_sunshine_conf_backup(conf_path: &Path) -> Option<PathBuf> {
+    let dir = conf_path.parent()?;
+    let mut backups: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("sunshine.conf.bak."))
+        })
+        .collect();
+    // Timestamp suffix `%Y%m%d_%H%M%S` sorts chronologically by filename
+    backups.sort();
+    backups.pop()
 }
 
 fn secure_delete_temp_plan(plan_path: &Path) {
@@ -498,6 +522,63 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         }
     }
 
+    // 8. Zero-residue cleanup / rollback: restore latest sunshine.conf.bak.*
+    if all_ok && plan.restore_sunshine_conf_from_latest_bak {
+        match find_latest_sunshine_conf_backup(&resolved_conf) {
+            Some(latest_bak) => match fs::copy(&latest_bak, &resolved_conf) {
+                Ok(_) => {
+                    let bak_s = latest_bak.to_string_lossy().into_owned();
+                    backup_path = Some(bak_s.clone());
+                    logs.push(format!("已从最近备份还原 sunshine.conf: {bak_s}"));
+                    if !plan.stop_sunshine_service {
+                        let _ = Command::new("net")
+                            .args(["stop", "SunshineService"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status();
+                        std::thread::sleep(Duration::from_millis(800));
+                        let _ = Command::new("net")
+                            .args(["start", "SunshineService"])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status();
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    logs.push(format!("还原 sunshine.conf 备份失败: {e}"));
+                }
+            },
+            None => {
+                logs.push("未找到 FineDesk 写入的 sunshine.conf.bak.* 备份，已保持原配置不动".into());
+            }
+        }
+    }
+
+    // 9. Remove all FineDesk-created Windows Firewall rules (zero residue)
+    if all_ok && plan.remove_finedesk_firewall_rules {
+        for rule_name in [FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME] {
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={rule_name}"),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        logs.push("已彻底清理 FineDesk 创建的全部内网防火墙规则（47995 与 3389）".into());
+    }
+
+    // 10. Optional stop SunshineService when user disables host mode
+    if all_ok && plan.stop_sunshine_service {
+        let _ = Command::new("net")
+            .args(["stop", "SunshineService"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        logs.push("已停止本机后台被控引擎服务（SunshineService）".into());
+    }
+
     let res = ElevatedApplyResult {
         success: all_ok,
         logs,
@@ -539,5 +620,29 @@ mod tests {
         assert!(parsed.reset_sunshine_creds.is_none());
         assert!(!parsed.apply_optimal_sunshine_config);
         assert!(parsed.enable_pairing_bridge_fw_100_64);
+        assert!(!parsed.restore_sunshine_conf_from_latest_bak);
+        assert!(!parsed.remove_finedesk_firewall_rules);
+        assert!(!parsed.stop_sunshine_service);
+    }
+
+    #[test]
+    fn picks_chronologically_latest_sunshine_conf_backup() {
+        let tmp = std::env::temp_dir().join(format!("finedesk_bak_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let conf = tmp.join("sunshine.conf");
+        fs::write(&conf, "cur").unwrap();
+        fs::write(tmp.join("sunshine.conf.bak.20261202_100000"), "old").unwrap();
+        fs::write(tmp.join("sunshine.conf.bak.20261203_143000"), "newest").unwrap();
+        fs::write(tmp.join("sunshine.conf.bak.20261203_090000"), "mid").unwrap();
+
+        let latest = find_latest_sunshine_conf_backup(&conf).unwrap();
+        assert!(latest
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with("20261203_143000"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

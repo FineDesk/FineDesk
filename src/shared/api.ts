@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
   DeviceCard,
+  DiagnosticExportResult,
   HostPairingStatusView,
   HostSetupOverview,
   MoonlightRuntimeStatus,
@@ -9,6 +10,7 @@ import type {
   PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
+  RestoreHostResult,
   SmartConnectResult,
   StreamHotkey,
   StreamLaunchConfig,
@@ -115,6 +117,28 @@ export function autoInitSunshineNow(): Promise<HostPairingStatusView> {
 
 export function launchTailscaleLogin(): Promise<void> {
   return invoke<void>("launch_tailscale_login");
+}
+
+export function exportDiagnosticsZip(): Promise<DiagnosticExportResult> {
+  return invoke<DiagnosticExportResult>("export_diagnostics_zip");
+}
+
+export function revealFileInExplorer(path: string): Promise<void> {
+  return invoke<void>("reveal_file_in_explorer", { path });
+}
+
+export function oneClickRestoreHost(options: {
+  restoreSunshineConf: boolean;
+  removeFirewallRules: boolean;
+  clearLocalCredentials: boolean;
+  stopSunshineService: boolean;
+}): Promise<RestoreHostResult> {
+  return invoke<RestoreHostResult>("one_click_restore_host", {
+    restoreSunshineConf: options.restoreSunshineConf,
+    removeFirewallRules: options.removeFirewallRules,
+    clearLocalCredentials: options.clearLocalCredentials,
+    stopSunshineService: options.stopSunshineService,
+  });
 }
 
 export function bindSunshineCredentials(

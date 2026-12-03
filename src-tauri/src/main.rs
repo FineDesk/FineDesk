@@ -32,6 +32,41 @@ fn main() {
         return;
     }
 
+    // Headless sanitized diagnostics export CLI:
+    // FineDesk.exe --export-diag-zip
+    if args.iter().any(|a| a == "--export-diag-zip") {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let report = rt.block_on(finedesk_core::engines::preflight::run_host_preflight());
+        let out_dir = finedesk_core::engines::diagnostics::default_diagnostics_output_dir();
+        let ml_dir = finedesk_core::engines::installer::default_moonlight_runtime_dir();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let pairing_path = exe_dir.join("finedesk-data").join("host-pairing.json");
+        let fw = finedesk_core::platform::probe_pairing_bridge_firewall_rule();
+        match finedesk_core::engines::diagnostics::export_sanitized_diagnostics_zip(
+            &out_dir,
+            &report,
+            &ml_dir,
+            &pairing_path,
+            fw,
+            false,
+        ) {
+            Ok(res) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                );
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("EXPORT_ERR: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Headless SHA256 check against locked upstream manifest:
     // FineDesk.exe --verify-moonlight-zip "<path.zip>"
     if let Some(idx) = args.iter().position(|a| a == "--verify-moonlight-zip") {
