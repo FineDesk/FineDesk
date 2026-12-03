@@ -168,6 +168,7 @@ pub fn run() {
             commands::client::close_overlay_preview,
             commands::overlay::trigger_overlay_hotkey,
             commands::overlay::set_overlay_click_through,
+            commands::overlay::set_overlay_pinned,
             commands::overlay::get_overlay_session_state,
         ])
         .run(tauri::generate_context!())

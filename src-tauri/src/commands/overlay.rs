@@ -55,6 +55,12 @@ pub async fn set_overlay_click_through(app: AppHandle, ignore: bool) -> Result<(
 }
 
 #[tauri::command]
+pub async fn set_overlay_pinned(pinned: bool) -> Result<(), String> {
+    crate::overlay_manager::set_overlay_pinned(pinned);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_overlay_session_state(
     app: AppHandle,
 ) -> Result<ActiveOverlaySession, String> {

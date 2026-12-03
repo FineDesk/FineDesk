@@ -254,6 +254,10 @@ export function setOverlayClickThrough(ignore: boolean): Promise<void> {
   return invoke<void>("set_overlay_click_through", { ignore });
 }
 
+export function setOverlayPinned(pinned: boolean): Promise<void> {
+  return invoke<void>("set_overlay_pinned", { pinned });
+}
+
 export function getOverlaySessionState(): Promise<ActiveOverlaySession> {
   return invoke<ActiveOverlaySession>("get_overlay_session_state");
 }

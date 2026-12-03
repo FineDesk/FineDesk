@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -7,10 +7,15 @@ use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::stop_managed_stream;
 
 pub const OVERLAY_LABEL: &str = "overlay";
-const OVERLAY_WIDTH: f64 = 640.0;
+const OVERLAY_WIDTH: f64 = 680.0;
 const OVERLAY_HEIGHT: f64 = 56.0;
 
 static OVERLAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_PINNED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_overlay_pinned(pinned: bool) {
+    OVERLAY_PINNED.store(pinned, Ordering::SeqCst);
+}
 
 fn raise_window_topmost(ov: &tauri::WebviewWindow) {
     let _ = ov.set_always_on_top(true);
@@ -22,16 +27,18 @@ fn raise_window_topmost(ov: &tauri::WebviewWindow) {
     }
 }
 
-/// Spawn or re-expand the top-center trigger overlay bar and start a single authoritative
-/// watcher task that handles:
-/// 1) Re-asserting `HWND_TOPMOST` above borderless fullscreen Moonlight
-/// 2) Expanding smoothly when cursor enters the top-center 8px trigger zone
-/// 3) Collapsing & enabling click-through after 3.5 seconds idle (zero JS/Rust desync)
-/// 4) Physical OS-level hotkey fallback (`Ctrl+Alt+Shift+Q` to quit, `Ctrl+Alt+Home` to reveal)
+/// Spawn or re-expand the top-center control overlay bar and run a single authoritative watcher:
+/// 1) Keeps `HWND_TOPMOST` continuously asserted during active streaming so DX11 borderless
+///    fullscreen Moonlight never buries the top pull-tab handle or expanded control bar.
+/// 2) Stays expanded for 6 seconds on stream start (past Moonlight's 2-3s connection splash)
+///    before tucking into a visible sleek top-center pull-tab handle (unless pinned).
+/// 3) Expands smoothly when cursor hits the top-center 10px trigger zone (or `Ctrl+Alt+Home`).
+/// 4) Provides OS-level physical `Ctrl+Alt+Shift+Q` quit fallback via `GetAsyncKeyState`.
 pub fn spawn_overlay_window(
     app: &AppHandle,
     session: ActiveOverlaySession,
 ) -> Result<(), String> {
+    OVERLAY_PINNED.store(false, Ordering::SeqCst);
     {
         let state = app.state::<AppState>();
         let mut guard = state
@@ -91,10 +98,10 @@ pub fn spawn_overlay_window(
 
     tauri::async_runtime::spawn(async move {
         let mut expanded = true;
-        // Give Moonlight ~4s to finish opening fullscreen while overlay stays visible on top
-        let mut last_active = tokio::time::Instant::now() + Duration::from_millis(800);
+        // Stay visibly open for 6 seconds after launch so user clearly sees the live bar
+        // AFTER Moonlight's 2-3s startup splash completes.
+        let mut last_active = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut tick_idx: u32 = 0;
-        let mut quit_triggered = false;
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
 
         loop {
@@ -107,13 +114,6 @@ pub fn spawn_overlay_window(
             };
             tick_idx = tick_idx.wrapping_add(1);
 
-            // 1. Re-assert HWND_TOPMOST periodically during initial 12s so Moonlight's newly
-            //    created DX11 borderless fullscreen window never buries our overlay bar.
-            if tick_idx <= 240 && tick_idx % 10 == 0 {
-                raise_window_topmost(&ov);
-            }
-
-            // 2. Physical OS-level hotkey fallback (works even if Moonlight/IME swallows keys)
             let is_live_stream = {
                 let st = app_handle.state::<AppState>();
                 st.active_session
@@ -122,10 +122,17 @@ pub fn spawn_overlay_window(
                     .and_then(|g| g.as_ref().map(|s| !s.is_preview_mode))
                     .unwrap_or(false)
             };
+
+            // 1. Keep HWND_TOPMOST continuously asserted during live streaming (every 0.5s in first
+            //    15s, then every 1.5s) so Moonlight DX11 DirectFlip never buries our top pull-tab.
+            if (tick_idx <= 300 && tick_idx % 10 == 0) || (is_live_stream && tick_idx % 30 == 0) {
+                raise_window_topmost(&ov);
+            }
+
+            // 2. Physical OS-level hotkey fallback (works regardless of IME or Moonlight hook)
             if let Some(action) = finedesk_core::platform::poll_physical_stream_hotkey() {
                 match action {
-                    "quit" if is_live_stream && !quit_triggered => {
-                        quit_triggered = true;
+                    "quit" if is_live_stream => {
                         let h_quit = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             let _ = stop_managed_stream(&h_quit).await;
@@ -133,7 +140,7 @@ pub fn spawn_overlay_window(
                         break;
                     }
                     "show_overlay" => {
-                        last_active = tokio::time::Instant::now() + Duration::from_secs(2);
+                        last_active = tokio::time::Instant::now() + Duration::from_secs(3);
                         expanded = true;
                         raise_window_topmost(&ov);
                         let _ = ov.set_ignore_cursor_events(false);
@@ -145,16 +152,17 @@ pub fn spawn_overlay_window(
             }
 
             // 3. Cursor top-center trigger zone (physical DPI pixels)
+            let pinned = OVERLAY_PINNED.load(Ordering::SeqCst);
             let (left, right, height) = match (ov.outer_position(), ov.outer_size()) {
                 (Ok(pos), Ok(size)) => (pos.x, pos.x + size.width as i32, size.height as i32),
                 _ => (fallback_left, fallback_right, OVERLAY_HEIGHT as i32),
             };
             if let Some((cx, cy)) = finedesk_core::platform::get_cursor_position() {
-                let in_top_trigger = cy <= 8 && cx >= (left - 50) && cx <= (right + 50);
+                let in_top_trigger = cy <= 10 && cx >= (left - 60) && cx <= (right + 60);
                 let in_expanded_zone =
                     expanded && cy <= (height + 24) && cx >= (left - 24) && cx <= (right + 24);
 
-                if in_top_trigger || in_expanded_zone {
+                if pinned || in_top_trigger || in_expanded_zone {
                     last_active = tokio::time::Instant::now();
                     if !expanded {
                         expanded = true;
@@ -164,14 +172,14 @@ pub fn spawn_overlay_window(
                     }
                 } else if expanded
                     && tokio::time::Instant::now().saturating_duration_since(last_active)
-                        >= Duration::from_millis(3200)
+                        >= Duration::from_secs(3)
                 {
                     expanded = false;
                     let _ = ov.set_ignore_cursor_events(true);
                     let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", false);
                 }
-            } else if expanded && tick_idx >= 70 {
-                // Fallback only if `GetCursorPos` is denied (e.g. non-interactive session)
+            } else if !pinned && expanded && tick_idx >= 120 {
+                // Fallback only if `GetCursorPos` is denied (non-interactive session)
                 expanded = false;
                 let _ = ov.set_ignore_cursor_events(true);
                 let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", false);
@@ -184,6 +192,7 @@ pub fn spawn_overlay_window(
 
 pub fn destroy_overlay_window(app: &AppHandle) -> Result<(), String> {
     OVERLAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
+    OVERLAY_PINNED.store(false, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window(OVERLAY_LABEL) {
         win.close()
             .map_err(|e| format!("关闭顶边悬浮条失败: {e}"))?;

@@ -1238,13 +1238,22 @@ export default function App() {
                     ）· 鼠标移至屏幕顶部正中可呼出隐形控制条
                   </span>
                 </div>
-                <button
-                  onClick={handleStopStream}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs font-medium text-white hover:bg-rose-500"
-                >
-                  <Power className="h-3.5 w-3.5" />
-                  断开连接
-                </button>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    onClick={() => void openOverlayPreview()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:border-blue-500/30 dark:bg-slate-900 dark:text-sky-300"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    呼出顶边条
+                  </button>
+                  <button
+                    onClick={handleStopStream}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs font-medium text-white hover:bg-rose-500"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    断开连接
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1584,6 +1593,13 @@ export default function App() {
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  onClick={handleToggleOverlay}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  {overlayVisible ? "关闭顶边条预览" : "顶边条样式预览"}
+                </button>
                 <button
                   onClick={handleExportDiagZip}
                   disabled={exportingDiag}
@@ -1940,18 +1956,6 @@ export default function App() {
               开启允许被控
             </button>
           )}
-
-          <button
-            onClick={handleToggleOverlay}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
-              overlayVisible
-                ? "bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300"
-                : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            {overlayVisible ? "关悬浮条" : "顶边条"}
-          </button>
 
           <button
             onClick={handleOpenShareModal}

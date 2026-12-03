@@ -1,11 +1,16 @@
 import { useEffect, useState } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { Activity, Monitor, Power, Sparkles, Wifi } from "lucide-react";
-import { getOverlaySessionState, triggerOverlayHotkey } from "../shared/api";
+import { Activity, Monitor, Pin, Power, Sparkles, Wifi } from "lucide-react";
+import {
+  getOverlaySessionState,
+  setOverlayPinned,
+  triggerOverlayHotkey,
+} from "../shared/api";
 import type { ActiveOverlaySession, StreamHotkey } from "../shared/types";
 
 export default function OverlayBar() {
   const [expanded, setExpanded] = useState(true);
+  const [pinned, setPinned] = useState(false);
   const [session, setSession] = useState<ActiveOverlaySession | null>(null);
 
   useEffect(() => {
@@ -34,41 +39,62 @@ export default function OverlayBar() {
     void triggerOverlayHotkey(hotkey);
   };
 
+  const togglePin = () => {
+    const next = !pinned;
+    setPinned(next);
+    void setOverlayPinned(next);
+  };
+
   const codecLabel = session?.video_codec_label || "HEVC 4:4:4";
   const is444 = codecLabel.includes("4:4:4");
+  const isPreview = Boolean(session?.is_preview_mode);
 
   return (
-    <div className="flex h-full w-full items-start justify-center bg-transparent">
+    <div className="relative flex h-full w-full items-start justify-center bg-transparent">
+      {/* Sleek visible top-center pull-tab handle when collapsed (never invisible!) */}
+      <div
+        className={`pointer-events-none absolute top-0 left-1/2 flex h-2.5 w-24 -translate-x-1/2 items-center justify-center rounded-b-full border border-t-0 border-white/25 bg-slate-900/75 shadow-sm backdrop-blur-sm transition-opacity duration-200 ${
+          expanded ? "opacity-0" : "opacity-90"
+        }`}
+      >
+        <span className="h-0.5 w-8 rounded-full bg-sky-400/90" />
+      </div>
+
+      {/* Main Control Bar */}
       <div
         className={`flex items-center gap-1.5 rounded-b-2xl border border-t-0 border-slate-200/85 bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-lg backdrop-blur-md transition-all duration-200 ease-out dark:border-white/15 dark:bg-slate-900/92 dark:text-slate-100 ${
-          expanded
-            ? "translate-y-0 opacity-100"
-            : "-translate-y-[calc(100%-3px)] opacity-45"
+          expanded ? "translate-y-0 opacity-100" : "-translate-y-full opacity-0"
         }`}
       >
         {/* Transport status + RTT */}
         <div className="flex items-center gap-1.5 border-r border-slate-200 pr-2.5 dark:border-white/10">
           <Wifi
             className={`h-3.5 w-3.5 ${
-              session?.connection_kind === "derp_relay"
+              isPreview
                 ? "text-amber-500"
-                : "text-emerald-500"
+                : session?.connection_kind === "derp_relay"
+                  ? "text-amber-500"
+                  : "text-emerald-500"
             }`}
           />
           <span
             className={`font-medium ${
-              session?.connection_kind === "derp_relay"
+              isPreview
                 ? "text-amber-600 dark:text-amber-400"
-                : "text-emerald-600 dark:text-emerald-400"
+                : session?.connection_kind === "derp_relay"
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-emerald-600 dark:text-emerald-400"
             }`}
           >
-            {session?.connection_kind === "derp_relay"
-              ? "中继"
-              : session?.connection_kind === "lan_direct"
-                ? "局域网直连"
-                : "P2P直连"}
+            {isPreview
+              ? "样式预览"
+              : session?.connection_kind === "derp_relay"
+                ? "中继"
+                : session?.connection_kind === "lan_direct"
+                  ? "局域网直连"
+                  : "P2P直连"}
           </span>
-          {session?.latency_ms != null && (
+          {!isPreview && session?.latency_ms != null && (
             <span className="font-mono text-slate-600 dark:text-slate-300">
               {session.latency_ms}ms
             </span>
@@ -123,6 +149,18 @@ export default function OverlayBar() {
           className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100"
         >
           <Activity className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          onClick={togglePin}
+          title={pinned ? "取消固定（恢复自动收起）" : "固定顶边条不自动收起"}
+          className={`rounded-lg p-1.5 transition ${
+            pinned
+              ? "bg-blue-50 text-blue-600 dark:bg-blue-500/20 dark:text-sky-300"
+              : "text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100"
+          }`}
+        >
+          <Pin className="h-3.5 w-3.5" />
         </button>
 
         <button
