@@ -1,25 +1,43 @@
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+    RegQueryValueExW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, w};
 
-use crate::engines::sunshine::{SunshineConfigOptions, merge_optimal_sunshine_conf};
-use crate::platform::windows::firewall::FINEDESK_RDP_RULE_NAME;
+use crate::engines::sunshine::{
+    SunshineConfigOptions, merge_optimal_sunshine_conf, resolve_real_config_path,
+};
+use crate::platform::windows::firewall::{
+    FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElevatedApplyPlan {
+    #[serde(default)]
+    pub install_sunshine_msi_path: Option<String>,
+    #[serde(default)]
+    pub install_tailscale_msi_path: Option<String>,
+    #[serde(default)]
     pub sunshine_config_path: Option<String>,
+    #[serde(default)]
+    pub apply_optimal_sunshine_config: bool,
     pub sync_refresh_rate: bool,
     pub use_nvenc: bool,
+    #[serde(default)]
+    pub reset_sunshine_creds: Option<(String, String)>,
     pub restart_sunshine_service: bool,
     pub enable_scoped_rdp_100_64: bool,
     #[serde(default)]
@@ -39,6 +57,121 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn read_sunshine_image_path_from_registry() -> Option<String> {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Services\SunshineService"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+
+    let mut data_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("ImagePath"),
+            None,
+            Some(&mut data_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q1.is_err() || byte_len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("ImagePath"),
+            None,
+            Some(&mut data_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2.is_err() {
+        return None;
+    }
+
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(
+        std::ffi::OsString::from_wide(&buf[..len])
+            .to_string_lossy()
+            .trim()
+            .to_string(),
+    )
+}
+
+fn resolve_sunshine_conf_after_install(explicit: Option<&str>) -> PathBuf {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(img) = read_sunshine_image_path_from_registry() {
+        return resolve_real_config_path(&img);
+    }
+    PathBuf::from(r"C:\Program Files\Sunshine\config\sunshine.conf")
+}
+
+fn resolve_sunshine_exe_from_conf(conf_path: &Path) -> PathBuf {
+    // conf_path = C:\Program Files\Sunshine\config\sunshine.conf -> parent -> parent -> sunshine.exe
+    if let Some(root) = conf_path.parent().and_then(Path::parent) {
+        let candidate = root.join("sunshine.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe")
+}
+
+fn secure_delete_temp_plan(plan_path: &Path) {
+    if let Ok(meta) = fs::metadata(plan_path) {
+        let zeros = vec![0u8; (meta.len() as usize).min(65536)];
+        let _ = fs::write(plan_path, zeros);
+    }
+    let _ = fs::remove_file(plan_path);
+}
+
+fn run_msi_silent_install(msi_path: &str, extra_props: &[&str]) -> Result<i32, String> {
+    if !Path::new(msi_path).is_file() {
+        return Err(format!("安装包不存在: {msi_path}"));
+    }
+    let mut cmd = Command::new("msiexec.exe");
+    cmd.arg("/i")
+        .arg(msi_path)
+        .arg("/qn")
+        .arg("/norestart");
+    for prop in extra_props {
+        cmd.arg(prop);
+    }
+    let status = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("启动 msiexec 静默安装失败: {e}"))?;
+    let code = status.code().unwrap_or(-1);
+    // 0 = success, 3010 = success (reboot recommended)
+    if code == 0 || code == 3010 {
+        Ok(code)
+    } else {
+        Err(format!("msiexec 静默安装返回错误码 {code}"))
+    }
 }
 
 /// Launch current FineDesk executable elevated (`runas`) with `--elevated-apply <plan_path>`.
@@ -61,7 +194,7 @@ pub fn launch_self_elevated(plan_path: &Path) -> Result<(), String> {
 
     if (result.0 as isize) <= 32 {
         return Err(format!(
-            "UAC 提权请求被取消或启动失败（ShellExecuteW 返回码: {}）",
+            "管理员授权被取消或启动失败（ShellExecuteW 返回码: {}）",
             result.0 as isize
         ));
     }
@@ -87,6 +220,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
     let plan: ElevatedApplyPlan = match serde_json::from_str(&raw) {
         Ok(p) => p,
         Err(e) => {
+            secure_delete_temp_plan(plan_path);
             return ElevatedApplyResult {
                 success: false,
                 logs: vec![format!("解析部署计划 JSON 失败: {e}")],
@@ -95,19 +229,63 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         }
     };
 
-    let mut all_ok = true;
+    // Immediately wipe temporary plan file so any ephemeral takeover secret never lingers on disk.
+    secure_delete_temp_plan(plan_path);
 
-    // 1. Backup and write optimal sunshine.conf
-    if let Some(cfg_str) = &plan.sunshine_config_path {
-        let cfg_path = PathBuf::from(cfg_str);
-        if let Some(parent) = cfg_path.parent() {
+    let mut all_ok = true;
+    let mut sunshine_touched = false;
+
+    // 1. Silent install Sunshine MSI (if missing)
+    if let Some(msi_path) = plan
+        .install_sunshine_msi_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match run_msi_silent_install(msi_path, &[]) {
+            Ok(code) => {
+                sunshine_touched = true;
+                logs.push(format!("已静默安装超清被控引擎服务（退出码 {code}）"));
+            }
+            Err(e) => {
+                all_ok = false;
+                logs.push(format!("静默安装被控引擎失败: {e}"));
+            }
+        }
+    }
+
+    // 2. Silent install Tailscale MSI (if missing & requested)
+    if all_ok {
+        if let Some(msi_path) = plan
+            .install_tailscale_msi_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match run_msi_silent_install(msi_path, &["TS_UNATTENDEDMODE=always"]) {
+                Ok(code) => {
+                    logs.push(format!("已静默安装安全组网组件 Tailscale（退出码 {code}）"));
+                }
+                Err(e) => {
+                    all_ok = false;
+                    logs.push(format!("静默安装 Tailscale 失败: {e}"));
+                }
+            }
+        }
+    }
+
+    // 3. Backup and write optimal sunshine.conf
+    let resolved_conf = resolve_sunshine_conf_after_install(plan.sunshine_config_path.as_deref());
+    let should_apply_conf = plan.apply_optimal_sunshine_config || plan.sunshine_config_path.is_some();
+    if all_ok && should_apply_conf {
+        if let Some(parent) = resolved_conf.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
-        if cfg_path.exists() {
+        let existing = fs::read_to_string(&resolved_conf).unwrap_or_default();
+        if resolved_conf.exists() {
             let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let bak = cfg_path.with_extension(format!("conf.bak.{stamp}"));
-            match fs::copy(&cfg_path, &bak) {
+            let bak = resolved_conf.with_extension(format!("conf.bak.{stamp}"));
+            match fs::copy(&resolved_conf, &bak) {
                 Ok(_) => {
                     let bak_s = bak.to_string_lossy().into_owned();
                     logs.push(format!("已备份原配置至: {bak_s}"));
@@ -127,42 +305,102 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 revert_delay_ms: 1500,
             };
             let (merged, diffs) = merge_optimal_sunshine_conf(&existing, &opts);
-            match fs::write(&cfg_path, merged) {
-                Ok(_) => {
-                    logs.push(format!("已写入优化后的 sunshine.conf（变更 {} 项）", diffs.len()));
-                }
-                Err(e) => {
-                    all_ok = false;
-                    logs.push(format!("写入 sunshine.conf 失败: {e}"));
+            if diffs.is_empty() && resolved_conf.exists() {
+                logs.push("底层画质配置文件已符合最佳基线，无需重复修改".into());
+            } else {
+                match fs::write(&resolved_conf, merged) {
+                    Ok(_) => {
+                        sunshine_touched = true;
+                        logs.push(format!(
+                            "已应用 1:1 像素对齐与 4:4:4 优化参数（变更 {} 项）",
+                            diffs.len()
+                        ));
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        logs.push(format!("写入底层配置文件失败: {e}"));
+                    }
                 }
             }
         }
     }
 
-    // 2. Restart SunshineService cleanly if requested
-    if all_ok && plan.restart_sunshine_service {
+    // 4. Optional lossless credential takeover via official `sunshine.exe <conf> --creds <user> <pass>`
+    if all_ok {
+        if let Some((ref user, ref pass)) = plan.reset_sunshine_creds {
+            let exe_path = resolve_sunshine_exe_from_conf(&resolved_conf);
+            let work_dir = exe_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Sunshine"));
+            let mut cmd = Command::new(&exe_path);
+            cmd.current_dir(&work_dir);
+            if resolved_conf.exists() {
+                cmd.arg(&resolved_conf);
+            }
+            cmd.args(["--creds", user.as_str(), pass.as_str()])
+                .creation_flags(CREATE_NO_WINDOW);
+
+            match cmd.status() {
+                Ok(s) if s.success() => {
+                    sunshine_touched = true;
+                    logs.push("已由 FineDesk 无损接管本机被控服务内部凭据（保留原有已配对设备）".into());
+                }
+                Ok(s) => {
+                    all_ok = false;
+                    logs.push(format!("托管重置底层服务凭据返回非零退出码: {s}"));
+                }
+                Err(e) => {
+                    all_ok = false;
+                    logs.push(format!("调用底层服务凭据接口失败: {e}"));
+                }
+            }
+        }
+    }
+
+    // 5. Start or restart SunshineService cleanly when required
+    if all_ok && (plan.restart_sunshine_service || sunshine_touched) {
         let _ = Command::new("net")
             .args(["stop", "SunshineService"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-        let start_status = Command::new("net")
+        std::thread::sleep(Duration::from_millis(1200));
+
+        let start_out = Command::new("net")
             .args(["start", "SunshineService"])
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        match start_status {
-            Ok(s) if s.success() => logs.push("已重启 SunshineService（编码器探测需 15-25 秒）".into()),
-            Ok(s) => {
-                all_ok = false;
-                logs.push(format!("启动 SunshineService 返回非零状态: {s}"));
+            .output();
+        match start_out {
+            Ok(o) if o.status.success() => {
+                logs.push("已启动被控引擎服务（硬件编码器初始化约需 15-25 秒）".into());
+            }
+            Ok(o) => {
+                // Exit code 2 often means service is already running; check with `sc query`
+                let query_running = Command::new("sc")
+                    .args(["query", "SunshineService"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .ok()
+                    .is_some_and(|q| String::from_utf8_lossy(&q.stdout).contains("RUNNING"));
+                if query_running {
+                    logs.push("被控引擎服务已在运行中".into());
+                } else {
+                    all_ok = false;
+                    logs.push(format!(
+                        "启动被控引擎服务返回非零状态: {:?} {}",
+                        o.status.code(),
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ));
+                }
             }
             Err(e) => {
                 all_ok = false;
-                logs.push(format!("重启 SunshineService 异常: {e}"));
+                logs.push(format!("启动被控引擎服务异常: {e}"));
             }
         }
     }
 
-    // 3. Strictly scoped emergency RDP rule (ONLY 100.64.0.0/10)
+    // 6. Strictly scoped emergency RDP rule (ONLY 100.64.0.0/10)
     if all_ok && plan.enable_scoped_rdp_100_64 {
         let _ = Command::new("reg")
             .args([
@@ -179,7 +417,6 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
 
-        // Remove any previous FineDesk rule and re-create strictly locked to Tailscale CGNAT range
         let _ = Command::new("netsh")
             .args([
                 "advfirewall",
@@ -209,7 +446,10 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
 
         match fw {
             Ok(s) if s.success() => {
-                logs.push("已启用仅限 100.64.0.0/10 入站的应急 RDP 防火墙规则（未强杀 TermService）".into());
+                logs.push(
+                    "已启用仅限 Tailscale (100.64.0.0/10) 入站的应急 RDP 防火墙规则（未强杀 TermService）"
+                        .into(),
+                );
             }
             _ => {
                 all_ok = false;
@@ -218,7 +458,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         }
     }
 
-    // 4. Strictly scoped FineDesk pairing bridge rule (ONLY 100.64.0.0/10 TCP 47995)
+    // 7. Strictly scoped FineDesk pairing bridge rule (ONLY 100.64.0.0/10 TCP 47995)
     if all_ok && plan.enable_pairing_bridge_fw_100_64 {
         let _ = Command::new("netsh")
             .args([
@@ -226,7 +466,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 "firewall",
                 "delete",
                 "rule",
-                "name=FineDesk-PairingBridge-TailscaleOnly",
+                &format!("name={FINEDESK_PAIRING_BRIDGE_RULE_NAME}"),
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
@@ -237,7 +477,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 "firewall",
                 "add",
                 "rule",
-                "name=FineDesk-PairingBridge-TailscaleOnly",
+                &format!("name={FINEDESK_PAIRING_BRIDGE_RULE_NAME}"),
                 "dir=in",
                 "action=allow",
                 "protocol=TCP",
@@ -269,4 +509,35 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_sunshine_exe_from_parent_of_config_dir() {
+        let conf = Path::new(r"C:\Program Files\Sunshine\config\sunshine.conf");
+        let exe = resolve_sunshine_exe_from_conf(conf);
+        assert_eq!(exe, PathBuf::from(r"C:\Program Files\Sunshine\sunshine.exe"));
+    }
+
+    #[test]
+    fn deserializes_legacy_plan_json_without_m2_fields() {
+        let legacy = r#"{
+            "sunshine_config_path": null,
+            "sync_refresh_rate": true,
+            "use_nvenc": true,
+            "restart_sunshine_service": false,
+            "enable_scoped_rdp_100_64": false,
+            "enable_pairing_bridge_fw_100_64": true,
+            "status_output_path": "C:\\Temp\\out.json"
+        }"#;
+        let parsed: ElevatedApplyPlan = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.install_sunshine_msi_path.is_none());
+        assert!(parsed.install_tailscale_msi_path.is_none());
+        assert!(parsed.reset_sunshine_creds.is_none());
+        assert!(!parsed.apply_optimal_sunshine_config);
+        assert!(parsed.enable_pairing_bridge_fw_100_64);
+    }
 }

@@ -196,14 +196,59 @@ export interface IncomingPairApproval {
   error: string | null;
 }
 
+export type SunshineAuthState = "unreachable" | "uninitialized" | "configured";
+
 export interface HostPairingStatusView {
   access_password: string;
   allow_password_pairing: boolean;
   sunshine_bound: boolean;
   sunshine_username: string | null;
+  credentials_encrypted: boolean;
+  sunshine_auth_state: SunshineAuthState;
+  firewall_rule_present: boolean;
   bridge_listen_ip: string | null;
   bridge_port: number;
   pending_requests: IncomingPairApproval[];
+}
+
+export interface HostInstallerAvailability {
+  sunshine_version: string;
+  sunshine_size_mb: number;
+  sunshine_local_msi: string | null;
+  tailscale_version: string;
+  tailscale_size_mb: number;
+  tailscale_local_msi: string | null;
+}
+
+export interface HostSetupOverview {
+  sunshine_installed: boolean;
+  sunshine_running: boolean;
+  sunshine_ports_ready: boolean;
+  sunshine_auth_state: SunshineAuthState;
+  sunshine_bound: boolean;
+  credentials_encrypted: boolean;
+  config_diff_count: number;
+  tailscale_installed: boolean;
+  tailscale_running: boolean;
+  tailscale_ipv4: string | null;
+  pairing_bridge_fw_ready: boolean;
+  rdp_scoped_fw_ready: boolean;
+  installers: HostInstallerAvailability;
+  needs_uac_for_enable: boolean;
+}
+
+export interface HostSetupProgressEvent {
+  stage: string;
+  message: string;
+  percent: number;
+}
+
+export interface OneClickHostResult {
+  success: boolean;
+  logs: string[];
+  backup_path: string | null;
+  pairing_status: HostPairingStatusView;
+  needs_tailscale_login: boolean;
 }
 
 export type SmartConnectResult =

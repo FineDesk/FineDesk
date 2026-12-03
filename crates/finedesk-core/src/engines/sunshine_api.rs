@@ -3,6 +3,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 const SUNSHINE_LOCAL_BASE: &str = "https://127.0.0.1:47990";
+pub const MANAGED_SUNSHINE_USERNAME: &str = "finedesk";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SunshineAuthState {
+    /// Local Sunshine HTTPS WebUI (`127.0.0.1:47990`) is not reachable.
+    Unreachable,
+    /// Fresh install with no WebUI password configured yet (`GET /api/pin` redirects `302 /welcome`).
+    /// Can be silently initialized via `POST /api/password` without restarting SunshineService.
+    Uninitialized,
+    /// WebUI credentials already exist (`GET /api/pin` returns `401 Unauthorized` without auth).
+    Configured,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PendingPairingEntry {
@@ -39,39 +52,158 @@ struct SavePinResponse {
     error: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct InitPasswordPayload<'a> {
+    #[serde(rename = "newUsername")]
+    new_username: &'a str,
+    #[serde(rename = "newPassword")]
+    new_password: &'a str,
+    #[serde(rename = "confirmNewPassword")]
+    confirm_new_password: &'a str,
+}
+
 fn build_local_client() -> Result<reqwest::Client, String> {
-    // Strictly only used against 127.0.0.1:47990 self-signed Sunshine local WebUI
+    // Strictly only used against 127.0.0.1:47990 self-signed Sunshine local WebUI.
+    // Disable redirect following so `302 /welcome` on fresh installs is detected cleanly.
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .build()
-        .map_err(|e| format!("创建本地 Sunshine API 客户端失败: {e}"))
+        .map_err(|e| format!("创建本地被控引擎 API 客户端失败: {e}"))
+}
+
+/// Probe whether local Sunshine is unreachable, brand-new (`302 /welcome`), or already configured (`401`).
+pub async fn probe_sunshine_auth_state() -> SunshineAuthState {
+    probe_sunshine_auth_state_at(SUNSHINE_LOCAL_BASE).await
+}
+
+pub async fn probe_sunshine_auth_state_at(base_url: &str) -> SunshineAuthState {
+    let Ok(client) = build_local_client() else {
+        return SunshineAuthState::Unreachable;
+    };
+    let resp = match client.get(format!("{base_url}/api/pin")).send().await {
+        Ok(r) => r,
+        Err(_) => return SunshineAuthState::Unreachable,
+    };
+
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if loc.is_empty() || loc.contains("/welcome") {
+            return SunshineAuthState::Uninitialized;
+        }
+    }
+
+    if resp.status().as_u16() == 401
+        || resp.status().is_success()
+        || resp.status().as_u16() == 403
+    {
+        return SunshineAuthState::Configured;
+    }
+
+    SunshineAuthState::Unreachable
+}
+
+/// Silently initialize a brand-new local Sunshine instance with a cryptographically strong
+/// managed credential via official `POST /api/password` (verified against Sunshine v2026.914.233613
+/// `src/confighttp.cpp`: when `config::sunshine.username.empty()`, authentication is skipped,
+/// non-browser requests without Origin/Referer pass CSRF check, and `reload_user_creds` hot-reloads
+/// immediately without restarting `SunshineService`).
+pub async fn auto_initialize_sunshine_credentials() -> Result<(String, String), String> {
+    auto_initialize_sunshine_credentials_at(SUNSHINE_LOCAL_BASE).await
+}
+
+pub async fn auto_initialize_sunshine_credentials_at(
+    base_url: &str,
+) -> Result<(String, String), String> {
+    let state = probe_sunshine_auth_state_at(base_url).await;
+    match state {
+        SunshineAuthState::Unreachable => {
+            return Err("本机被控服务暂不可达，请确认服务已启动".to_string());
+        }
+        SunshineAuthState::Configured => {
+            return Err("本机底层被控服务已存在原有账号密码，请选择一键接管或手动验证".to_string());
+        }
+        SunshineAuthState::Uninitialized => {}
+    }
+
+    let username = MANAGED_SUNSHINE_USERNAME.to_string();
+    let password = crate::platform::random_secret_alphanumeric(24);
+    let client = build_local_client()?;
+
+    let payload = InitPasswordPayload {
+        new_username: &username,
+        new_password: &password,
+        confirm_new_password: &password,
+    };
+    let body = serde_json::to_string(&payload).map_err(|e| format!("序列化初始化请求失败: {e}"))?;
+
+    let resp = client
+        .post(format!("{base_url}/api/password"))
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("自动初始化本机被控服务失败: {e}"))?;
+
+    let status = resp.status();
+    let resp_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "本机被控服务拒绝自动初始化（HTTP {status}）: {resp_text}"
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<SavePinResponse>(&resp_text) {
+        if !parsed.status {
+            return Err(format!(
+                "自动初始化被控服务未通过: {}",
+                parsed.error.unwrap_or_else(|| "未知错误".into())
+            ));
+        }
+    }
+
+    // Confirm hot-reload took effect immediately
+    verify_sunshine_credentials_at(base_url, &username, &password).await?;
+    Ok((username, password))
 }
 
 /// Verify local Sunshine WebUI Basic Auth credentials by calling `GET https://127.0.0.1:47990/api/pin`.
 pub async fn verify_sunshine_credentials(username: &str, password: &str) -> Result<(), String> {
+    verify_sunshine_credentials_at(SUNSHINE_LOCAL_BASE, username, password).await
+}
+
+pub async fn verify_sunshine_credentials_at(
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
     if username.trim().is_empty() || password.is_empty() {
-        return Err("Sunshine 用户名或密码不能为空".to_string());
+        return Err("用户名或密码不能为空".to_string());
     }
     let client = build_local_client()?;
     let resp = client
-        .get(format!("{SUNSHINE_LOCAL_BASE}/api/pin"))
+        .get(format!("{base_url}/api/pin"))
         .basic_auth(username.trim(), Some(password))
         .send()
         .await
-        .map_err(|e| format!("无法连接本机 Sunshine 服务 (127.0.0.1:47990): {e}"))?;
+        .map_err(|e| format!("无法连接本机被控服务 (127.0.0.1:47990): {e}"))?;
 
     if resp.status().is_success() {
         Ok(())
     } else if resp.status().as_u16() == 401 {
-        Err("Sunshine 账号或密码错误，请核对本机 Sunshine 登录凭据。".to_string())
+        Err("原服务账号或密码不正确，请核对或改用「一键接管本机服务」。".to_string())
     } else if resp.status().is_redirection() {
-        Err("本机 Sunshine 尚未完成首次账号初始化，请先在 Sunshine 设置管理员账号。".to_string())
+        Err("本机被控服务尚未初始化，可直接使用自动初始化。".to_string())
     } else {
         Err(format!(
-            "验证本机 Sunshine 凭据返回异常状态码: {}",
+            "验证本机被控凭据返回异常状态码: {}",
             resp.status()
         ))
     }
@@ -215,6 +347,8 @@ pub async fn approve_pending_pairing_by_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn matches_pending_pairing_by_tailscale_ip_first() {
@@ -232,5 +366,76 @@ mod tests {
         ];
         let picked = select_pending_pairing(&list, Some("100.70.19.10")).unwrap();
         assert_eq!(picked.id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+
+    #[tokio::test]
+    async fn probes_uninitialized_and_auto_initializes_without_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let server = tokio::spawn(async move {
+            let mut initialized_creds: Option<(String, String)> = None;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = req.splitn(2, "\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                let resp = if first.starts_with("GET /api/pin") {
+                    if initialized_creds.is_none() {
+                        "HTTP/1.1 302 Found\r\nLocation: /welcome\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if req.to_ascii_lowercase().contains("authorization: basic ") {
+                        let json = r#"{"pairings":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                            json.len()
+                        )
+                    } else {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                } else if first.starts_with("POST /api/password") {
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let u = parsed["newUsername"].as_str().unwrap().to_string();
+                    let p = parsed["newPassword"].as_str().unwrap().to_string();
+                    let c = parsed["confirmNewPassword"].as_str().unwrap().to_string();
+                    assert_eq!(u, MANAGED_SUNSHINE_USERNAME);
+                    assert_eq!(p, c);
+                    assert_eq!(p.len(), 24);
+                    // Must not send Origin/Referer so Sunshine's CSRF guard allows non-browser init
+                    assert!(!req.to_ascii_lowercase().contains("\norigin:"));
+                    assert!(!req.to_ascii_lowercase().contains("\nreferer:"));
+                    initialized_creds = Some((u, p));
+                    let json = r#"{"status":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        assert_eq!(
+            probe_sunshine_auth_state_at(&base).await,
+            SunshineAuthState::Uninitialized
+        );
+        let (u, p) = auto_initialize_sunshine_credentials_at(&base)
+            .await
+            .expect("auto init should succeed");
+        assert_eq!(u, MANAGED_SUNSHINE_USERNAME);
+        assert_eq!(p.len(), 24);
+        assert_eq!(
+            probe_sunshine_auth_state_at(&base).await,
+            SunshineAuthState::Configured
+        );
+
+        server.abort();
     }
 }

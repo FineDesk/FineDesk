@@ -53,7 +53,30 @@ pub fn host_pairing_config_path() -> PathBuf {
 pub fn load_or_init_host_pairing_config() -> HostPairingConfig {
     let path = host_pairing_config_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<HostPairingConfig>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<HostPairingConfig>(&raw) {
+            let mut needs_resave = false;
+            if let Some(stored_pwd) = cfg.sunshine_password.clone() {
+                if !stored_pwd.is_empty() {
+                    match finedesk_core::platform::decrypt_local_secret(&stored_pwd) {
+                        Ok((plain, was_encrypted)) => {
+                            cfg.sunshine_password = Some(plain);
+                            if !was_encrypted {
+                                // Transparently upgrade legacy M1 plaintext password to Windows DPAPI
+                                needs_resave = true;
+                            }
+                        }
+                        Err(_) => {
+                            // E.g. copied from another PC/user account -> clear safely so host re-binds
+                            cfg.sunshine_username = None;
+                            cfg.sunshine_password = None;
+                            needs_resave = true;
+                        }
+                    }
+                }
+            }
+            if needs_resave {
+                let _ = save_host_pairing_config(&cfg);
+            }
             return cfg;
         }
     }
@@ -67,8 +90,29 @@ pub fn save_host_pairing_config(cfg: &HostPairingConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配对配置失败: {e}"))?;
+    let mut disk_cfg = cfg.clone();
+    if let Some(plain) = disk_cfg.sunshine_password.as_deref() {
+        if !plain.is_empty() && !finedesk_core::platform::is_encrypted_local_secret(plain) {
+            disk_cfg.sunshine_password =
+                Some(finedesk_core::platform::encrypt_local_secret(plain)?);
+        }
+    }
+    let json =
+        serde_json::to_string_pretty(&disk_cfg).map_err(|e| format!("序列化配对配置失败: {e}"))?;
     fs::write(&path, json).map_err(|e| format!("保存配对配置失败: {e}"))
+}
+
+pub fn is_host_credentials_encrypted_on_disk() -> bool {
+    let path = host_pairing_config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(cfg) = serde_json::from_str::<HostPairingConfig>(&raw) else {
+        return false;
+    };
+    cfg.sunshine_password
+        .as_deref()
+        .is_some_and(finedesk_core::platform::is_encrypted_local_secret)
 }
 
 pub struct AppState {

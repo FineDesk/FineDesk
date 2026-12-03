@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "verified_at": "2026-12-02",
+  "verified_at": "2026-12-03",
   "components": {
     "sunshine_windows_amd64": {
       "name": "Sunshine",
@@ -27,8 +27,8 @@
       "version": "1.104.7",
       "license": "BSD-3-Clause",
       "filename": "tailscale-setup-1.104.7-amd64.msi",
-      "size_bytes": null,
-      "sha256": null,
+      "size_bytes": 38775808,
+      "sha256": "676b5b32fdd1aeaee90d8e8f38e222635b216fbdfbf877bf01cb1d7cda330ec5",
       "signature_policy": "authenticode_tailscale_inc",
       "url": "https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi",
       "source_repo": "https://github.com/tailscale/tailscale"

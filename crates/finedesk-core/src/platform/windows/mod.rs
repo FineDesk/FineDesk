@@ -1,4 +1,5 @@
 pub mod display;
+pub mod dpapi;
 pub mod firewall;
 pub mod gpu;
 pub mod overlay_win32;

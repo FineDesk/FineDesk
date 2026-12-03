@@ -103,6 +103,17 @@ pub fn probe_rdp_status() -> RdpAuditStatus {
     }
 }
 
+pub fn probe_pairing_bridge_firewall_rule() -> bool {
+    #[cfg(windows)]
+    {
+        windows::firewall::check_pairing_bridge_firewall_rule()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 pub fn configure_overlay_window_native(hwnd_raw: isize) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -154,5 +165,75 @@ pub fn close_window_by_pid(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+pub fn encrypt_local_secret(plaintext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::dpapi_encrypt_string(plaintext)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(plaintext.to_string())
+    }
+}
+
+pub fn decrypt_local_secret(stored: &str) -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::dpapi_decrypt_string(stored)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((stored.to_string(), false))
+    }
+}
+
+pub fn is_encrypted_local_secret(stored: &str) -> bool {
+    #[cfg(windows)]
+    {
+        stored.starts_with(windows::dpapi::DPAPI_PREFIX)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stored;
+        false
+    }
+}
+
+pub fn random_secret_alphanumeric(len: usize) -> String {
+    #[cfg(windows)]
+    {
+        windows::dpapi::csprng_alphanumeric(len)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut out = String::with_capacity(len);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(123456789);
+        const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        for i in 0..len {
+            let idx = ((seed >> ((i % 16) * 4)) as usize + i * 17) % CHARSET.len();
+            out.push(CHARSET[idx] as char);
+        }
+        out
+    }
+}
+
+pub fn random_six_digits() -> String {
+    #[cfg(windows)]
+    {
+        windows::dpapi::csprng_six_digits()
+    }
+    #[cfg(not(windows))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() << 7))
+            .unwrap_or(529183);
+        format!("{:06}", (nanos % 900_000) + 100_000)
     }
 }

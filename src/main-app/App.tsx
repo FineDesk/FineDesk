@@ -8,6 +8,7 @@ import {
   CloudDownload,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FolderArchive,
@@ -27,7 +28,9 @@ import {
   Share2,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   TerminalSquare,
   Trash2,
@@ -42,12 +45,15 @@ import {
   decideIncomingPairRequest,
   exportPortableBundle,
   getHostPairingStatus,
+  getHostSetupOverview,
   getMoonlightRuntimeStatus,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
   launchRdpFallback,
+  launchTailscaleLogin,
   loadSavedDevices,
+  oneClickEnableHost,
   openOverlayPreview,
   pairHostDevice,
   pingDeviceLatency,
@@ -64,8 +70,11 @@ import type {
   DeviceCard,
   DownloadProgressEvent,
   HostPairingStatusView,
+  HostSetupOverview,
+  HostSetupProgressEvent,
   IncomingPairApproval,
   MoonlightRuntimeStatus,
+  OneClickHostResult,
   PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
@@ -136,6 +145,7 @@ export default function App() {
   const [savedCards, setSavedCards] = useState<DeviceCard[]>([]);
   const [runtimeStatus, setRuntimeStatus] = useState<MoonlightRuntimeStatus | null>(null);
   const [hostPairing, setHostPairing] = useState<HostPairingStatusView | null>(null);
+  const [hostOverview, setHostOverview] = useState<HostSetupOverview | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [connectingIp, setConnectingIp] = useState<string | null>(null);
@@ -165,8 +175,19 @@ export default function App() {
   const [waitingHostApproval, setWaitingHostApproval] = useState(false);
   const [connectModalError, setConnectModalError] = useState<string | null>(null);
 
-  // Host password & Sunshine binding modal
+  // Host password & One-Click Host Activation modals
   const [showHostAuthModal, setShowHostAuthModal] = useState(false);
+  const [showHostEnableModal, setShowHostEnableModal] = useState(false);
+  const [optInstallTailscale, setOptInstallTailscale] = useState(true);
+  const [optApplyOptimalConfig, setOptApplyOptimalConfig] = useState(true);
+  const [optEnableScopedRdp, setOptEnableScopedRdp] = useState(false);
+  const [optTakeoverExisting, setOptTakeoverExisting] = useState(true);
+  const [showManualLegacyBind, setShowManualLegacyBind] = useState(false);
+  const [enablingHost, setEnablingHost] = useState(false);
+  const [hostSetupProgress, setHostSetupProgress] = useState<HostSetupProgressEvent | null>(null);
+  const [hostSetupResult, setHostSetupResult] = useState<OneClickHostResult | null>(null);
+  const [hostSetupError, setHostSetupError] = useState<string | null>(null);
+  const [showSetupLogs, setShowSetupLogs] = useState(false);
   const [showPwdPlain, setShowPwdPlain] = useState(false);
   const [customHostPwd, setCustomHostPwd] = useState("");
   const [sunshineUser, setSunshineUser] = useState("");
@@ -222,17 +243,19 @@ export default function App() {
   const refreshAll = async () => {
     setLoading(true);
     try {
-      const [preflightRes, stored, rt, active, pairing] = await Promise.all([
+      const [preflightRes, stored, rt, active, pairing, overview] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
         getMoonlightRuntimeStatus().catch(() => null),
         isStreamActive().catch(() => false),
         getHostPairingStatus().catch(() => null),
+        getHostSetupOverview().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
       setRuntimeStatus(rt);
       setHostPairing(pairing);
+      setHostOverview(overview);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -278,6 +301,14 @@ export default function App() {
         void getHostPairingStatus().then(setHostPairing).catch(() => {});
       },
     );
+    const unlistenPairingUpdated = listen<HostPairingStatusView>("host://pairing-updated", (ev) => {
+      setHostPairing(ev.payload);
+      setCustomHostPwd(ev.payload.access_password);
+      void getHostSetupOverview().then(setHostOverview).catch(() => {});
+    });
+    const unlistenSetupProgress = listen<HostSetupProgressEvent>("host://setup-progress", (ev) => {
+      setHostSetupProgress(ev.payload);
+    });
     const closeMenus = () => setOpenMenuIp(null);
     window.addEventListener("click", closeMenus);
 
@@ -287,6 +318,8 @@ export default function App() {
       void unlistenRuntimeReady.then((fn) => fn());
       void unlistenProgress.then((fn) => fn());
       void unlistenIncomingPair.then((fn) => fn());
+      void unlistenPairingUpdated.then((fn) => fn());
+      void unlistenSetupProgress.then((fn) => fn());
     };
   }, []);
 
@@ -346,16 +379,32 @@ export default function App() {
     Boolean(report?.profile.sunshine.all_required_ports_open) &&
     Boolean(tailscaleOnline);
 
-  const blockingAlert = useMemo<string | null>(() => {
+  const hostFullyReady = Boolean(hostReady && hostPairing?.sunshine_bound);
+
+  const blockingAlert = useMemo<
+    { text: string; actionLabel: string; actionType: "diagnostics" | "enable_host" | "ts_login" } | null
+  >(() => {
     if (!report) return null;
     if (report.profile.proxy.fake_ip_hijack_detected) {
-      return "检测到代理软件拦截了组网域名，可能导致无法直连。请点右上角「高级诊断」一键复制避让规则。";
+      return {
+        text: "检测到代理软件拦截了组网域名，可能导致无法直连。请一键复制避让规则。",
+        actionLabel: "去处理",
+        actionType: "diagnostics",
+      };
     }
     if (!report.profile.tailscale.installed) {
-      return "本机尚未安装组网组件（Tailscale），暂时无法自动发现其他电脑。";
+      return {
+        text: "本机尚未安装安全组网组件，点右侧按钮即可一键自动安装。",
+        actionLabel: "一键安装",
+        actionType: "enable_host",
+      };
     }
     if (report.profile.tailscale.backend_state !== "Running") {
-      return "组网服务尚未登录或未运行，请先启动并登录 Tailscale。";
+      return {
+        text: "安全组网尚未登录，登录同一账号后将自动发现你的其他电脑。",
+        actionLabel: "立即登录",
+        actionType: "ts_login",
+      };
     }
     return null;
   }, [report]);
@@ -571,16 +620,74 @@ export default function App() {
     }
   };
 
+  const openHostEnableModal = async () => {
+    setHostSetupError(null);
+    setHostSetupResult(null);
+    setHostSetupProgress(null);
+    setShowSetupLogs(false);
+    setShowManualLegacyBind(false);
+    setShowHostEnableModal(true);
+    const fresh = await getHostSetupOverview().catch(() => null);
+    if (fresh) {
+      setHostOverview(fresh);
+      setOptInstallTailscale(!fresh.tailscale_installed);
+      setOptApplyOptimalConfig(fresh.config_diff_count > 0 || !fresh.sunshine_installed);
+      setOptEnableScopedRdp(fresh.rdp_scoped_fw_ready);
+      setOptTakeoverExisting(
+        fresh.sunshine_installed &&
+          !fresh.sunshine_bound &&
+          fresh.sunshine_auth_state === "configured",
+      );
+    }
+  };
+
+  const handleOneClickEnableHost = async () => {
+    setHostSetupError(null);
+    setHostSetupResult(null);
+    setEnablingHost(true);
+    setHostSetupProgress({ stage: "checking", message: "正在准备一键部署环境...", percent: 5 });
+    try {
+      const res = await oneClickEnableHost({
+        installTailscale: optInstallTailscale,
+        applyOptimalConfig: optApplyOptimalConfig,
+        enableScopedRdp: optEnableScopedRdp,
+        takeoverExistingCreds: optTakeoverExisting,
+      });
+      setHostSetupResult(res);
+      setHostPairing(res.pairing_status);
+      setCustomHostPwd(res.pairing_status.access_password);
+      void refreshAll();
+      showToast("本机被控服务已启用并完成 DPAPI 本地加密保护！");
+    } catch (err) {
+      setHostSetupError(String(err));
+    } finally {
+      setEnablingHost(false);
+    }
+  };
+
+  const handleLaunchTailscaleLogin = async () => {
+    try {
+      await launchTailscaleLogin();
+      showToast("已唤起安全组网登录窗口，请在浏览器完成登录");
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
   const handleBindSunshine = async () => {
     setHostAuthError(null);
+    setHostSetupError(null);
     setBindingSunshine(true);
     try {
       const updated = await bindSunshineCredentials(sunshineUser, sunshinePass);
       setHostPairing(updated);
       setSunshinePass("");
-      showToast("已绑定本机 Sunshine，其他电脑现在可凭连接密码免浏览器秒连！");
+      setShowManualLegacyBind(false);
+      void getHostSetupOverview().then(setHostOverview).catch(() => {});
+      showToast("已关联本机被控服务并通过 DPAPI 本地加密保存！");
     } catch (err) {
       setHostAuthError(String(err));
+      setHostSetupError(String(err));
     } finally {
       setBindingSunshine(false);
     }
@@ -881,13 +988,21 @@ export default function App() {
               <div className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                 <div className="flex items-center gap-2.5">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
-                  <span>{blockingAlert}</span>
+                  <span>{blockingAlert.text}</span>
                 </div>
                 <button
-                  onClick={() => setView("diagnostics")}
+                  onClick={() => {
+                    if (blockingAlert.actionType === "diagnostics") {
+                      setView("diagnostics");
+                    } else if (blockingAlert.actionType === "enable_host") {
+                      void openHostEnableModal();
+                    } else {
+                      void handleLaunchTailscaleLogin();
+                    }
+                  }}
                   className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500"
                 >
-                  去处理
+                  {blockingAlert.actionLabel}
                 </button>
               </div>
             )}
@@ -1222,17 +1337,34 @@ export default function App() {
                     <div className="mb-2 flex items-center justify-between">
                       <div>
                         <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                          Sunshine 配置文件状态
+                          Sunshine 配置文件与凭据加密状态
                         </div>
                         <div className="font-mono text-[11px] text-slate-400">
-                          {diffPreview.target_path}
+                          {diffPreview.target_path} · 本地凭据：
+                          {hostPairing?.sunshine_bound
+                            ? hostPairing.credentials_encrypted
+                              ? "已启用 Windows DPAPI 加密"
+                              : "已绑定"
+                            : hostPairing?.sunshine_auth_state === "uninitialized"
+                              ? "待静默初始化（免注册）"
+                              : "未托管"}
                         </div>
                       </div>
-                      <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                        {diffPreview.diff_lines.length === 0
-                          ? "已达最佳基线"
-                          : `${diffPreview.diff_lines.length} 项待优化`}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {diffPreview.diff_lines.length > 0 && (
+                          <button
+                            onClick={() => void openHostEnableModal()}
+                            className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-500"
+                          >
+                            一键备份并优化
+                          </button>
+                        )}
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          {diffPreview.diff_lines.length === 0
+                            ? "已达最佳基线"
+                            : `${diffPreview.diff_lines.length} 项待优化`}
+                        </span>
+                      </div>
                     </div>
                     <pre className="max-h-36 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-xs text-emerald-300">
                       {diffPreview.diff_lines.length > 0
@@ -1303,17 +1435,25 @@ export default function App() {
         )}
       </main>
 
-      {/* Bottom Clean Host Status Bar (with ToDesk-style Access Password Pill) */}
+      {/* Bottom Clean Host Status Bar (Zero-Jargon One-Click Host Control) */}
       <footer className="flex h-16 shrink-0 items-center justify-between border-t border-slate-200/80 bg-white/95 px-6 backdrop-blur-md dark:border-slate-800/80 dark:bg-slate-900/90">
         <div className="flex min-w-0 items-center gap-3">
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              hostReady ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]" : "bg-amber-400"
+              hostFullyReady
+                ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
+                : hostReady
+                  ? "bg-sky-500"
+                  : "bg-amber-400"
             }`}
           />
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
-              {hostReady ? "本机可被远程连接" : "本机尚未开启被控"}
+              {hostFullyReady
+                ? "本机可被远程连接"
+                : hostReady
+                  ? "本机已就绪 · 点击右侧启用免密快连"
+                  : "本机尚未开启允许被远程控制"}
             </div>
             <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
               {report
@@ -1326,28 +1466,29 @@ export default function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {/* ToDesk-style Host Access Password Pill */}
-          <button
-            onClick={() => {
-              setHostAuthError(null);
-              setShowHostAuthModal(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/90 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <Lock
-              className={`h-3.5 w-3.5 ${
-                hostPairing?.sunshine_bound ? "text-emerald-500" : "text-amber-500"
-              }`}
-            />
-            <span>连接密码</span>
-            <span className="font-mono font-semibold text-slate-900 dark:text-white">
-              {hostPairing?.sunshine_bound
-                ? showPwdPlain
-                  ? hostPairing.access_password
-                  : "••••••"
-                : "待启用"}
-            </span>
-          </button>
+          {hostFullyReady ? (
+            <button
+              onClick={() => {
+                setHostAuthError(null);
+                setShowHostAuthModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200/90 bg-emerald-50/80 px-3 py-1.5 text-xs font-medium text-emerald-800 transition hover:bg-emerald-100/80 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/20"
+            >
+              <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>连接密码</span>
+              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                {showPwdPlain ? hostPairing?.access_password : "••••••"}
+              </span>
+            </button>
+          ) : (
+            <button
+              onClick={() => void openHostEnableModal()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              开启允许被控
+            </button>
+          )}
 
           <button
             onClick={handleToggleOverlay}
@@ -1441,11 +1582,11 @@ export default function App() {
               <>
                 <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                   {passwordModal.bridgeOnline
-                    ? "对方已打开 FineDesk，但尚未在底部「连接密码」中启用一键免浏览器授权。"
-                    : "未检测到对方打开 FineDesk 免浏览器配对服务（或被防火墙拦截 47995 端口）。"}
+                    ? "对方电脑已打开 FineDesk，请先在对方底栏点一下「开启允许被控」即可用 6 位密码秒连。"
+                    : "未检测到对方电脑开启 FineDesk 快连服务（或内网端口尚未放行）。"}
                 </p>
                 <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  你可以先在对方电脑的 FineDesk 底部点「连接密码」启用；或者点下方按钮走传统 4 位 PIN 配对（输完会自动进桌面）：
+                  你也可以直接点下方按钮获取 4 位一次性配对码：
                 </p>
                 {connectModalError && (
                   <p className="mt-2 text-xs text-rose-500">{connectModalError}</p>
@@ -1463,12 +1604,332 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Host Access Password & Local Sunshine Authorization */}
+      {/* Modal: One-Click Host Activation (Zero-Jargon ToDesk-Simple Onboarding) */}
+      {showHostEnableModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
+                  <ShieldCheck className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold leading-tight">开启允许此电脑被远程控制</h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    全自动后台部署与初始化，无需手动安装或注册额外软件
+                  </p>
+                </div>
+              </div>
+              {!enablingHost && (
+                <button
+                  onClick={() => setShowHostEnableModal(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+
+            {hostSetupResult?.success ? (
+              <div className="mt-3 space-y-3.5">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    本机被控服务已全部就绪！
+                  </div>
+                  <p className="mt-1 text-xs text-emerald-700/90 dark:text-emerald-300/80">
+                    在你的笔记本打开 FineDesk，点击此电脑并输入下方连接密码即可 1:1 超清秒连：
+                  </p>
+                  <div className="mt-3 flex items-center justify-between rounded-xl bg-white px-3.5 py-2.5 shadow-2xs dark:bg-slate-900">
+                    <span className="font-mono text-xl font-bold tracking-[0.25em] text-slate-900 dark:text-white">
+                      {hostSetupResult.pairing_status.access_password}
+                    </span>
+                    <button
+                      onClick={handleCopyHostPwd}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      {copiedHostPwd ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedHostPwd ? "已复制" : "复制密码"}
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-700/80 dark:text-emerald-400">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    内部凭据已通过 Windows DPAPI 系统级加密保护，仅本机当前账户可解密
+                  </div>
+                </div>
+
+                {hostSetupResult.needs_tailscale_login && (
+                  <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                    <span>最后一步：登录你的安全组网账号，让两台电脑自动相认</span>
+                    <button
+                      onClick={handleLaunchTailscaleLogin}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+                    >
+                      去登录
+                      <ExternalLink className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <button
+                    onClick={() => setShowSetupLogs((v) => !v)}
+                    className="text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    {showSetupLogs ? "收起部署日志" : `查看自动执行详情（${hostSetupResult.logs.length} 步）`}
+                  </button>
+                  {showSetupLogs && (
+                    <pre className="mt-1.5 max-h-32 overflow-auto rounded-xl bg-slate-900 p-2.5 font-mono text-[11px] leading-relaxed text-emerald-300">
+                      {hostSetupResult.logs.join("\n")}
+                    </pre>
+                  )}
+                </div>
+
+                <button
+                  onClick={() => setShowHostEnableModal(false)}
+                  className="w-full rounded-xl bg-blue-600 py-2.5 text-xs font-semibold text-white hover:bg-blue-500"
+                >
+                  完成
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="mt-3 space-y-2.5 text-xs">
+                  {/* Row 1: Ultra-HD Host Engine */}
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        1. 超清被控引擎（120Hz · 4:4:4）
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          hostOverview?.sunshine_installed && hostOverview.config_diff_count === 0
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                            : "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                        }`}
+                      >
+                        {!hostOverview?.sunshine_installed
+                          ? hostOverview?.installers.sunshine_local_msi
+                            ? "离线秒装"
+                            : "自动安装"
+                          : hostOverview.config_diff_count > 0
+                            ? `将优化 ${hostOverview.config_diff_count} 项`
+                            : "已就绪"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      {!hostOverview?.sunshine_installed
+                        ? `将自动静默安装内置被控引擎（${hostOverview?.installers.sunshine_size_mb ?? 32.1} MB，官方 SHA256 校验），并调好 1:1 像素对齐参数。`
+                        : hostOverview.config_diff_count > 0
+                          ? "已安装引擎；将自动备份原配置（.bak）并补全 1:1 像素对齐与 NVENC 编码基线。"
+                          : "内置被控引擎已运行且符合 1:1 超清画质基线。"}
+                    </p>
+                  </div>
+
+                  {/* Row 2: Zero-registration connection password & DPAPI */}
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        2. 6 位连接密码与本地加密
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          hostOverview?.sunshine_bound
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                            : "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                        }`}
+                      >
+                        {hostOverview?.sunshine_bound ? "DPAPI 已保护" : "自动初始化"}
+                      </span>
+                    </div>
+
+                    {hostOverview?.sunshine_bound ? (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        已启用免浏览器 6 位连接密码，内部凭据已受 Windows DPAPI 系统级加密保护。
+                      </p>
+                    ) : hostOverview?.sunshine_installed &&
+                      hostOverview.sunshine_auth_state === "configured" ? (
+                      <div className="mt-1.5 space-y-2">
+                        <label className="flex cursor-pointer items-start gap-2 text-[11px] text-slate-700 dark:text-slate-200">
+                          <input
+                            type="checkbox"
+                            disabled={enablingHost}
+                            checked={optTakeoverExisting}
+                            onChange={(e) => setOptTakeoverExisting(e.target.checked)}
+                            className="mt-0.5 rounded border-slate-300 text-blue-600"
+                          />
+                          <span>
+                            检测到本机此前已装过底层服务：<strong>由 FineDesk 一键自动接管（免记旧密码，完整保留已配对设备）</strong>
+                          </span>
+                        </label>
+                        {!showManualLegacyBind ? (
+                          <button
+                            type="button"
+                            onClick={() => setShowManualLegacyBind(true)}
+                            className="text-[11px] text-blue-600 hover:underline dark:text-sky-400"
+                          >
+                            我记得原服务账号密码，想直接手动关联（不重启服务）
+                          </button>
+                        ) : (
+                          <div className="rounded-lg border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900">
+                            <div className="grid grid-cols-2 gap-2">
+                              <input
+                                value={sunshineUser}
+                                onChange={(e) => setSunshineUser(e.target.value)}
+                                placeholder="原服务用户名"
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
+                              />
+                              <input
+                                type="password"
+                                value={sunshinePass}
+                                onChange={(e) => setSunshinePass(e.target.value)}
+                                placeholder="原服务密码"
+                                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
+                              />
+                            </div>
+                            <div className="mt-2 flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setShowManualLegacyBind(false)}
+                                className="px-2 py-1 text-[11px] text-slate-500"
+                              >
+                                收起
+                              </button>
+                              <button
+                                type="button"
+                                disabled={bindingSunshine}
+                                onClick={handleBindSunshine}
+                                className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+                              >
+                                {bindingSunshine ? "验证中..." : "验证关联"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        后台自动静默生成高强度内部凭据并开启 Windows DPAPI 加密，全程零注册、零网页。
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Row 3: Tailscale Network & Scoped Firewall */}
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        3. 安全内网与防火墙
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          hostOverview?.tailscale_running && hostOverview.pairing_bridge_fw_ready
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                            : "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                        }`}
+                      >
+                        {hostOverview?.tailscale_running && hostOverview.pairing_bridge_fw_ready
+                          ? "已放行"
+                          : "仅限内网"}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                      {!hostOverview?.tailscale_installed && (
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            disabled={enablingHost}
+                            checked={optInstallTailscale}
+                            onChange={(e) => setOptInstallTailscale(e.target.checked)}
+                            className="rounded border-slate-300 text-blue-600"
+                          />
+                          <span>
+                            同时静默安装安全组网组件（跨外网点对点直连，零服务器费用）
+                          </span>
+                        </label>
+                      )}
+                      <div className="text-slate-500 dark:text-slate-400">
+                        {hostOverview?.pairing_bridge_fw_ready
+                          ? "已放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口 47995。"
+                          : "将自动放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口，严禁公网暴露。"}
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 pt-0.5">
+                        <input
+                          type="checkbox"
+                          disabled={enablingHost}
+                          checked={optEnableScopedRdp}
+                          onChange={(e) => setOptEnableScopedRdp(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                        <span>同时开启应急远程桌面传文件通道（仅限内网 100.64.0.0/10）</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                {enablingHost && hostSetupProgress && (
+                  <div className="mt-4 space-y-2">
+                    <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                      <span className="truncate pr-2">{hostSetupProgress.message}</span>
+                      <span className="shrink-0 font-mono">{hostSetupProgress.percent}%</span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                        style={{ width: `${hostSetupProgress.percent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {hostSetupError && (
+                  <div className="mt-3 max-h-28 overflow-auto rounded-xl bg-rose-50 p-2.5 text-xs whitespace-pre-wrap text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">
+                    {hostSetupError}
+                  </div>
+                )}
+
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  {!enablingHost && (
+                    <button
+                      onClick={() => setShowHostEnableModal(false)}
+                      className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      稍后再说
+                    </button>
+                  )}
+                  <button
+                    disabled={enablingHost}
+                    onClick={handleOneClickEnableHost}
+                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {enablingHost ? (
+                      <>
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        正在后台自动部署...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" />
+                        一键开启被控（自动完成全部配置）
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Clean Host Connection Password Management (When Already Enabled) */}
       {showHostAuthModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-base font-semibold">本机免浏览器连接密码</h2>
+              <h2 className="text-base font-semibold">本机连接密码</h2>
               <button
                 onClick={() => setShowHostAuthModal(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1478,14 +1939,14 @@ export default function App() {
             </div>
 
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              开启后，其他电脑首次连接本机时只需输入下方密码（或在本机点一次「允许」），彻底告别打开浏览器输 PIN。
+              其他电脑首次连接本机时，输入下方密码（或在本机点一次「一键允许」）即可免浏览器自动配对并秒连桌面。
             </p>
 
-            {/* Step 1: 6-digit password box */}
+            {/* 6-digit password box */}
             <div className="mt-3.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5 dark:border-slate-800 dark:bg-slate-800/60">
               <div className="mb-2 flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-700 dark:text-slate-200">
-                  本机连接密码（仅限 Tailscale 内网校验）
+                  本机连接密码（仅限内网校验）
                 </span>
                 <div className="flex items-center gap-1">
                   <button
@@ -1530,53 +1991,29 @@ export default function App() {
               </div>
             </div>
 
-            {/* Step 2: One-time bind local Sunshine account */}
-            <div className="mt-3.5 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                  授权 FineDesk 代理本机 Sunshine 配对
-                </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                    hostPairing?.sunshine_bound
-                      ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
-                      : "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
-                  }`}
-                >
-                  {hostPairing?.sunshine_bound ? "已绑定生效" : "未绑定（只需填一次）"}
+            {/* Security & Firewall Status Summary */}
+            <div className="mt-3.5 flex items-center justify-between rounded-xl border border-emerald-200/80 bg-emerald-50/60 px-3.5 py-2.5 text-xs dark:border-emerald-500/25 dark:bg-emerald-500/10">
+              <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>
+                  {hostPairing?.credentials_encrypted
+                    ? "已启用 Windows DPAPI 系统级本地加密"
+                    : "本机托管服务已激活"}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  value={sunshineUser}
-                  onChange={(e) => setSunshineUser(e.target.value)}
-                  placeholder="Sunshine 用户名"
-                  className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
-                />
-                <input
-                  type="password"
-                  value={sunshinePass}
-                  onChange={(e) => setSunshinePass(e.target.value)}
-                  placeholder="Sunshine 密码"
-                  className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
-                />
-              </div>
-              <div className="mt-2.5 flex items-center justify-between gap-2">
+              {hostPairing?.firewall_rule_present ? (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                  内网端口已放行
+                </span>
+              ) : (
                 <button
                   onClick={handleAllowFirewall}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-400"
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500"
                 >
-                  <Shield className="h-3.5 w-3.5" />
-                  放行 Tailscale 内网配对端口(47995)
+                  <Shield className="h-3 w-3" />
+                  放行内网端口
                 </button>
-                <button
-                  disabled={bindingSunshine}
-                  onClick={handleBindSunshine}
-                  className="rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
-                >
-                  {bindingSunshine ? "验证中..." : "验证并绑定"}
-                </button>
-              </div>
+              )}
             </div>
 
             {hostAuthError && (
@@ -1584,6 +2021,24 @@ export default function App() {
                 {hostAuthError}
               </div>
             )}
+
+            <div className="mt-3.5 flex items-center justify-between border-t border-slate-200/80 pt-3 text-[11px] dark:border-slate-800">
+              <button
+                onClick={() => {
+                  setShowHostAuthModal(false);
+                  void openHostEnableModal();
+                }}
+                className="text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-400"
+              >
+                重新检测或部署被控服务
+              </button>
+              <button
+                onClick={() => setShowHostAuthModal(false)}
+                className="rounded-lg bg-slate-100 px-3 py-1 font-medium text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200"
+              >
+                完成
+              </button>
+            </div>
           </div>
         </div>
       )}

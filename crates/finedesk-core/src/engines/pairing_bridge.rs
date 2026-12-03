@@ -43,11 +43,7 @@ impl HostPairingConfig {
 }
 
 pub fn generate_six_digit_password() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() << 7))
-        .unwrap_or(529183);
-    format!("{:06}", (nanos % 900_000) + 100_000)
+    crate::platform::random_six_digits()
 }
 
 /// Strictly restrict incoming pairing bridge connections to Tailscale CGNAT (`100.64.0.0/10`)

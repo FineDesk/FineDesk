@@ -1,16 +1,29 @@
-use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use std::time::Duration;
 
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use finedesk_core::engines::installer::{
+    HostInstallerAvailability, ensure_verified_component_file, inspect_host_installers,
+};
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
     IncomingPairApproval, PAIRING_BRIDGE_PORT, generate_six_digit_password,
 };
 use finedesk_core::engines::preflight::run_host_preflight;
-use finedesk_core::engines::sunshine::{SunshineConfigOptions, merge_optimal_sunshine_conf};
-use finedesk_core::engines::sunshine_api::verify_sunshine_credentials;
+use finedesk_core::engines::sunshine::{
+    SunshineConfigOptions, merge_optimal_sunshine_conf, wait_for_sunshine_ready,
+};
+use finedesk_core::engines::sunshine_api::{
+    MANAGED_SUNSHINE_USERNAME, SunshineAuthState, auto_initialize_sunshine_credentials,
+    probe_sunshine_auth_state, verify_sunshine_credentials,
+};
+use finedesk_core::engines::tailscale::query_local_tailscale;
 use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport};
 
-use crate::state::{AppState, save_host_pairing_config};
+use crate::state::{
+    AppState, is_host_credentials_encrypted_on_disk, save_host_pairing_config,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SunshineDiffPreview {
@@ -25,9 +38,57 @@ pub struct HostPairingStatusView {
     pub allow_password_pairing: bool,
     pub sunshine_bound: bool,
     pub sunshine_username: Option<String>,
+    pub credentials_encrypted: bool,
+    pub sunshine_auth_state: SunshineAuthState,
+    pub firewall_rule_present: bool,
     pub bridge_listen_ip: Option<String>,
     pub bridge_port: u16,
     pub pending_requests: Vec<IncomingPairApproval>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostSetupOverview {
+    pub sunshine_installed: bool,
+    pub sunshine_running: bool,
+    pub sunshine_ports_ready: bool,
+    pub sunshine_auth_state: SunshineAuthState,
+    pub sunshine_bound: bool,
+    pub credentials_encrypted: bool,
+    pub config_diff_count: usize,
+    pub tailscale_installed: bool,
+    pub tailscale_running: bool,
+    pub tailscale_ipv4: Option<String>,
+    pub pairing_bridge_fw_ready: bool,
+    pub rdp_scoped_fw_ready: bool,
+    pub installers: HostInstallerAvailability,
+    pub needs_uac_for_enable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostSetupProgressEvent {
+    pub stage: String,
+    pub message: String,
+    pub percent: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OneClickHostResult {
+    pub success: bool,
+    pub logs: Vec<String>,
+    pub backup_path: Option<String>,
+    pub pairing_status: HostPairingStatusView,
+    pub needs_tailscale_login: bool,
+}
+
+fn emit_setup_progress(app: &AppHandle, stage: &str, message: impl Into<String>, percent: u8) {
+    let _ = app.emit(
+        "host://setup-progress",
+        HostSetupProgressEvent {
+            stage: stage.to_string(),
+            message: message.into(),
+            percent,
+        },
+    );
 }
 
 #[tauri::command]
@@ -82,15 +143,437 @@ pub async fn get_host_pairing_status(app: AppHandle) -> Result<HostPairingStatus
     let state = app.state::<AppState>();
     let cfg = state.pairing_bridge.get_config();
     let listen_ip = state.bridge_listen_ip.lock().ok().and_then(|g| g.clone());
+    let auth_state = probe_sunshine_auth_state().await;
+    let fw_present = tokio::task::spawn_blocking(
+        finedesk_core::platform::probe_pairing_bridge_firewall_rule,
+    )
+    .await
+    .unwrap_or(false);
+
     Ok(HostPairingStatusView {
         access_password: cfg.access_password.clone(),
         allow_password_pairing: cfg.allow_password_pairing,
         sunshine_bound: cfg.sunshine_bound(),
         sunshine_username: cfg.sunshine_username,
+        credentials_encrypted: is_host_credentials_encrypted_on_disk(),
+        sunshine_auth_state: auth_state,
+        firewall_rule_present: fw_present,
         bridge_listen_ip: listen_ip,
         bridge_port: PAIRING_BRIDGE_PORT,
         pending_requests: state.pairing_bridge.list_pending(),
     })
+}
+
+#[tauri::command]
+pub async fn get_host_setup_overview(app: AppHandle) -> Result<HostSetupOverview, String> {
+    let state = app.state::<AppState>();
+    let cfg = state.pairing_bridge.get_config();
+    let sunshine_bound = cfg.sunshine_bound();
+
+    let (ss, auth_state, blocking_res) = tokio::join!(
+        finedesk_core::platform::probe_sunshine_service(),
+        probe_sunshine_auth_state(),
+        tokio::task::spawn_blocking(|| {
+            let ts = query_local_tailscale();
+            let gpus = finedesk_core::platform::probe_gpus();
+            let fw_47995 = finedesk_core::platform::probe_pairing_bridge_firewall_rule();
+            let rdp = finedesk_core::platform::probe_rdp_status();
+            let installers = inspect_host_installers();
+            (ts, gpus, fw_47995, rdp, installers)
+        })
+    );
+
+    let (ts, gpus, fw_47995, rdp, installers) =
+        blocking_res.map_err(|e| format!("检测本机环境失败: {e}"))?;
+
+    let has_nvenc = gpus.iter().any(|g| g.supports_nvenc);
+    let target_conf = ss
+        .real_config_path
+        .clone()
+        .unwrap_or_else(|| r"C:\Program Files\Sunshine\config\sunshine.conf".into());
+    let existing = std::fs::read_to_string(&target_conf).unwrap_or_default();
+    let (_, diffs) = merge_optimal_sunshine_conf(
+        &existing,
+        &SunshineConfigOptions {
+            sync_refresh_rate: true,
+            use_nvenc: has_nvenc,
+            revert_delay_ms: 1500,
+        },
+    );
+
+    let needs_uac = !ss.installed
+        || !ss.service_running
+        || !diffs.is_empty()
+        || !fw_47995
+        || (!sunshine_bound && auth_state == SunshineAuthState::Configured);
+
+    Ok(HostSetupOverview {
+        sunshine_installed: ss.installed,
+        sunshine_running: ss.service_running,
+        sunshine_ports_ready: ss.all_required_ports_open,
+        sunshine_auth_state: auth_state,
+        sunshine_bound,
+        credentials_encrypted: is_host_credentials_encrypted_on_disk(),
+        config_diff_count: diffs.len(),
+        tailscale_installed: ts.installed,
+        tailscale_running: ts.backend_state == "Running",
+        tailscale_ipv4: ts.self_ipv4,
+        pairing_bridge_fw_ready: fw_47995,
+        rdp_scoped_fw_ready: rdp.scoped_firewall_rule_present,
+        installers,
+        needs_uac_for_enable: needs_uac,
+    })
+}
+
+/// One-click ToDesk-simple host activation:
+/// 1. Offline-reuse or online-download + SHA256-verify any missing official MSI (Sunshine / Tailscale).
+/// 2. Run a single UAC `--elevated-apply` helper to silently install missing MSIs, backup & optimize
+///    `sunshine.conf`, configure Tailscale-only firewall rules, and optionally take over pre-existing creds.
+/// 3. Poll Sunshine ports up to 30s until encoder probing finishes.
+/// 4. Silently auto-initialize brand-new Sunshine credentials via `POST /api/password` (zero registration)
+///    and encrypt with Windows DPAPI on disk.
+#[tauri::command]
+pub async fn one_click_enable_host(
+    app: AppHandle,
+    install_tailscale: bool,
+    apply_optimal_config: bool,
+    enable_scoped_rdp: bool,
+    takeover_existing_creds: bool,
+) -> Result<OneClickHostResult, String> {
+    let mut logs = Vec::new();
+    let mut backup_path = None;
+
+    emit_setup_progress(&app, "checking", "正在检测本机组件与画质基线...", 5);
+    let overview = get_host_setup_overview(app.clone()).await?;
+    let has_nvenc = tokio::task::spawn_blocking(|| {
+        finedesk_core::platform::probe_gpus()
+            .iter()
+            .any(|g| g.supports_nvenc)
+    })
+    .await
+    .unwrap_or(true);
+
+    let mut sunshine_msi_path: Option<String> = None;
+    let mut tailscale_msi_path: Option<String> = None;
+
+    // 1. Prepare verified Sunshine MSI if not installed
+    if !overview.sunshine_installed {
+        let app_prog = app.clone();
+        emit_setup_progress(
+            &app,
+            "preparing",
+            "正在校验并准备超清被控引擎官方安装包...",
+            12,
+        );
+        let path = ensure_verified_component_file("sunshine_windows_amd64", move |dl, total, st| {
+            let pct = match st {
+                "verifying" => 34,
+                "ready" => 36,
+                _ => {
+                    if let Some(t) = total.filter(|&v| v > 0) {
+                        12 + ((dl.min(t) * 20) / t) as u8
+                    } else {
+                        20
+                    }
+                }
+            };
+            let msg = if st == "verifying" {
+                "正在校验超清被控引擎安装包 SHA256..."
+            } else {
+                "正在下载超清被控引擎官方安装包..."
+            };
+            emit_setup_progress(&app_prog, "preparing", msg, pct);
+        })
+        .await?;
+        let p_str = path.to_string_lossy().into_owned();
+        logs.push(format!("被控引擎安装包 SHA256 校验通过: {p_str}"));
+        sunshine_msi_path = Some(p_str);
+    }
+
+    // 2. Prepare verified Tailscale MSI if missing and requested
+    if install_tailscale && !overview.tailscale_installed {
+        let app_prog = app.clone();
+        emit_setup_progress(
+            &app,
+            "preparing",
+            "正在校验并准备安全组网组件官方安装包...",
+            38,
+        );
+        let path =
+            ensure_verified_component_file("tailscale_windows_amd64", move |dl, total, st| {
+                let pct = match st {
+                    "verifying" => 54,
+                    "ready" => 56,
+                    _ => {
+                        if let Some(t) = total.filter(|&v| v > 0) {
+                            38 + ((dl.min(t) * 15) / t) as u8
+                        } else {
+                            45
+                        }
+                    }
+                };
+                let msg = if st == "verifying" {
+                    "正在校验安全组网安装包 SHA256..."
+                } else {
+                    "正在下载安全组网组件官方安装包..."
+                };
+                emit_setup_progress(&app_prog, "preparing", msg, pct);
+            })
+            .await?;
+        let p_str = path.to_string_lossy().into_owned();
+        logs.push(format!("安全组网安装包 SHA256 校验通过: {p_str}"));
+        tailscale_msi_path = Some(p_str);
+    }
+
+    // 3. Decide if UAC elevation is needed
+    let state = app.state::<AppState>();
+    let cur_cfg = state.pairing_bridge.get_config();
+    let need_takeover = takeover_existing_creds
+        && sunshine_msi_path.is_none()
+        && !cur_cfg.sunshine_bound()
+        && overview.sunshine_auth_state == SunshineAuthState::Configured;
+
+    let takeover_creds = if need_takeover {
+        Some((
+            MANAGED_SUNSHINE_USERNAME.to_string(),
+            finedesk_core::platform::random_secret_alphanumeric(24),
+        ))
+    } else {
+        None
+    };
+
+    let need_conf = apply_optimal_config
+        && (sunshine_msi_path.is_some() || overview.config_diff_count > 0);
+    let need_fw_47995 = !overview.pairing_bridge_fw_ready;
+    let need_rdp = enable_scoped_rdp && !overview.rdp_scoped_fw_ready;
+    let need_start_svc = overview.sunshine_installed && !overview.sunshine_running;
+
+    let need_uac = sunshine_msi_path.is_some()
+        || tailscale_msi_path.is_some()
+        || need_conf
+        || need_fw_47995
+        || need_rdp
+        || takeover_creds.is_some()
+        || need_start_svc;
+
+    #[cfg(windows)]
+    if need_uac {
+        use finedesk_core::platform::windows::uac::{
+            ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+        };
+
+        let ss_probe = finedesk_core::platform::probe_sunshine_service().await;
+        let tmp = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let plan_path = tmp.join(format!("finedesk_host_plan_{stamp}.json"));
+        let out_path = tmp.join(format!("finedesk_host_out_{stamp}.json"));
+
+        let plan = ElevatedApplyPlan {
+            install_sunshine_msi_path: sunshine_msi_path.clone(),
+            install_tailscale_msi_path: tailscale_msi_path.clone(),
+            sunshine_config_path: if need_conf {
+                ss_probe.real_config_path
+            } else {
+                None
+            },
+            apply_optimal_sunshine_config: need_conf,
+            sync_refresh_rate: true,
+            use_nvenc: has_nvenc,
+            reset_sunshine_creds: takeover_creds.clone(),
+            restart_sunshine_service: need_start_svc
+                || sunshine_msi_path.is_some()
+                || need_conf
+                || takeover_creds.is_some(),
+            enable_scoped_rdp_100_64: need_rdp,
+            enable_pairing_bridge_fw_100_64: need_fw_47995,
+            status_output_path: out_path.to_string_lossy().into_owned(),
+        };
+
+        let raw = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("序列化本机部署计划失败: {e}"))?;
+        std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时部署计划失败: {e}"))?;
+
+        emit_setup_progress(
+            &app,
+            "uac",
+            "请在系统管理员确认弹窗中点击「是」，完成后将自动静默部署...",
+            60,
+        );
+        if let Err(err) = launch_self_elevated(&plan_path) {
+            let _ = std::fs::remove_file(&plan_path);
+            return Err(err);
+        }
+
+        emit_setup_progress(
+            &app,
+            "installing",
+            "正在后台静默部署被控引擎、优化画质配置与内网防火墙...",
+            68,
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let elevated_res: ElevatedApplyResult = loop {
+            if out_path.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&out_path) {
+                    if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                        let _ = std::fs::remove_file(&out_path);
+                        break parsed;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err("等待后台提权部署结果超时（180 秒），请在高级诊断中查看服务状态。".into());
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        };
+
+        logs.extend(elevated_res.logs);
+        backup_path = elevated_res.backup_path;
+        if !elevated_res.success {
+            return Err(format!("本机被控部署未全部成功：\n{}", logs.join("\n")));
+        }
+    }
+
+    // 4. Wait up to 30s for Sunshine ports (47984/47989/47990/48010) to become ready
+    emit_setup_progress(
+        &app,
+        "starting",
+        "正在等待超清编码引擎启动就绪（首次探测显卡约 10-25 秒）...",
+        80,
+    );
+    let open_ports = wait_for_sunshine_ready(30).await;
+    logs.push(format!("被控服务端口就绪: {:?} (共 {}/4)", open_ports, open_ports.len()));
+
+    // 5. Finalize DPAPI-encrypted local credentials (zero user registration for new installs!)
+    emit_setup_progress(
+        &app,
+        "initializing",
+        "正在静默初始化安全凭据并启用本机 DPAPI 加密保护...",
+        92,
+    );
+
+    if let Some((u, p)) = takeover_creds {
+        let mut verified = false;
+        let mut last_err = String::new();
+        for _ in 0..8 {
+            match verify_sunshine_credentials(&u, &p).await {
+                Ok(()) => {
+                    verified = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        if !verified {
+            return Err(format!("接管底层服务凭据后验证失败: {last_err}"));
+        }
+        let mut cfg = state.pairing_bridge.get_config();
+        cfg.sunshine_username = Some(u);
+        cfg.sunshine_password = Some(p);
+        save_host_pairing_config(&cfg)?;
+        state.pairing_bridge.update_config(cfg);
+        logs.push("已通过 Windows DPAPI 加密保存托管凭据".into());
+    } else if !state.pairing_bridge.get_config().sunshine_bound() {
+        let mut auth_state = SunshineAuthState::Unreachable;
+        for _ in 0..8 {
+            auth_state = probe_sunshine_auth_state().await;
+            if auth_state != SunshineAuthState::Unreachable {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        match auth_state {
+            SunshineAuthState::Uninitialized => {
+                let (u, p) = auto_initialize_sunshine_credentials().await?;
+                let mut cfg = state.pairing_bridge.get_config();
+                cfg.sunshine_username = Some(u);
+                cfg.sunshine_password = Some(p);
+                save_host_pairing_config(&cfg)?;
+                state.pairing_bridge.update_config(cfg);
+                logs.push("全新引擎已静默初始化完成（零注册、零重启，已启用 Windows DPAPI 加密保护）".into());
+            }
+            SunshineAuthState::Configured => {
+                logs.push("检测到本机已存在原有底层服务账号，可勾选「一键接管」或手动验证关联".into());
+            }
+            SunshineAuthState::Unreachable => {
+                logs.push("被控引擎端口尚未完全响应，稍后重启 FineDesk 将自动完成初始化".into());
+            }
+        }
+    }
+
+    // 6. Dynamically start Tailscale-scoped pairing bridge if Tailscale IP just came online
+    crate::ensure_tailscale_bridge_started(app.clone());
+
+    let ts_after = tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .ok();
+    let needs_tailscale_login = ts_after
+        .as_ref()
+        .is_some_and(|s| s.installed && s.backend_state != "Running");
+
+    let pairing_status = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", pairing_status.clone());
+    emit_setup_progress(&app, "done", "本机被控服务已全部配置完成！", 100);
+
+    Ok(OneClickHostResult {
+        success: true,
+        logs,
+        backup_path,
+        pairing_status,
+        needs_tailscale_login,
+    })
+}
+
+#[tauri::command]
+pub async fn auto_init_sunshine_now(app: AppHandle) -> Result<HostPairingStatusView, String> {
+    let (u, p) = auto_initialize_sunshine_credentials().await?;
+    let state = app.state::<AppState>();
+    let mut cfg = state.pairing_bridge.get_config();
+    cfg.sunshine_username = Some(u);
+    cfg.sunshine_password = Some(p);
+    save_host_pairing_config(&cfg)?;
+    state.pairing_bridge.update_config(cfg);
+
+    let view = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn launch_tailscale_login() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::path::Path;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let gui = Path::new(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
+        if gui.is_file() {
+            let _ = Command::new(gui).spawn();
+        }
+        let cli = Path::new(r"C:\Program Files\Tailscale\tailscale.exe");
+        if cli.is_file() {
+            let _ = Command::new(cli)
+                .args(["up"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            return Ok(());
+        }
+        Err("未找到 Tailscale 客户端程序，请先勾选安装安全组网组件。".into())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -109,7 +592,9 @@ pub async fn bind_sunshine_credentials(
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
 
-    get_host_pairing_status(app).await
+    let view = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", view.clone());
+    Ok(view)
 }
 
 #[tauri::command]
@@ -133,7 +618,9 @@ pub async fn update_host_access_password(
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
 
-    get_host_pairing_status(app).await
+    let view = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", view.clone());
+    Ok(view)
 }
 
 #[tauri::command]
@@ -165,9 +652,13 @@ pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
         let out_path = tmp.join(format!("finedesk_fw_out_{stamp}.json"));
 
         let plan = ElevatedApplyPlan {
+            install_sunshine_msi_path: None,
+            install_tailscale_msi_path: None,
             sunshine_config_path: None,
+            apply_optimal_sunshine_config: false,
             sync_refresh_rate: true,
             use_nvenc: true,
+            reset_sunshine_creds: None,
             restart_sunshine_service: false,
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: true,

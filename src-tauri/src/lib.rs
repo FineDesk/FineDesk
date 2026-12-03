@@ -6,16 +6,58 @@ mod stream_manager;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use finedesk_core::engines::installer::{
     default_moonlight_runtime_dir, extract_moonlight_zip, inspect_moonlight_runtime,
     load_moonlight_component,
 };
 use finedesk_core::engines::pairing_bridge::{PAIRING_BRIDGE_PORT, run_pairing_bridge_listener};
+use finedesk_core::engines::sunshine_api::{
+    SunshineAuthState, auto_initialize_sunshine_credentials, probe_sunshine_auth_state,
+};
 use finedesk_core::engines::tailscale::query_local_tailscale;
 
-use state::AppState;
+use state::{AppState, save_host_pairing_config};
+
+pub fn ensure_tailscale_bridge_started(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let ts = tokio::task::spawn_blocking(query_local_tailscale)
+            .await
+            .ok();
+        let bind_ip_str = ts
+            .and_then(|s| s.self_ipv4)
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let Ok(ip) = bind_ip_str.parse::<IpAddr>() else {
+            return;
+        };
+
+        let state = app.state::<AppState>();
+        {
+            let Ok(mut g) = state.bridge_listen_ip.lock() else {
+                return;
+            };
+            if g.as_deref() == Some(bind_ip_str.as_str()) {
+                return;
+            }
+            *g = Some(bind_ip_str.clone());
+        }
+
+        let bridge_state = state.pairing_bridge.clone();
+        let h_notify = app.clone();
+        let on_incoming = Arc::new(move |req| {
+            let _ = h_notify.emit("host://incoming-pair-request", req);
+            if let Some(win) = h_notify.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        });
+
+        let addr = SocketAddr::new(ip, PAIRING_BRIDGE_PORT);
+        let _ = run_pairing_bridge_listener(addr, bridge_state, on_incoming).await;
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -47,35 +89,30 @@ pub fn run() {
             });
 
             // 2. Start Tailscale-scoped pairing bridge listener (`<tailscale_ip>:47995`)
-            let h_bridge = handle.clone();
+            ensure_tailscale_bridge_started(handle.clone());
+
+            // 3. Zero-perception background auto-init if local Sunshine is fresh (`302 /welcome`)
+            let h_auto_init = handle.clone();
             tauri::async_runtime::spawn(async move {
-                let ts = tokio::task::spawn_blocking(query_local_tailscale)
-                    .await
-                    .ok();
-                let bind_ip_str = ts
-                    .and_then(|s| s.self_ipv4)
-                    .unwrap_or_else(|| "127.0.0.1".to_string());
-                let Ok(ip) = bind_ip_str.parse::<IpAddr>() else {
+                let state = h_auto_init.state::<AppState>();
+                if state.pairing_bridge.get_config().sunshine_bound() {
                     return;
-                };
-
-                let state = h_bridge.state::<AppState>();
-                if let Ok(mut g) = state.bridge_listen_ip.lock() {
-                    *g = Some(bind_ip_str.clone());
                 }
-                let bridge_state = state.pairing_bridge.clone();
-                let h_notify = h_bridge.clone();
-                let on_incoming = Arc::new(move |req| {
-                    let _ = h_notify.emit("host://incoming-pair-request", req);
-                    if let Some(win) = h_notify.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                if probe_sunshine_auth_state().await == SunshineAuthState::Uninitialized {
+                    if let Ok((u, p)) = auto_initialize_sunshine_credentials().await {
+                        let mut cfg = state.pairing_bridge.get_config();
+                        cfg.sunshine_username = Some(u);
+                        cfg.sunshine_password = Some(p);
+                        if save_host_pairing_config(&cfg).is_ok() {
+                            state.pairing_bridge.update_config(cfg);
+                            if let Ok(view) =
+                                commands::host::get_host_pairing_status(h_auto_init.clone()).await
+                            {
+                                let _ = h_auto_init.emit("host://pairing-updated", view);
+                            }
+                        }
                     }
-                });
-
-                let addr = SocketAddr::new(ip, PAIRING_BRIDGE_PORT);
-                let _ = run_pairing_bridge_listener(addr, bridge_state, on_incoming).await;
+                }
             });
 
             Ok(())
@@ -85,6 +122,10 @@ pub fn run() {
             commands::host::preview_sunshine_conf_diff,
             commands::host::export_portable_bundle,
             commands::host::get_host_pairing_status,
+            commands::host::get_host_setup_overview,
+            commands::host::one_click_enable_host,
+            commands::host::auto_init_sunshine_now,
+            commands::host::launch_tailscale_login,
             commands::host::bind_sunshine_credentials,
             commands::host::update_host_access_password,
             commands::host::decide_incoming_pair_request,

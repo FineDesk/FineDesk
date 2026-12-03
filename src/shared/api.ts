@@ -3,7 +3,9 @@ import type {
   ActiveOverlaySession,
   DeviceCard,
   HostPairingStatusView,
+  HostSetupOverview,
   MoonlightRuntimeStatus,
+  OneClickHostResult,
   PairLaunchInfo,
   PortableClientBundle,
   PreflightReport,
@@ -87,6 +89,32 @@ export function smartConnectDevice(
 
 export function getHostPairingStatus(): Promise<HostPairingStatusView> {
   return invoke<HostPairingStatusView>("get_host_pairing_status");
+}
+
+export function getHostSetupOverview(): Promise<HostSetupOverview> {
+  return invoke<HostSetupOverview>("get_host_setup_overview");
+}
+
+export function oneClickEnableHost(options: {
+  installTailscale: boolean;
+  applyOptimalConfig: boolean;
+  enableScopedRdp: boolean;
+  takeoverExistingCreds: boolean;
+}): Promise<OneClickHostResult> {
+  return invoke<OneClickHostResult>("one_click_enable_host", {
+    installTailscale: options.installTailscale,
+    applyOptimalConfig: options.applyOptimalConfig,
+    enableScopedRdp: options.enableScopedRdp,
+    takeoverExistingCreds: options.takeoverExistingCreds,
+  });
+}
+
+export function autoInitSunshineNow(): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("auto_init_sunshine_now");
+}
+
+export function launchTailscaleLogin(): Promise<void> {
+  return invoke<void>("launch_tailscale_login");
 }
 
 export function bindSunshineCredentials(
