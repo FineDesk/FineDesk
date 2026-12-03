@@ -5,6 +5,7 @@ export type WindowMode = "fullscreen" | "borderless_fullscreen" | "windowed";
 export type StreamHotkey =
   | "switch_monitor1"
   | "switch_monitor2"
+  | "toggle_fullscreen"
   | "toggle_stats_overlay"
   | "quit_stream";
 
@@ -117,6 +118,7 @@ export interface DeviceCard {
   bitrate_kbps: number;
   yuv444: boolean;
   rdp_fallback_enabled: boolean;
+  prefer_windowed?: boolean;
 }
 
 export interface StreamLaunchConfig {
@@ -317,6 +319,13 @@ export interface RestoreHostResult {
   pairing_status: HostPairingStatusView;
 }
 
+export interface HostIncomingSessionStatus {
+  active_streaming: boolean;
+  app_running_or_paused: boolean;
+  current_app_id: string | null;
+  can_disconnect: boolean;
+}
+
 export interface ActiveOverlaySession {
   host_name: string;
   host_ip: string;
@@ -327,5 +336,6 @@ export interface ActiveOverlaySession {
   bitrate_mbps: number;
   video_codec_label: string;
   pixel_aligned: boolean;
+  is_windowed: boolean;
   is_preview_mode: boolean;
 }

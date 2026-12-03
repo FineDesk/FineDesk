@@ -4,6 +4,7 @@ import type {
   DeviceCard,
   DiagnosticExportResult,
   FileUploadResponse,
+  HostIncomingSessionStatus,
   HostPairingStatusView,
   HostSetupOverview,
   IncomingFileReceived,
@@ -194,13 +195,29 @@ export function allowPairingBridgeFirewall(allowLan?: boolean): Promise<void> {
   });
 }
 
+export function getHostIncomingSessionStatus(): Promise<HostIncomingSessionStatus> {
+  return invoke<HostIncomingSessionStatus>("get_host_incoming_session_status");
+}
+
+export function disconnectIncomingHostSession(): Promise<HostIncomingSessionStatus> {
+  return invoke<HostIncomingSessionStatus>("disconnect_incoming_host_session");
+}
+
 export function pickLocalFileToSend(): Promise<PickedFileInfo | null> {
   return invoke<PickedFileInfo | null>("pick_local_file_to_send");
 }
 
+export function getSavedPeerPasswordHosts(): Promise<string[]> {
+  return invoke<string[]>("get_saved_peer_password_hosts");
+}
+
+export function clearSavedPeerPassword(hostIp: string): Promise<string[]> {
+  return invoke<string[]>("clear_saved_peer_password", { hostIp });
+}
+
 export function sendFileToDevice(
   hostIp: string,
-  accessPassword: string,
+  accessPassword: string | null,
   localFilePath: string,
 ): Promise<FileUploadResponse> {
   return invoke<FileUploadResponse>("send_file_to_device", {

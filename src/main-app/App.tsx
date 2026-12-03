@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
+  AppWindow,
   ArrowLeft,
   Check,
   CheckCircle2,
@@ -18,6 +19,7 @@ import {
   KeyRound,
   Laptop,
   Lock,
+  Maximize2,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -35,6 +37,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -47,14 +50,18 @@ import {
 import {
   allowPairingBridgeFirewall,
   bindSunshineCredentials,
+  clearSavedPeerPassword,
   closeOverlayPreview,
   decideIncomingPairRequest,
+  disconnectIncomingHostSession,
   exportDiagnosticsZip,
   exportPortableBundle,
+  getHostIncomingSessionStatus,
   getHostPairingStatus,
   getHostSetupOverview,
   getMoonlightRuntimeStatus,
   getReceivedFiles,
+  getSavedPeerPasswordHosts,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
@@ -86,6 +93,7 @@ import type {
   DownloadProgressEvent,
   FileTransferProgress,
   FileUploadResponse,
+  HostIncomingSessionStatus,
   HostPairingStatusView,
   HostSetupOverview,
   HostSetupProgressEvent,
@@ -225,13 +233,16 @@ export default function App() {
   const [copiedHostPwd, setCopiedHostPwd] = useState(false);
   const [copiedIpKey, setCopiedIpKey] = useState<string | null>(null);
 
-  // P1-2: Fast P2P file transfer state (port 47995)
+  // P1-2 & Step 1: Fast P2P file transfer + DPAPI remembered peer passwords + host active incoming session
   const [receivedFiles, setReceivedFiles] = useState<IncomingFileReceived[]>([]);
-  const [hostPwdCache, setHostPwdCache] = useState<Record<string, string>>({});
+  const [savedPwdHosts, setSavedPwdHosts] = useState<string[]>([]);
+  const [incomingSession, setIncomingSession] = useState<HostIncomingSessionStatus | null>(null);
+  const [disconnectingIncoming, setDisconnectingIncoming] = useState(false);
   const [fileModalCard, setFileModalCard] = useState<DeviceCard | null>(null);
   const [pickedFile, setPickedFile] = useState<PickedFileInfo | null>(null);
   const [filePathInput, setFilePathInput] = useState("");
   const [filePwdInput, setFilePwdInput] = useState("");
+  const [overrideFilePwd, setOverrideFilePwd] = useState(false);
   const [sendingFile, setSendingFile] = useState(false);
   const [fileProgress, setFileProgress] = useState<FileTransferProgress | null>(null);
   const [fileResult, setFileResult] = useState<FileUploadResponse | null>(null);
@@ -253,6 +264,7 @@ export default function App() {
   const [newName, setNewName] = useState("");
   const [newIp, setNewIp] = useState("");
   const [newMaxHz, setNewMaxHz] = useState("120");
+  const [newPreferWindowed, setNewPreferWindowed] = useState(false);
 
   // Import / Export bundle state
   const [importText, setImportText] = useState("");
@@ -295,7 +307,17 @@ export default function App() {
   const refreshAll = async () => {
     setLoading(true);
     try {
-      const [preflightRes, stored, rt, active, pairing, overview, recFiles] = await Promise.all([
+      const [
+        preflightRes,
+        stored,
+        rt,
+        active,
+        pairing,
+        overview,
+        recFiles,
+        pwdHosts,
+        incomingSt,
+      ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
         getMoonlightRuntimeStatus().catch(() => null),
@@ -303,6 +325,8 @@ export default function App() {
         getHostPairingStatus().catch(() => null),
         getHostSetupOverview().catch(() => null),
         getReceivedFiles().catch(() => [] as IncomingFileReceived[]),
+        getSavedPeerPasswordHosts().catch(() => [] as string[]),
+        getHostIncomingSessionStatus().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -310,6 +334,8 @@ export default function App() {
       setHostPairing(pairing);
       setHostOverview(overview);
       setReceivedFiles(recFiles);
+      setSavedPwdHosts(pwdHosts);
+      setIncomingSession(incomingSt);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -381,10 +407,22 @@ export default function App() {
         setFileProgress(ev.payload);
       },
     );
+    const unlistenPeerPwds = listen<string[]>("client://peer-passwords-updated", (ev) => {
+      setSavedPwdHosts(ev.payload);
+    });
     const closeMenus = () => setOpenMenuIp(null);
     window.addEventListener("click", closeMenus);
 
+    // Lightweight local poll (read-only Win32 UDP table + 127.0.0.1:47989/serverinfo, zero log noise)
+    // so the Host PC immediately shows a prominent red One-Click Disconnect bar when being controlled.
+    const incomingPoll = window.setInterval(() => {
+      void getHostIncomingSessionStatus()
+        .then(setIncomingSession)
+        .catch(() => {});
+    }, 2500);
+
     return () => {
+      window.clearInterval(incomingPoll);
       window.removeEventListener("click", closeMenus);
       void unlistenStream.then((fn) => fn());
       void unlistenRuntimeReady.then((fn) => fn());
@@ -394,6 +432,7 @@ export default function App() {
       void unlistenSetupProgress.then((fn) => fn());
       void unlistenFileReceived.then((fn) => fn());
       void unlistenFileProgress.then((fn) => fn());
+      void unlistenPeerPwds.then((fn) => fn());
     };
   }, []);
 
@@ -533,17 +572,26 @@ export default function App() {
     });
   };
 
+  const handleToggleWindowed = async (item: MergedDevice, preferWindowed: boolean) => {
+    await upsertCard({
+      ...item.card,
+      prefer_windowed: preferWindowed,
+    });
+  };
+
   const openAddDeviceDialog = (existing?: DeviceCard) => {
     if (existing) {
       setEditingCard(existing);
       setNewName(existing.name);
       setNewIp(existing.tailscale_ip);
       setNewMaxHz(String(existing.host_max_refresh_hz));
+      setNewPreferWindowed(Boolean(existing.prefer_windowed));
     } else {
       setEditingCard(null);
       setNewName("");
       setNewIp("");
       setNewMaxHz("120");
+      setNewPreferWindowed(false);
     }
     setShowAddModal(true);
   };
@@ -561,6 +609,7 @@ export default function App() {
           tailscale_ip: ip,
           host_max_refresh_hz: hz,
           target_fps: hz,
+          prefer_windowed: newPreferWindowed,
         }
       : {
           id: `dev-${Date.now()}`,
@@ -574,6 +623,7 @@ export default function App() {
           bitrate_kbps: 60000,
           yuv444: true,
           rdp_fallback_enabled: true,
+          prefer_windowed: newPreferWindowed,
         };
 
     const next = [
@@ -698,13 +748,10 @@ export default function App() {
         askHostApproval,
       );
       if (res.outcome === "connected") {
-        if (!askHostApproval && connectPwdInput.trim()) {
-          setHostPwdCache((prev) => ({
-            ...prev,
-            [passwordModal.card.tailscale_ip]: connectPwdInput.trim(),
-          }));
-        }
         setPasswordModal(null);
+        void getSavedPeerPasswordHosts()
+          .then(setSavedPwdHosts)
+          .catch(() => {});
         showToast(`首次验证成功，正在进入 ${passwordModal.card.name} 桌面！`);
       } else if (res.outcome === "manual_pin_fallback") {
         setPasswordModal(null);
@@ -865,14 +912,41 @@ export default function App() {
     }
   };
 
+  const hasSavedPeerPwd = (ip: string) =>
+    savedPwdHosts.includes(ip.trim().toLowerCase());
+
   const openFileTransferModal = (card: DeviceCard) => {
     setFileModalCard(card);
     setPickedFile(null);
     setFilePathInput("");
-    setFilePwdInput(hostPwdCache[card.tailscale_ip] ?? "");
+    setFilePwdInput("");
+    setOverrideFilePwd(!hasSavedPeerPwd(card.tailscale_ip));
     setFileProgress(null);
     setFileResult(null);
     setFileError(null);
+  };
+
+  const handleClearSavedPeerPwd = async (ip: string) => {
+    try {
+      const updated = await clearSavedPeerPassword(ip);
+      setSavedPwdHosts(updated);
+      showToast(`已清除 ${ip} 的本地加密密码记忆`);
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleDisconnectIncoming = async () => {
+    setDisconnectingIncoming(true);
+    try {
+      const next = await disconnectIncomingHostSession();
+      setIncomingSession(next);
+      showToast("已安全断开对方对本机的远程控制！");
+    } catch (err) {
+      showToast(String(err), true);
+    } finally {
+      setDisconnectingIncoming(false);
+    }
   };
 
   const handlePickLocalFile = async () => {
@@ -892,13 +966,14 @@ export default function App() {
   const handleSendFile = async () => {
     if (!fileModalCard) return;
     const cleanPath = filePathInput.trim();
-    const pwd = filePwdInput.trim();
+    const useSaved = hasSavedPeerPwd(fileModalCard.tailscale_ip) && !overrideFilePwd;
+    const pwd = useSaved ? null : filePwdInput.trim();
     if (!cleanPath) {
       setFileError("请先点击「选择本地文件」或粘贴本地文件路径");
       return;
     }
-    if (!pwd) {
-      setFileError("请输入对方 FineDesk 底部的 6 位连接密码");
+    if (!useSaved && !pwd) {
+      setFileError("请输入对方 FineDesk 底部的 6 位连接密码（验证一次后将自动加密记住）");
       return;
     }
 
@@ -915,10 +990,21 @@ export default function App() {
     try {
       const res = await sendFileToDevice(fileModalCard.tailscale_ip, pwd, cleanPath);
       setFileResult(res);
-      setHostPwdCache((prev) => ({ ...prev, [fileModalCard.tailscale_ip]: pwd }));
+      setOverrideFilePwd(false);
+      setFilePwdInput("");
+      void getSavedPeerPasswordHosts()
+        .then(setSavedPwdHosts)
+        .catch(() => {});
       showToast(`文件已极速送达 ${fileModalCard.name}（SHA256 校验通过）`);
     } catch (err) {
-      setFileError(String(err));
+      const msg = String(err);
+      if (msg.includes("SAVED_PASSWORD_REJECTED") || msg.includes("NEEDS_PASSWORD")) {
+        setOverrideFilePwd(true);
+        setFilePwdInput("");
+        setFileError(msg.replace(/^(SAVED_PASSWORD_REJECTED|NEEDS_PASSWORD):\s*/, ""));
+      } else {
+        setFileError(msg);
+      }
     } finally {
       setSendingFile(false);
     }
@@ -1129,6 +1215,29 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {streamingState.streaming && (
+            <button
+              onClick={handleStopStream}
+              title={`断开对 ${streamingState.host_name ?? ""} 的远程控制`}
+              className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500"
+            >
+              <Power className="h-3.5 w-3.5" />
+              一键断开
+            </button>
+          )}
+
+          {incomingSession?.active_streaming && (
+            <button
+              disabled={disconnectingIncoming}
+              onClick={() => void handleDisconnectIncoming()}
+              title="强制断开对方对本机的远程控制"
+              className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500 disabled:opacity-60"
+            >
+              <ShieldOff className="h-3.5 w-3.5" />
+              {disconnectingIncoming ? "断开中..." : "断开被控"}
+            </button>
+          )}
+
           <button
             onClick={() => setView("diagnostics")}
             title="点击查看组网与环境详情"
@@ -1191,7 +1300,55 @@ export default function App() {
       {/* Main Scrollable Content */}
       <main className="relative flex-1 overflow-y-auto">
         {view === "home" ? (
-          <div className="mx-auto max-w-3xl px-6 py-7">
+          <div className="mx-auto max-w-[860px] px-6 py-7">
+            {/* Host Active Incoming Control Alert Banner (Red One-Click Disconnect for Controlled PC) */}
+            {incomingSession?.active_streaming && (
+              <div className="mb-5 flex items-center justify-between gap-4 rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3.5 shadow-sm dark:border-rose-500/45 dark:bg-rose-500/15">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white shadow-xs">
+                    <ShieldOff className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-rose-900 dark:text-rose-100">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                      本机当前正在被远程控制中
+                    </div>
+                    <div className="text-xs text-rose-700/90 dark:text-rose-200/85">
+                      被控方随时拥有最高控制权，点击右侧红色按钮可立即切断对方画面并恢复本机显示
+                    </div>
+                  </div>
+                </div>
+                <button
+                  disabled={disconnectingIncoming || !incomingSession.can_disconnect}
+                  onClick={() => void handleDisconnectIncoming()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500 disabled:opacity-60"
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {disconnectingIncoming ? "正在断开..." : "一键断开控制"}
+                </button>
+              </div>
+            )}
+
+            {/* Host Paused Session Strip (Client closed Moonlight without closing host app) */}
+            {!incomingSession?.active_streaming &&
+              incomingSession?.app_running_or_paused &&
+              incomingSession.can_disconnect && (
+                <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-rose-200/80 bg-white px-4 py-2.5 text-xs text-slate-700 shadow-2xs dark:border-rose-500/25 dark:bg-slate-900/80 dark:text-slate-200">
+                  <div className="flex items-center gap-2">
+                    <span className="h-2 w-2 rounded-full bg-amber-500" />
+                    <span>本机检测到上次远程桌面会话仍在后台挂起（当前无实时画面连接）</span>
+                  </div>
+                  <button
+                    disabled={disconnectingIncoming}
+                    onClick={() => void handleDisconnectIncoming()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-60 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    {disconnectingIncoming ? "清理中..." : "结束挂起会话"}
+                  </button>
+                </div>
+              )}
+
             {/* Incoming Host One-Click Approval Card */}
             {incomingRequests.map((req) => (
               <div
@@ -1230,28 +1387,28 @@ export default function App() {
 
             {/* Active Stream Banner */}
             {streamingState.streaming && (
-              <div className="mb-5 flex items-center justify-between rounded-2xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-800 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-200">
+              <div className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-rose-200/90 bg-rose-50/75 px-4 py-3 text-xs text-slate-800 shadow-2xs dark:border-rose-500/35 dark:bg-rose-500/12 dark:text-slate-100">
                 <div className="flex items-center gap-2.5">
-                  <span className="h-2 w-2 animate-pulse rounded-full bg-blue-500" />
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
                   <span>
-                    正在远程连接 <strong>{streamingState.host_name}</strong>（{streamingState.host_ip}
-                    ）· 鼠标移至屏幕顶部正中可呼出隐形控制条
+                    正在远程控制 <strong>{streamingState.host_name}</strong>（{streamingState.host_ip}
+                    ）· 顶边条可切屏/切窗口，或点右侧红色按钮立即断开
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     onClick={() => void openOverlayPreview()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 dark:border-blue-500/30 dark:bg-slate-900 dark:text-sky-300"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5" />
                     呼出顶边条
                   </button>
                   <button
                     onClick={handleStopStream}
-                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs font-medium text-white hover:bg-rose-500"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500"
                   >
                     <Power className="h-3.5 w-3.5" />
-                    断开连接
+                    一键断开连接
                   </button>
                 </div>
               </div>
@@ -1384,6 +1541,11 @@ export default function App() {
                   const isOnline = ping ? ping.reachable : item.online === true;
                   const connKind = ping?.reachable ? ping.connection_kind : item.connectionKind;
                   const isConnecting = connectingIp === item.card.tailscale_ip;
+                  const isStreamingThis =
+                    streamingState.streaming &&
+                    streamingState.host_ip === item.card.tailscale_ip;
+                  const isWindowed = Boolean(item.card.prefer_windowed);
+                  const isPwdSaved = hasSavedPeerPwd(item.card.tailscale_ip);
 
                   const statusLabel =
                     ping && ping.reachable
@@ -1409,14 +1571,20 @@ export default function App() {
                   return (
                     <div
                       key={item.card.tailscale_ip}
-                      className="relative flex items-center justify-between gap-4 rounded-2xl border border-slate-200/85 bg-white px-5 py-4 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition hover:border-blue-300/80 hover:shadow-sm dark:border-slate-800 dark:bg-slate-900/80 dark:hover:border-blue-500/40"
+                      className={`relative flex items-center justify-between gap-3 rounded-2xl border bg-white px-4 py-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition hover:shadow-sm dark:bg-slate-900/80 ${
+                        isStreamingThis
+                          ? "border-rose-300/90 ring-1 ring-rose-200/60 dark:border-rose-500/45 dark:ring-rose-500/20"
+                          : "border-slate-200/85 hover:border-blue-300/80 dark:border-slate-800 dark:hover:border-blue-500/40"
+                      }`}
                     >
-                      <div className="flex min-w-0 items-center gap-3.5">
+                      <div className="flex min-w-0 items-center gap-3">
                         <div
-                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl ${
-                            isOnline
-                              ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
-                              : "bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500"
+                          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
+                            isStreamingThis
+                              ? "bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-400"
+                              : isOnline
+                                ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
+                                : "bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500"
                           }`}
                         >
                           {item.card.name.toLowerCase().includes("laptop") ? (
@@ -1432,33 +1600,40 @@ export default function App() {
                               {item.card.name}
                             </span>
                             <span
-                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                                isOnline
-                                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
-                                  : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                              className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                isStreamingThis
+                                  ? "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+                                  : isOnline
+                                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                    : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                               }`}
                             >
                               <span
                                 className={`h-1.5 w-1.5 rounded-full ${
-                                  isOnline ? "bg-emerald-500" : "bg-slate-400"
+                                  isStreamingThis
+                                    ? "animate-pulse bg-rose-500"
+                                    : isOnline
+                                      ? "bg-emerald-500"
+                                      : "bg-slate-400"
                                 }`}
                               />
-                              {statusLabel}
+                              {isStreamingThis ? "远程控制中" : statusLabel}
                             </span>
                           </div>
-                          <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                            {item.card.tailscale_ip} · {QUALITY_PRESETS[preset].desc}
+                          <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
+                            {item.card.tailscale_ip} ·{" "}
+                            {isWindowed ? "窗口模式（可拖拽缩放）" : QUALITY_PRESETS[preset].desc}
                           </div>
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <div className="flex rounded-xl bg-slate-100 p-0.5 text-[11px] dark:bg-slate-800/90">
                           {(["smooth", "office", "ultra"] as QualityPreset[]).map((key) => (
                             <button
                               key={key}
                               onClick={() => handleChangePreset(item, key)}
-                              className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                              className={`rounded-lg px-2 py-1 font-medium transition ${
                                 preset === key
                                   ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white"
                                   : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
@@ -1469,31 +1644,72 @@ export default function App() {
                           ))}
                         </div>
 
+                        {/* Fullscreen / Windowed mode quick switcher */}
+                        <div
+                          title="切换连接时的显示模式：1:1 全屏 或 可缩放窗口"
+                          className="flex rounded-xl bg-slate-100 p-0.5 text-[11px] dark:bg-slate-800/90"
+                        >
+                          <button
+                            onClick={() => void handleToggleWindowed(item, false)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                              !isWindowed
+                                ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white"
+                                : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                            }`}
+                          >
+                            全屏
+                          </button>
+                          <button
+                            onClick={() => void handleToggleWindowed(item, true)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition ${
+                              isWindowed
+                                ? "bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-sky-300"
+                                : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                            }`}
+                          >
+                            窗口
+                          </button>
+                        </div>
+
                         <button
                           onClick={() => openFileTransferModal(item.card)}
-                          title="通过端口 47995 局域网/P2P 极速直传文件"
+                          title={
+                            isPwdSaved
+                              ? "已记住配对密码，点此免密极速直传文件"
+                              : "通过端口 47995 局域网/P2P 极速直传文件"
+                          }
                           className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
                         >
                           <Send className="h-3.5 w-3.5" />
                           传文件
                         </button>
 
-                        <button
-                          onClick={() => handleSmartConnect(item.card)}
-                          disabled={isConnecting}
-                          className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
-                            isOnline || item.online === null
-                              ? "bg-blue-600 text-white shadow-2xs hover:bg-blue-500"
-                              : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-                          }`}
-                        >
-                          {isConnecting ? (
-                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5 fill-current" />
-                          )}
-                          {isConnecting ? "准备中..." : "连接桌面"}
-                        </button>
+                        {isStreamingThis ? (
+                          <button
+                            onClick={handleStopStream}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-rose-500"
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                            一键断开
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleSmartConnect(item.card)}
+                            disabled={isConnecting}
+                            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                              isOnline || item.online === null
+                                ? "bg-blue-600 text-white shadow-2xs hover:bg-blue-500"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                            }`}
+                          >
+                            {isConnecting ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5 fill-current" />
+                            )}
+                            {isConnecting ? "准备中..." : "连接桌面"}
+                          </button>
+                        )}
 
                         <div className="relative">
                           <button
@@ -1504,7 +1720,7 @@ export default function App() {
                               );
                             }}
                             title="更多操作"
-                            className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                           >
                             <MoreHorizontal className="h-4 w-4" />
                           </button>
@@ -1544,6 +1760,18 @@ export default function App() {
                                 <KeyRound className="h-3.5 w-3.5 text-blue-500" />
                                 手动重新配对（PIN）
                               </button>
+                              {isPwdSaved && (
+                                <button
+                                  onClick={() => {
+                                    setOpenMenuIp(null);
+                                    void handleClearSavedPeerPwd(item.card.tailscale_ip);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Lock className="h-3.5 w-3.5 text-amber-500" />
+                                  清除已记住密码
+                                </button>
+                              )}
                               <button
                                 onClick={() => {
                                   setOpenMenuIp(null);
@@ -1552,7 +1780,7 @@ export default function App() {
                                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                               >
                                 <Pencil className="h-3.5 w-3.5 text-slate-400" />
-                                修改备注与刷新率
+                                修改备注与设置
                               </button>
                               {item.isManual && (
                                 <button
@@ -1901,20 +2129,24 @@ export default function App() {
         <div className="flex min-w-0 items-center gap-3">
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              hostFullyReady
-                ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
-                : hostReady
-                  ? "bg-sky-500"
-                  : "bg-amber-400"
+              incomingSession?.active_streaming
+                ? "animate-pulse bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.65)]"
+                : hostFullyReady
+                  ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
+                  : hostReady
+                    ? "bg-sky-500"
+                    : "bg-amber-400"
             }`}
           />
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
-              {hostFullyReady
-                ? "本机可被远程连接"
-                : hostReady
-                  ? "本机已就绪 · 点击右侧启用免密快连"
-                  : "本机尚未开启允许被远程控制"}
+              {incomingSession?.active_streaming
+                ? "正在被远程控制中"
+                : hostFullyReady
+                  ? "本机可被远程连接"
+                  : hostReady
+                    ? "本机已就绪 · 点击右侧启用免密快连"
+                    : "本机尚未开启允许被远程控制"}
             </div>
             <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
               {report
@@ -2798,6 +3030,37 @@ export default function App() {
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
                 />
               </div>
+              <div>
+                <label className="mb-1.5 block font-medium text-slate-600 dark:text-slate-300">
+                  默认显示模式（连接后也可在顶边条随时切换）
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewPreferWindowed(false)}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                      !newPreferWindowed
+                        ? "border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500/60 dark:bg-blue-500/15 dark:text-sky-300"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    }`}
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    1:1 全屏（推荐）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewPreferWindowed(true)}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
+                      newPreferWindowed
+                        ? "border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-500/60 dark:bg-blue-500/15 dark:text-sky-300"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    }`}
+                  >
+                    <AppWindow className="h-3.5 w-3.5" />
+                    窗口模式（可缩放）
+                  </button>
+                </div>
+              </div>
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <button
@@ -2962,22 +3225,57 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
-                    2. 对方 FineDesk 底部显示的 6 位连接密码
-                  </label>
-                  <input
-                    type="password"
-                    disabled={sendingFile}
-                    value={filePwdInput}
-                    onChange={(e) => setFilePwdInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !sendingFile) {
-                        void handleSendFile();
-                      }
-                    }}
-                    placeholder="输入对方连接密码（本会话自动记住，免重复输入）"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm tracking-widest outline-none placeholder:font-sans placeholder:text-xs placeholder:tracking-normal focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
-                  />
+                  {hasSavedPeerPwd(fileModalCard.tailscale_ip) && !overrideFilePwd ? (
+                    <div className="flex items-center justify-between rounded-xl border border-emerald-200/90 bg-emerald-50/75 px-3 py-2.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                      <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
+                        <ShieldCheck className="h-4 w-4 shrink-0" />
+                        <span>已自动沿用该设备连接密码（免重复输入 · DPAPI 加密）</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={sendingFile}
+                        onClick={() => setOverrideFilePwd(true)}
+                        className="shrink-0 text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300"
+                      >
+                        更换密码
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="mb-1 flex items-center justify-between">
+                        <label className="font-medium text-slate-600 dark:text-slate-300">
+                          2. 对方 FineDesk 底部显示的 6 位连接密码
+                        </label>
+                        {hasSavedPeerPwd(fileModalCard.tailscale_ip) && (
+                          <button
+                            type="button"
+                            disabled={sendingFile}
+                            onClick={() => {
+                              setOverrideFilePwd(false);
+                              setFilePwdInput("");
+                              setFileError(null);
+                            }}
+                            className="text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                          >
+                            使用已记住密码
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="password"
+                        disabled={sendingFile}
+                        value={filePwdInput}
+                        onChange={(e) => setFilePwdInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !sendingFile) {
+                            void handleSendFile();
+                          }
+                        }}
+                        placeholder="仅需验证一次，成功后自动通过 DPAPI 本地加密永久免密"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm tracking-widest outline-none placeholder:font-sans placeholder:text-xs placeholder:tracking-normal focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                      />
+                    </>
+                  )}
                 </div>
 
                 {sendingFile && fileProgress && (

@@ -123,6 +123,18 @@ pub async fn smart_connect_flow(
     let host_ip = card.tailscale_ip.trim().to_string();
 
     if is_host_paired_in_ini(&runtime_dir, &host_ip) {
+        if let Some(pwd) = access_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::state::save_peer_access_password(&host_ip, pwd).is_ok() {
+                let _ = app.emit(
+                    "client://peer-passwords-updated",
+                    crate::state::list_saved_peer_password_hosts(),
+                );
+            }
+        }
         let cfg = start_managed_stream(app, card).await?;
         return Ok(SmartConnectResult::Connected { config: cfg });
     }
@@ -170,6 +182,20 @@ pub async fn smart_connect_flow(
 
     match bridge_res {
         Ok(resp) if resp.status == "approved" => {
+            // Persist verified access password encrypted via Windows DPAPI so future file transfers
+            // and chat require ZERO repeated password prompts.
+            if let Some(pwd) = access_password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if crate::state::save_peer_access_password(&host_ip, pwd).is_ok() {
+                    let _ = app.emit(
+                        "client://peer-passwords-updated",
+                        crate::state::list_saved_peer_password_hosts(),
+                    );
+                }
+            }
             // Wait for Moonlight.exe pair process to exit cleanly and save host cert into Moonlight.ini
             wait_for_pair_child_and_connect(app, &mut pair_child, card).await
         }
@@ -363,6 +389,7 @@ pub async fn start_managed_stream(
         .map(|_| "lan_direct")
         .unwrap_or("direct_p2p");
 
+    let is_windowed = matches!(cfg.window_mode, finedesk_core::model::WindowMode::Windowed);
     let session = ActiveOverlaySession {
         host_name: card.name.clone(),
         host_ip: cfg.host.clone(),
@@ -373,6 +400,7 @@ pub async fn start_managed_stream(
         bitrate_mbps: cfg.bitrate_kbps / 1000,
         video_codec_label: codec_label.into(),
         pixel_aligned,
+        is_windowed,
         is_preview_mode: false,
     };
 

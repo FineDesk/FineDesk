@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput,
     VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_HOME, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
-    VK_Q, VK_S, VK_SHIFT,
+    VK_Q, VK_S, VK_SHIFT, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
@@ -204,6 +204,7 @@ pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
     let target_vk = match hotkey {
         StreamHotkey::SwitchMonitor1 => VK_F1,
         StreamHotkey::SwitchMonitor2 => VK_F2,
+        StreamHotkey::ToggleFullscreen => VK_X,
         StreamHotkey::ToggleStatsOverlay => VK_S,
         StreamHotkey::QuitStream => VK_Q,
     };

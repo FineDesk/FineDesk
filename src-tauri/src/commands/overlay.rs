@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use finedesk_core::platform::{self, StreamHotkey};
 
@@ -36,13 +36,30 @@ pub async fn trigger_overlay_hotkey(
         return Ok(());
     }
 
-    if is_preview {
-        return Ok(());
+    if !is_preview {
+        tokio::task::spawn_blocking(move || platform::send_stream_hotkey_to_pid(target_pid, hotkey))
+            .await
+            .map_err(|e| format!("发送快捷键任务异常: {e}"))??;
     }
 
-    tokio::task::spawn_blocking(move || platform::send_stream_hotkey_to_pid(target_pid, hotkey))
-        .await
-        .map_err(|e| format!("发送快捷键任务异常: {e}"))?
+    if hotkey == StreamHotkey::ToggleFullscreen {
+        let updated = {
+            let state = app.state::<AppState>();
+            let mut guard = state.active_session.lock().ok();
+            guard.as_mut().and_then(|opt| {
+                opt.as_mut().map(|sess| {
+                    sess.is_windowed = !sess.is_windowed;
+                    sess.pixel_aligned = !sess.is_windowed;
+                    sess.clone()
+                })
+            })
+        };
+        if let Some(sess) = updated {
+            let _ = app.emit_to(OVERLAY_LABEL, "overlay://session-update", sess);
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]

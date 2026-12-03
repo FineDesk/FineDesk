@@ -63,6 +63,16 @@ pub fn negotiate_stream_config(
     // 4. Bitrate sanity clamp (10 Mbps ~ 150 Mbps, office 1080p@120Hz sweet spot 50-80 Mbps)
     let bitrate_kbps = card.bitrate_kbps.clamp(10_000, 150_000);
 
+    let window_mode = if card.prefer_windowed {
+        notes.push(
+            "当前以窗口模式启动，可自由拖拽缩放窗口；串流中按 Ctrl+Alt+Shift+X 或点击顶边条可随时切换全屏。"
+                .to_string(),
+        );
+        WindowMode::Windowed
+    } else {
+        WindowMode::BorderlessFullscreen
+    };
+
     StreamLaunchConfig {
         host: card.tailscale_ip.trim().to_string(),
         app: if card.app_name.trim().is_empty() {
@@ -77,7 +87,7 @@ pub fn negotiate_stream_config(
         video_codec,
         yuv444,
         force_hardware_decode: true,
-        window_mode: WindowMode::BorderlessFullscreen,
+        window_mode,
         game_opts: true,
         absolute_mouse: true,
         capture_sys_keys_fullscreen: true,
@@ -106,6 +116,7 @@ mod tests {
             bitrate_kbps: 60_000,
             yuv444: true,
             rdp_fallback_enabled: true,
+            prefer_windowed: false,
         };
         let rtx2070 = GpuAdapterInfo {
             name: "NVIDIA GeForce RTX 2070".into(),
@@ -128,5 +139,28 @@ mod tests {
         assert_eq!(cfg.window_mode, WindowMode::BorderlessFullscreen);
         assert!(cfg.adjustments_notes.iter().any(|n| n.contains("Error 1610")));
         assert!(cfg.adjustments_notes.iter().any(|n| n.contains("AV1")));
+    }
+
+    #[test]
+    fn respects_windowed_mode_preference_and_keeps_fullscreen_syskey_guard() {
+        let card = DeviceCard {
+            id: "dev-win".into(),
+            name: "Office Desktop".into(),
+            tailscale_ip: "192.168.1.50".into(),
+            app_name: "Desktop".into(),
+            host_max_refresh_hz: 120,
+            preferred_width: 1920,
+            preferred_height: 1080,
+            target_fps: 120,
+            bitrate_kbps: 60_000,
+            yuv444: true,
+            rdp_fallback_enabled: true,
+            prefer_windowed: true,
+        };
+        let cfg = negotiate_stream_config(&card, &[], Some((2560, 1440)));
+        assert_eq!(cfg.window_mode, WindowMode::Windowed);
+        assert_eq!(cfg.window_mode.moonlight_cli_arg(), "windowed");
+        assert!(cfg.capture_sys_keys_fullscreen);
+        assert!(cfg.adjustments_notes.iter().any(|n| n.contains("窗口模式")));
     }
 }

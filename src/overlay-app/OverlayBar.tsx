@@ -1,6 +1,15 @@
 import { useEffect, useState } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { Activity, Monitor, Pin, Power, Sparkles, Wifi } from "lucide-react";
+import {
+  Activity,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Pin,
+  Power,
+  Sparkles,
+  Wifi,
+} from "lucide-react";
 import {
   getOverlaySessionState,
   setOverlayPinned,
@@ -141,6 +150,28 @@ export default function OverlayBar() {
         >
           <Monitor className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
           屏幕 2
+        </button>
+
+        <button
+          onClick={() => fire("toggle_fullscreen")}
+          title={
+            session?.is_windowed
+              ? "切回 1:1 全屏 (Ctrl+Alt+Shift+X)"
+              : "切到窗口模式 (Ctrl+Alt+Shift+X)"
+          }
+          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition hover:bg-slate-100 dark:hover:bg-white/10"
+        >
+          {session?.is_windowed ? (
+            <>
+              <Maximize2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              全屏
+            </>
+          ) : (
+            <>
+              <Minimize2 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+              窗口
+            </>
+          )}
         </button>
 
         <button

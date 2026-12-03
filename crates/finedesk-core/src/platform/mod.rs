@@ -26,6 +26,7 @@ rules:
 pub enum StreamHotkey {
     SwitchMonitor1,
     SwitchMonitor2,
+    ToggleFullscreen,
     ToggleStatsOverlay,
     QuitStream,
 }
@@ -137,6 +138,17 @@ pub fn detect_local_lan_ipv4s() -> Vec<String> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+pub fn is_sunshine_udp_stream_active() -> bool {
+    #[cfg(windows)]
+    {
+        windows::network::is_sunshine_udp_stream_active()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 

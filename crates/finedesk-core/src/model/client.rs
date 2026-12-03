@@ -65,6 +65,8 @@ pub struct DeviceCard {
     pub bitrate_kbps: u32,
     pub yuv444: bool,
     pub rdp_fallback_enabled: bool,
+    #[serde(default)]
+    pub prefer_windowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

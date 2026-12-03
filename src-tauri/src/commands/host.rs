@@ -20,8 +20,9 @@ use finedesk_core::engines::sunshine::{
     SunshineConfigOptions, merge_optimal_sunshine_conf, wait_for_sunshine_ready,
 };
 use finedesk_core::engines::sunshine_api::{
-    MANAGED_SUNSHINE_USERNAME, SunshineAuthState, auto_initialize_sunshine_credentials,
-    probe_sunshine_auth_state, verify_sunshine_credentials,
+    HostIncomingSessionStatus, MANAGED_SUNSHINE_USERNAME, SunshineAuthState,
+    auto_initialize_sunshine_credentials, close_active_sunshine_app, probe_sunshine_auth_state,
+    probe_sunshine_serverinfo_busy, verify_sunshine_credentials,
 };
 use finedesk_core::engines::tailscale::query_local_tailscale;
 use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport};
@@ -952,4 +953,52 @@ pub async fn allow_pairing_bridge_firewall(
         let _ = (app, include_lan);
         Ok(())
     }
+}
+
+#[tauri::command]
+pub async fn get_host_incoming_session_status(
+    app: AppHandle,
+) -> Result<HostIncomingSessionStatus, String> {
+    let can_disconnect = {
+        let state = app.state::<AppState>();
+        state.pairing_bridge.get_config().sunshine_bound()
+    };
+
+    let (udp_active, (busy, current_app_id)) = tokio::join!(
+        tokio::task::spawn_blocking(finedesk_core::platform::is_sunshine_udp_stream_active),
+        probe_sunshine_serverinfo_busy(),
+    );
+
+    let active_streaming = udp_active.unwrap_or(false);
+    Ok(HostIncomingSessionStatus {
+        active_streaming,
+        app_running_or_paused: busy || active_streaming,
+        current_app_id,
+        can_disconnect,
+    })
+}
+
+#[tauri::command]
+pub async fn disconnect_incoming_host_session(
+    app: AppHandle,
+) -> Result<HostIncomingSessionStatus, String> {
+    let (username, password) = {
+        let state = app.state::<AppState>();
+        let cfg = state.pairing_bridge.get_config();
+        match (cfg.sunshine_username, cfg.sunshine_password) {
+            (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => (u, p),
+            _ => {
+                return Err(
+                    "本机尚未绑定托管凭据，请先点击底栏「开启允许被控」完成托管后再执行一键断开。"
+                        .to_string(),
+                );
+            }
+        }
+    };
+
+    close_active_sunshine_app(&username, &password).await?;
+    // Allow Sunshine's 150ms stream control loop to send graceful termination packet 0x80030023
+    // and tear down UDP 47998/47999 cleanly before returning fresh status.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    get_host_incoming_session_status(app).await
 }

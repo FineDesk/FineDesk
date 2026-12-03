@@ -7,7 +7,7 @@ use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::stop_managed_stream;
 
 pub const OVERLAY_LABEL: &str = "overlay";
-const OVERLAY_WIDTH: f64 = 680.0;
+const OVERLAY_WIDTH: f64 = 780.0;
 const OVERLAY_HEIGHT: f64 = 56.0;
 
 static OVERLAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);

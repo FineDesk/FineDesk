@@ -1,11 +1,13 @@
+use std::ffi::c_void;
 use std::net::Ipv4Addr;
 
-use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, GetExtendedUdpTable, IP_ADAPTER_ADDRESSES_LH, MIB_UDP6ROW,
+    MIB_UDP6TABLE, MIB_UDPROW, MIB_UDPTABLE, UDP_TABLE_BASIC,
 };
-use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN};
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_TYPE_TUNNEL: u32 = 131;
@@ -140,6 +142,84 @@ pub fn detect_local_lan_ipv4s() -> Vec<String> {
     deduped
 }
 
+fn check_udp_table_for_port(af: u32, target_port: u16) -> bool {
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedUdpTable(None, &mut size, false, af, UDP_TABLE_BASIC, 0)
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 {
+        return false;
+    }
+
+    let mut buf = vec![0u8; size as usize + 64];
+    let second = unsafe {
+        GetExtendedUdpTable(
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut size,
+            false,
+            af,
+            UDP_TABLE_BASIC,
+            0,
+        )
+    };
+    if second != ERROR_SUCCESS.0 {
+        return false;
+    }
+
+    unsafe {
+        if af == AF_INET.0 as u32 {
+            if buf.len() < std::mem::size_of::<MIB_UDPTABLE>() {
+                return false;
+            }
+            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE);
+            let count = table.dwNumEntries as usize;
+            let rows_ptr = table.table.as_ptr() as *const MIB_UDPROW;
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<MIB_UDPROW>();
+            let safe_count = count.min(max_fit);
+            for i in 0..safe_count {
+                let row = &*rows_ptr.add(i);
+                let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                if local_port == target_port {
+                    return true;
+                }
+            }
+        } else if af == AF_INET6.0 as u32 {
+            if buf.len() < std::mem::size_of::<MIB_UDP6TABLE>() {
+                return false;
+            }
+            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE);
+            let count = table.dwNumEntries as usize;
+            let rows_ptr = table.table.as_ptr() as *const MIB_UDP6ROW;
+            let max_fit = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+                / std::mem::size_of::<MIB_UDP6ROW>();
+            let safe_count = count.min(max_fit);
+            for i in 0..safe_count {
+                let row = &*rows_ptr.add(i);
+                let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                if local_port == target_port {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Read-only Win32 check whether any local process currently holds an active UDP socket on `port`
+/// (checks both IPv4 and IPv6 tables; never attempts to bind or touch the port).
+pub fn is_local_udp_port_bound(port: u16) -> bool {
+    check_udp_table_for_port(AF_INET.0 as u32, port)
+        || check_udp_table_for_port(AF_INET6.0 as u32, port)
+}
+
+/// Verified against official Sunshine `src/stream.cpp`: Sunshine binds UDP `47998` (VIDEO_STREAM_PORT)
+/// and `47999` (CONTROL_PORT) ONLY while a remote Moonlight client is actively streaming,
+/// and immediately releases them upon `CLIENT DISCONNECTED`.
+pub fn is_sunshine_udp_stream_active() -> bool {
+    is_local_udp_port_bound(47998) || is_local_udp_port_bound(47999)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +246,14 @@ mod tests {
         assert!(is_virtual_adapter_name("Mihomo", "Wintun Userspace Tunnel"));
         assert!(!is_virtual_adapter_name("以太网", "Realtek PCIe 2.5GbE Family Controller"));
         assert!(!is_virtual_adapter_name("WLAN", "Intel(R) Wi-Fi 6E AX211 160MHz"));
+    }
+
+    #[test]
+    fn detects_bound_ephemeral_udp_port() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
+        let port = sock.local_addr().unwrap().port();
+        assert!(is_local_udp_port_bound(port));
+        drop(sock);
+        assert!(!is_local_udp_port_bound(port));
     }
 }

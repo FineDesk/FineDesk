@@ -202,21 +202,57 @@ pub async fn pick_local_file_to_send() -> Result<Option<PickedFileInfo>, String>
 }
 
 #[tauri::command]
+pub async fn get_saved_peer_password_hosts() -> Result<Vec<String>, String> {
+    Ok(crate::state::list_saved_peer_password_hosts())
+}
+
+#[tauri::command]
+pub async fn clear_saved_peer_password(
+    app: AppHandle,
+    host_ip: String,
+) -> Result<Vec<String>, String> {
+    crate::state::clear_peer_access_password(&host_ip)?;
+    let list = crate::state::list_saved_peer_password_hosts();
+    let _ = app.emit("client://peer-passwords-updated", list.clone());
+    Ok(list)
+}
+
+#[tauri::command]
 pub async fn send_file_to_device(
     app: AppHandle,
     host_ip: String,
-    access_password: String,
+    access_password: Option<String>,
     local_file_path: String,
 ) -> Result<FileUploadResponse, String> {
+    let clean_ip = host_ip.trim().to_string();
+    let explicit_pwd = access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (effective_pwd, used_saved_pwd) = match explicit_pwd {
+        Some(p) => (p, false),
+        None => match crate::state::load_peer_access_password(&clean_ip) {
+            Some(saved) => (saved, true),
+            None => {
+                return Err(
+                    "NEEDS_PASSWORD: 首次向该设备传文件请输入对方 6 位连接密码（验证通过后本机将自动加密记住，后续免密直传）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
     let clean_path = PathBuf::from(local_file_path.trim().trim_matches('"'));
     let sender_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "FineDesk-Client".to_string());
 
     let app_prog = app.clone();
-    send_file_to_peer(
-        &host_ip,
-        &access_password,
+    match send_file_to_peer(
+        &clean_ip,
+        &effective_pwd,
         &clean_path,
         &sender_name,
         move |prog: FileTransferProgress| {
@@ -224,6 +260,32 @@ pub async fn send_file_to_device(
         },
     )
     .await
+    {
+        Ok(res) => {
+            if res.status == "ok" && !used_saved_pwd {
+                if crate::state::save_peer_access_password(&clean_ip, &effective_pwd).is_ok() {
+                    let _ = app.emit(
+                        "client://peer-passwords-updated",
+                        crate::state::list_saved_peer_password_hosts(),
+                    );
+                }
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            if used_saved_pwd && err.contains("密码不正确") {
+                let _ = crate::state::clear_peer_access_password(&clean_ip);
+                let _ = app.emit(
+                    "client://peer-passwords-updated",
+                    crate::state::list_saved_peer_password_hosts(),
+                );
+                return Err(format!(
+                    "SAVED_PASSWORD_REJECTED: 对方连接密码可能已更换，请重新输入最新密码（{err}）"
+                ));
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -308,7 +370,8 @@ pub async fn open_overlay_preview(
             } else {
                 "HEVC 4:2:0".into()
             },
-            pixel_aligned: true,
+            pixel_aligned: !c.prefer_windowed,
+            is_windowed: c.prefer_windowed,
             is_preview_mode: true,
         },
         None => ActiveOverlaySession::default(),

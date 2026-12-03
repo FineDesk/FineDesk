@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,7 @@ pub struct ActiveOverlaySession {
     pub bitrate_mbps: u32,
     pub video_codec_label: String,
     pub pixel_aligned: bool,
+    pub is_windowed: bool,
     pub is_preview_mode: bool,
 }
 
@@ -34,6 +36,7 @@ impl Default for ActiveOverlaySession {
             bitrate_mbps: 60,
             video_codec_label: "HEVC 4:4:4".into(),
             pixel_aligned: true,
+            is_windowed: false,
             is_preview_mode: true,
         }
     }
@@ -120,6 +123,119 @@ pub fn is_host_credentials_encrypted_on_disk() -> bool {
         .is_some_and(finedesk_core::platform::is_encrypted_local_secret)
 }
 
+static PEER_SECRETS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn peer_secrets_lock() -> &'static Mutex<()> {
+    PEER_SECRETS_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn peer_secrets_store_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("finedesk-data").join("peer-secrets.json")
+}
+
+fn normalize_peer_key(host_ip: &str) -> String {
+    host_ip.trim().to_ascii_lowercase()
+}
+
+fn read_peer_secrets_map(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_peer_secrets_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(map).map_err(|e| format!("序列化已记住密码失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("保存已记住密码失败: {e}"))
+}
+
+pub fn save_peer_access_password_at(
+    path: &Path,
+    host_ip: &str,
+    plaintext_password: &str,
+) -> Result<(), String> {
+    let key = normalize_peer_key(host_ip);
+    let trimmed = plaintext_password.trim();
+    if key.is_empty() || trimmed.is_empty() {
+        return Ok(());
+    }
+    let encrypted = finedesk_core::platform::encrypt_local_secret(trimmed)?;
+    let _guard = peer_secrets_lock()
+        .lock()
+        .map_err(|_| "密码存储锁异常".to_string())?;
+    let mut map = read_peer_secrets_map(path);
+    map.insert(key, encrypted);
+    write_peer_secrets_map(path, &map)
+}
+
+pub fn load_peer_access_password_at(path: &Path, host_ip: &str) -> Option<String> {
+    let key = normalize_peer_key(host_ip);
+    if key.is_empty() {
+        return None;
+    }
+    let _guard = peer_secrets_lock().lock().ok()?;
+    let map = read_peer_secrets_map(path);
+    let stored = map.get(&key)?;
+    finedesk_core::platform::decrypt_local_secret(stored)
+        .ok()
+        .map(|(plain, _)| plain)
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn list_saved_peer_password_hosts_at(path: &Path) -> Vec<String> {
+    let Ok(_guard) = peer_secrets_lock().lock() else {
+        return Vec::new();
+    };
+    let map = read_peer_secrets_map(path);
+    map.into_iter()
+        .filter_map(|(host, stored)| {
+            finedesk_core::platform::decrypt_local_secret(&stored)
+                .ok()
+                .filter(|(plain, _)| !plain.trim().is_empty())
+                .map(|_| host)
+        })
+        .collect()
+}
+
+pub fn clear_peer_access_password_at(path: &Path, host_ip: &str) -> Result<(), String> {
+    let key = normalize_peer_key(host_ip);
+    if key.is_empty() {
+        return Ok(());
+    }
+    let _guard = peer_secrets_lock()
+        .lock()
+        .map_err(|_| "密码存储锁异常".to_string())?;
+    let mut map = read_peer_secrets_map(path);
+    if map.remove(&key).is_some() {
+        write_peer_secrets_map(path, &map)?;
+    }
+    Ok(())
+}
+
+pub fn save_peer_access_password(host_ip: &str, plaintext_password: &str) -> Result<(), String> {
+    save_peer_access_password_at(&peer_secrets_store_path(), host_ip, plaintext_password)
+}
+
+pub fn load_peer_access_password(host_ip: &str) -> Option<String> {
+    load_peer_access_password_at(&peer_secrets_store_path(), host_ip)
+}
+
+pub fn list_saved_peer_password_hosts() -> Vec<String> {
+    list_saved_peer_password_hosts_at(&peer_secrets_store_path())
+}
+
+pub fn clear_peer_access_password(host_ip: &str) -> Result<(), String> {
+    clear_peer_access_password_at(&peer_secrets_store_path(), host_ip)
+}
+
 pub struct AppState {
     pub active_session: Mutex<Option<ActiveOverlaySession>>,
     pub managed_stream: Mutex<Option<ManagedStreamProcess>>,
@@ -141,5 +257,49 @@ impl AppState {
             bridge_listen_ip: Mutex::new(None),
             recent_received_files: Mutex::new(Vec::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_secrets_encrypt_on_disk_and_roundtrip_via_dpapi() {
+        let tmp = std::env::temp_dir().join(format!(
+            "finedesk_peer_secrets_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        save_peer_access_password_at(&tmp, "192.168.1.50", "991580").unwrap();
+        save_peer_access_password_at(&tmp, "100.68.249.16", "654321").unwrap();
+
+        let disk_raw = fs::read_to_string(&tmp).unwrap();
+        assert!(
+            !disk_raw.contains("991580"),
+            "Plaintext peer password must NEVER be written to disk"
+        );
+        assert!(!disk_raw.contains("654321"));
+        #[cfg(windows)]
+        assert!(disk_raw.contains("dpapi:v1:"));
+
+        assert_eq!(
+            load_peer_access_password_at(&tmp, " 192.168.1.50 "),
+            Some("991580".to_string())
+        );
+        assert_eq!(
+            list_saved_peer_password_hosts_at(&tmp),
+            vec!["100.68.249.16".to_string(), "192.168.1.50".to_string()]
+        );
+
+        clear_peer_access_password_at(&tmp, "192.168.1.50").unwrap();
+        assert_eq!(load_peer_access_password_at(&tmp, "192.168.1.50"), None);
+        assert_eq!(
+            list_saved_peer_password_hosts_at(&tmp),
+            vec!["100.68.249.16".to_string()]
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

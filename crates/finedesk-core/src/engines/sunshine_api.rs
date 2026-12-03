@@ -3,7 +3,19 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 const SUNSHINE_LOCAL_BASE: &str = "https://127.0.0.1:47990";
+const SUNSHINE_NVHTTP_BASE: &str = "http://127.0.0.1:47989";
 pub const MANAGED_SUNSHINE_USERNAME: &str = "finedesk";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostIncomingSessionStatus {
+    /// True ONLY when a remote Moonlight client is actively streaming right now (UDP 47998/47999 bound).
+    pub active_streaming: bool,
+    /// True when Sunshine reports `SUNSHINE_SERVER_BUSY` / `<currentgame> != 0` (active OR paused session).
+    pub app_running_or_paused: bool,
+    pub current_app_id: Option<String>,
+    /// True when FineDesk holds valid local Sunshine credentials to invoke `POST /api/apps/close`.
+    pub can_disconnect: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -344,6 +356,116 @@ pub async fn approve_pending_pairing_by_pin(
     Ok(())
 }
 
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+/// Parse official Sunshine `GET /serverinfo` XML (`<state>` & `<currentgame>`).
+pub fn parse_serverinfo_busy(xml: &str) -> (bool, Option<String>) {
+    let state = extract_xml_tag(xml, "state").unwrap_or_default();
+    let current_game = extract_xml_tag(xml, "currentgame").filter(|v| !v.is_empty() && v != "0");
+    let busy = state.to_ascii_uppercase().contains("BUSY") || current_game.is_some();
+    (busy, current_game)
+}
+
+/// Query local Sunshine `http://127.0.0.1:47989/serverinfo` (no auth required, zero log spam).
+pub async fn probe_sunshine_serverinfo_busy() -> (bool, Option<String>) {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(800))
+        .timeout(Duration::from_millis(1500))
+        .build()
+    else {
+        return (false, None);
+    };
+    let Ok(resp) = client
+        .get(format!("{SUNSHINE_NVHTTP_BASE}/serverinfo"))
+        .send()
+        .await
+    else {
+        return (false, None);
+    };
+    if !resp.status().is_success() {
+        return (false, None);
+    }
+    let text = resp.text().await.unwrap_or_default();
+    parse_serverinfo_busy(&text)
+}
+
+/// Gracefully terminate any active or paused incoming Sunshine remote session via official
+/// `POST https://127.0.0.1:47990/api/apps/close` (verified against Sunshine `src/confighttp.cpp`
+/// + `src/stream.cpp`: triggers `proc::proc.terminate()`, reverts display configuration, and within
+/// <=150ms sends graceful termination packet `0x80030023` to all connected Moonlight clients).
+pub async fn close_active_sunshine_app(username: &str, password: &str) -> Result<(), String> {
+    close_active_sunshine_app_at(SUNSHINE_LOCAL_BASE, username, password).await
+}
+
+pub async fn close_active_sunshine_app_at(
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("本机尚未绑定托管凭据，无法执行一键断开被控。".to_string());
+    }
+    let client = build_local_client()?;
+
+    let csrf_token = match client
+        .get(format!("{base_url}/api/csrf-token"))
+        .basic_auth(username.trim(), Some(password))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str::<CsrfTokenResponse>(&t).ok())
+            .map(|c| c.csrf_token),
+        _ => None,
+    };
+
+    let mut req = client
+        .post(format!("{base_url}/api/apps/close"))
+        .basic_auth(username.trim(), Some(password))
+        .header("Content-Type", "application/json")
+        .body("{}");
+    if let Some(tok) = csrf_token {
+        req = req.header("X-CSRF-Token", tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求本机被控引擎断开连接失败: {e}"))?;
+
+    let status = resp.status();
+    let resp_text = resp.text().await.unwrap_or_default();
+    if status.as_u16() == 401 {
+        return Err("本机被控服务凭据已失效，请重新启用本机被控后重试。".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "本机被控引擎拒绝断开请求（HTTP {status}）: {resp_text}"
+        ));
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<SavePinResponse>(&resp_text) {
+        if !parsed.status {
+            return Err(format!(
+                "断开远程连接失败: {}",
+                parsed.error.unwrap_or_else(|| "未知错误".into())
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +558,64 @@ mod tests {
             SunshineAuthState::Configured
         );
 
+        server.abort();
+    }
+
+    #[test]
+    fn parses_sunshine_serverinfo_busy_and_free_states() {
+        let busy_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><currentgame>881448767</currentgame><state>SUNSHINE_SERVER_BUSY</state></root>"#;
+        assert_eq!(
+            parse_serverinfo_busy(busy_xml),
+            (true, Some("881448767".to_string()))
+        );
+
+        let free_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state></root>"#;
+        assert_eq!(parse_serverinfo_busy(free_xml), (false, None));
+    }
+
+    #[tokio::test]
+    async fn closes_active_app_with_basic_auth_and_csrf_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let lower = req.to_ascii_lowercase();
+
+                let resp = if first.starts_with("GET /api/csrf-token") {
+                    assert!(lower.contains("authorization: basic "));
+                    let json = r#"{"csrf_token":"tok-12345"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else if first.starts_with("POST /api/apps/close") {
+                    assert!(lower.contains("authorization: basic "));
+                    assert!(lower.contains("x-csrf-token: tok-12345"));
+                    let json = r#"{"status":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        close_active_sunshine_app_at(&base, "finedesk", "secret-pass")
+            .await
+            .expect("close_active_sunshine_app should succeed");
         server.abort();
     }
 }
