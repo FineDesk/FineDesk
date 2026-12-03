@@ -320,6 +320,14 @@ export default function App() {
       if (!active) {
         setStreamingState({ streaming: false, host_name: null, host_ip: null });
       }
+      // Auto-probe manually added LAN/custom cards so online LAN hosts turn green automatically
+      for (const card of stored) {
+        void pingDeviceLatency(card.tailscale_ip)
+          .then((res) => {
+            setPingMap((prev) => ({ ...prev, [card.tailscale_ip]: res }));
+          })
+          .catch(() => {});
+      }
       const hasNvenc = preflightRes.profile.gpus.some((g) => g.supports_nvenc);
       const diff = await previewSunshineConfDiff(true, hasNvenc);
       setDiffPreview(diff);
@@ -580,6 +588,9 @@ export default function App() {
     await saveDevices(next);
     setShowAddModal(false);
     setEditingCard(null);
+    void pingDeviceLatency(ip)
+      .then((res) => setPingMap((prev) => ({ ...prev, [ip]: res })))
+      .catch(() => {});
   };
 
   const handleDeleteCard = async (ip: string) => {

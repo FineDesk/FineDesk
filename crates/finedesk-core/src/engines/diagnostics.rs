@@ -18,9 +18,10 @@ pub struct DiagnosticExportResult {
 /// Mask secret-bearing INI/conf key-value lines (Moonlight certificates, private keys,
 /// Sunshine passwords/salts, Tailscale authkeys) while keeping all diagnostic settings readable.
 pub fn sanitize_key_value_text(raw: &str) -> (String, usize) {
-    const SENSITIVE_KEY_TOKENS: [&str; 12] = [
+    const SENSITIVE_KEY_TOKENS: [&str; 13] = [
         "certificate",
         "servercert",
+        "srvcert",
         "privatekey",
         "private_key",
         "key=",

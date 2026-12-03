@@ -69,36 +69,79 @@ pub fn ensure_portable_config(
     Ok(ini_path)
 }
 
+/// Merge managed FineDesk video/alignment keys into `[General]` while STRICTLY preserving
+/// Moonlight's own identity keys (`certificate=`, `key=`, `uniqueid=`, etc.) inside `[General]`
+/// as well as all other sections (`[hosts]`, `[gcmapping]`, etc.).
 fn merge_general_section(existing: &str, fresh_general: &str) -> String {
     if existing.trim().is_empty() {
         return fresh_general.to_string();
     }
 
-    let mut preserved_other_sections = Vec::new();
+    // Parse managed key-values from `fresh_general` (skipping `[General]` header)
+    let mut managed_entries: Vec<(String, String)> = Vec::new();
+    for line in fresh_general.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            managed_entries.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let managed_keys: std::collections::HashSet<String> = managed_entries
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+
+    let mut preserved_general_lines: Vec<String> = Vec::new();
+    let mut preserved_other_sections: Vec<String> = Vec::new();
     let mut in_general = false;
+    let mut seen_any_section = false;
+
     for line in existing.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            seen_any_section = true;
             in_general = trimmed.eq_ignore_ascii_case("[General]");
             if !in_general {
                 preserved_other_sections.push(line.to_string());
             }
             continue;
         }
-        if !in_general {
+        if in_general || !seen_any_section {
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key_lower = trimmed
+                .split_once('=')
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            // Keep certificate=, key=, uniqueid=, and any other non-managed Moonlight settings intact!
+            if !managed_keys.contains(&key_lower) {
+                preserved_general_lines.push(line.to_string());
+            }
+        } else {
             preserved_other_sections.push(line.to_string());
         }
     }
 
-    if preserved_other_sections.is_empty() {
-        fresh_general.to_string()
-    } else {
-        format!(
-            "{}\n{}\n",
-            fresh_general.trim_end(),
-            preserved_other_sections.join("\n").trim_start()
-        )
+    let mut out = String::from("[General]\n");
+    for line in preserved_general_lines {
+        out.push_str(&line);
+        out.push('\n');
     }
+    for (k, v) in managed_entries {
+        out.push_str(&format!("{k}={v}\n"));
+    }
+
+    if !preserved_other_sections.is_empty() {
+        out.push('\n');
+        out.push_str(preserved_other_sections.join("\n").trim_start());
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Build direct `Moonlight.exe stream` launch spec with `WorkingDirectory` bound to
@@ -176,7 +219,8 @@ pub fn build_quit_launch_spec(moonlight_dir: &Path, host: &str) -> MoonlightLaun
     }
 }
 
-/// Check whether `Moonlight.ini` already contains a saved paired host entry matching `host`.
+/// Check whether `Moonlight.ini` already contains BOTH local client identity (`certificate=` & `key=`)
+/// AND a paired host entry matching `host` with a saved `srvcert=` (verified on Moonlight v6.2.0).
 pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
     let ini = portable_ini_path(moonlight_dir);
     let Ok(content) = fs::read_to_string(ini) else {
@@ -186,7 +230,47 @@ pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    content.contains(needle) && content.contains("servercert=")
+    let has_client_identity =
+        content.contains("certificate=") && content.contains("key=");
+    if !has_client_identity {
+        return false;
+    }
+
+    // Parse `[hosts]` indices (`1\manualaddress=192.168.1.50`, `1\localaddress=...`, `1\srvcert=...`)
+    let mut matched_indices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cert_indices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut in_hosts = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_hosts = trimmed.eq_ignore_ascii_case("[hosts]");
+            continue;
+        }
+        if !in_hosts {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if let Some((idx, field)) = lhs.split_once('\\') {
+                let field_l = field.trim().to_ascii_lowercase();
+                let val = rhs.trim();
+                if matches!(
+                    field_l.as_str(),
+                    "manualaddress" | "localaddress" | "remoteaddress" | "ipv6address" | "hostname"
+                ) && val.eq_ignore_ascii_case(needle)
+                {
+                    matched_indices.insert(idx.trim().to_string());
+                }
+                if matches!(field_l.as_str(), "srvcert" | "servercert")
+                    && val.contains("BEGIN CERTIFICATE")
+                {
+                    cert_indices.insert(idx.trim().to_string());
+                }
+            }
+        }
+    }
+
+    matched_indices.iter().any(|idx| cert_indices.contains(idx))
 }
 
 /// Launch built-in Windows Remote Desktop (`mstsc.exe`) as emergency fallback over Tailscale IP.
@@ -221,9 +305,22 @@ mod tests {
 
     #[test]
     fn preserves_paired_hosts_when_updating_general_section() {
-        let existing = "[General]\nwidth=1280\nheight=720\n\n[hosts\\1]\nhostname=OfficePC\n";
+        let existing = "\
+[General]
+certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)
+key=@ByteArray(-----BEGIN PRIVATE KEY-----CLIENT_KEY)
+uniqueid=6fdf19c1a642f37e
+width=1280
+height=720
+
+[hosts]
+1\\hostname=OfficePC
+1\\manualaddress=192.168.1.50
+1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----HOST_CERT)
+size=1
+";
         let cfg = StreamLaunchConfig {
-            host: "100.64.0.2".into(),
+            host: "192.168.1.50".into(),
             app: "Desktop".into(),
             width: 1920,
             height: 1080,
@@ -241,11 +338,25 @@ mod tests {
             adjustments_notes: vec![],
         };
         let merged = merge_general_section(existing, &render_moonlight_ini(&cfg));
+        assert!(merged.contains("certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)"));
+        assert!(merged.contains("key=@ByteArray(-----BEGIN PRIVATE KEY-----CLIENT_KEY)"));
+        assert!(merged.contains("uniqueid=6fdf19c1a642f37e"));
         assert!(merged.contains("width=1920"));
         assert!(merged.contains("yuv444=true"));
         assert!(merged.contains("gameopts=true"));
-        assert!(merged.contains("[hosts\\1]"));
-        assert!(merged.contains("hostname=OfficePC"));
+        assert!(merged.contains("[hosts]"));
+        assert!(merged.contains("1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----HOST_CERT)"));
+        assert!(!merged.contains("width=1280"));
+
+        // Verify real Moonlight v6.2.0 pairing detection using `srvcert=` + client cert/key
+        let tmp = std::env::temp_dir().join(format!("finedesk_ml_ini_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ini_path = portable_ini_path(&tmp);
+        fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
+        fs::write(&ini_path, &merged).unwrap();
+        assert!(is_host_paired_in_ini(&tmp, "192.168.1.50"));
+        assert!(!is_host_paired_in_ini(&tmp, "192.168.1.99"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -239,11 +239,23 @@ async fn wait_for_pair_child_and_connect(
     pair_child: &mut std::process::Child,
     card: DeviceCard,
 ) -> Result<SmartConnectResult, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let runtime_dir = default_moonlight_runtime_dir();
+    let host_ip = card.tailscale_ip.trim().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
+        // Moonlight v6.2.0 writes `1\srvcert=` to Moonlight.ini as soon as `pairchallenge` finishes,
+        // even if its Qt background event loop takes extra seconds (or stays alive due to mDNS).
+        if is_host_paired_in_ini(&runtime_dir, &host_ip) {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if pair_child.try_wait().ok().flatten().is_none() {
+                let _ = pair_child.kill();
+                let _ = pair_child.wait();
+            }
+            break;
+        }
         match pair_child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
+                if !status.success() && !is_host_paired_in_ini(&runtime_dir, &host_ip) {
                     return Err("配对已由对方批准，但本地 Moonlight 保存证书失败，请重试一次。".to_string());
                 }
                 break;
