@@ -265,6 +265,35 @@ pub async fn open_overlay_preview(
     app: AppHandle,
     card: Option<DeviceCard>,
 ) -> Result<(), String> {
+    // CRITICAL: If a real managed stream is currently active, NEVER overwrite `active_session`
+    // with `is_preview_mode = true`! Simply re-raise and re-expand the live session overlay.
+    let existing_live_session = {
+        let state = app.state::<AppState>();
+        let stream_alive = state
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut()
+                    .map(|p| p.child.try_wait().ok().flatten().is_none())
+            })
+            .unwrap_or(false);
+        if stream_alive {
+            state
+                .active_session
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|s| !s.is_preview_mode)
+        } else {
+            None
+        }
+    };
+
+    if let Some(live_sess) = existing_live_session {
+        return spawn_overlay_window(&app, live_sess);
+    }
+
     let session = match card {
         Some(c) => ActiveOverlaySession {
             host_name: c.name,

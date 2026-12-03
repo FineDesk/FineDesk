@@ -472,9 +472,11 @@ pub async fn start_managed_stream(
                             })
                         };
                         if let Some(sess) = updated {
-                            if let Some(ov) = app_handle.get_webview_window(OVERLAY_LABEL) {
-                                let _ = ov.emit("overlay://session-update", sess);
-                            }
+                            let _ = app_handle.emit_to(
+                                OVERLAY_LABEL,
+                                "overlay://session-update",
+                                sess,
+                            );
                         }
                     }
                 }
@@ -499,8 +501,11 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
     };
 
     if let Some((pid, host_ip, runtime_dir)) = target_info {
-        let _ = platform::send_stream_hotkey_to_pid(Some(pid), StreamHotkey::QuitStream);
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            platform::send_stream_hotkey_to_pid(Some(pid), StreamHotkey::QuitStream)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
 
         let mut exited = check_exited(app, pid);
 
@@ -511,7 +516,7 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
                 .current_dir(&quit_spec.working_dir)
                 .args(&quit_spec.args)
                 .spawn();
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            tokio::time::sleep(Duration::from_millis(550)).await;
             exited = check_exited(app, pid);
         }
 
@@ -520,6 +525,7 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
             if let Ok(mut guard) = state.managed_stream.lock() {
                 if let Some(mut proc_info) = guard.take() {
                     let _ = proc_info.child.kill();
+                    let _ = proc_info.child.wait();
                 }
             }
         }

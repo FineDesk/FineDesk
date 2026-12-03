@@ -164,6 +164,28 @@ pub fn configure_overlay_window_native(hwnd_raw: isize) -> Result<(), String> {
     }
 }
 
+pub fn raise_overlay_topmost(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::raise_overlay_topmost(hwnd_raw);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+pub fn poll_physical_stream_hotkey() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::poll_physical_stream_hotkey()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn get_cursor_position() -> Option<(i32, i32)> {
     #[cfg(windows)]
     {

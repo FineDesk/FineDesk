@@ -40,7 +40,9 @@ pub async fn trigger_overlay_hotkey(
         return Ok(());
     }
 
-    platform::send_stream_hotkey_to_pid(target_pid, hotkey)
+    tokio::task::spawn_blocking(move || platform::send_stream_hotkey_to_pid(target_pid, hotkey))
+        .await
+        .map_err(|e| format!("发送快捷键任务异常: {e}"))?
 }
 
 #[tauri::command]

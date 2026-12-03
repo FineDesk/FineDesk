@@ -4,22 +4,26 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_SCANCODE, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_F1,
-    VK_F2, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_Q, VK_S,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_HOME, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+    VK_Q, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
     HWND_TOPMOST, IsWindowVisible, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_CLOSE, WS_EX_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_CLOSE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
 use crate::platform::StreamHotkey;
 
-/// Configure a Tauri overlay window HWND so clicking buttons on it never steals
-/// foreground focus away from Moonlight's borderless fullscreen stream window.
+/// Configure a Tauri overlay window HWND as a topmost tool window.
+/// Note: We intentionally do NOT set `WS_EX_NOACTIVATE` because WebView2/Chromium can swallow
+/// React button clicks and Windows blocks `SetForegroundWindow(moonlight_hwnd)` from non-foreground
+/// callers. Instead, hover/show/raise calls use `SWP_NOACTIVATE` so peeking never steals focus,
+/// and button clicks immediately re-focus Moonlight before injecting hotkeys.
 pub fn configure_overlay_hwnd(hwnd_raw: isize) -> Result<(), String> {
     if hwnd_raw == 0 {
         return Err("Invalid null HWND".to_string());
@@ -28,10 +32,8 @@ pub fn configure_overlay_hwnd(hwnd_raw: isize) -> Result<(), String> {
 
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let desired = current
-            | (WS_EX_TOPMOST.0 as isize)
-            | (WS_EX_TOOLWINDOW.0 as isize)
-            | (WS_EX_NOACTIVATE.0 as isize);
+        let desired = (current | (WS_EX_TOPMOST.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize))
+            & !(windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
 
         SetWindowPos(
@@ -41,11 +43,31 @@ pub fn configure_overlay_hwnd(hwnd_raw: isize) -> Result<(), String> {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
         .map_err(|e| format!("SetWindowPos(HWND_TOPMOST) failed: {e}"))?;
     }
     Ok(())
+}
+
+/// Re-assert `HWND_TOPMOST` above borderless fullscreen DX11/SDL windows (e.g. Moonlight)
+/// without activating or stealing keyboard focus.
+pub fn raise_overlay_topmost(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
 }
 
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
@@ -56,6 +78,28 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     } else {
         None
     }
+}
+
+fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Physical OS-level hotkey check (works regardless of IME, focus, or Moonlight LL keyboard hook):
+/// - `Ctrl + Alt + Shift + Q` -> `Some("quit")`
+/// - `Ctrl + Alt + Home` -> `Some("show_overlay")`
+pub fn poll_physical_stream_hotkey() -> Option<&'static str> {
+    let ctrl = is_vk_down(VK_CONTROL);
+    let alt = is_vk_down(VK_MENU);
+    if !(ctrl && alt) {
+        return None;
+    }
+    if is_vk_down(VK_SHIFT) && is_vk_down(VK_Q) {
+        return Some("quit");
+    }
+    if is_vk_down(VK_HOME) {
+        return Some("show_overlay");
+    }
+    None
 }
 
 struct FindPidCtx {
@@ -106,20 +150,25 @@ pub fn close_window_by_pid(pid: u32) -> bool {
     }
 }
 
-fn make_scancode_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
-    let mut flags = KEYEVENTF_SCANCODE;
+    let mut flags = KEYBD_EVENT_FLAGS(0);
     if key_up {
         flags |= KEYEVENTF_KEYUP;
     }
+    if matches!(vk, VK_HOME) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
 
+    // Populate BOTH `wVk` and `wScan` so both Windows WM_KEYDOWN/WM_SYSKEYDOWN and SDL2/SDL3
+    // raw scancode & modifier state (`SDL_GetModState`) register the chord reliably.
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
+                wVk: vk,
                 wScan: scan,
-                dwFlags: KEYBD_EVENT_FLAGS(flags.0),
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -127,18 +176,30 @@ fn make_scancode_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-/// Focus the target Moonlight PID window (if given) and inject hardware-scancode
-/// `Ctrl + Alt + Shift + <Key>` combo so SDL/Moonlight reliably captures it.
+fn send_inputs_checked(inputs: &[INPUT], phase: &str) -> Result<(), String> {
+    let input_size = std::mem::size_of::<INPUT>() as i32;
+    let sent = unsafe { SendInput(inputs, input_size) };
+    if sent != inputs.len() as u32 {
+        return Err(format!(
+            "SendInput({phase}) only sent {sent}/{} events (possible UIPI mismatch)",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Focus the target Moonlight PID window (if given) and inject a staged
+/// `LCtrl + LAlt + LShift + <Key>` chord so SDL/Moonlight & Sunshine reliably capture it.
 pub fn send_stream_hotkey_to_pid(target_pid: Option<u32>, hotkey: StreamHotkey) -> Result<(), String> {
     if let Some(pid) = target_pid {
         if focus_window_by_pid(pid) {
-            thread::sleep(Duration::from_millis(35));
+            thread::sleep(Duration::from_millis(60));
         }
     }
     send_stream_hotkey(hotkey)
 }
 
-/// Inject hardware-scancode `Ctrl + Alt + Shift + <Key>` combo into foreground stream window.
+/// Inject staged `LCtrl + LAlt + LShift + <Key>` chord into foreground stream window.
 pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
     let target_vk = match hotkey {
         StreamHotkey::SwitchMonitor1 => VK_F1,
@@ -147,38 +208,31 @@ pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
         StreamHotkey::QuitStream => VK_Q,
     };
 
-    let down_seq = [
-        make_scancode_key_input(VK_LCONTROL, false),
-        make_scancode_key_input(VK_LMENU, false),
-        make_scancode_key_input(VK_LSHIFT, false),
-        make_scancode_key_input(target_vk, false),
+    // Stage 1: Hold modifiers down so SDL updates `SDL_GetModState()` cleanly
+    let mods_down = [
+        make_key_input(VK_LCONTROL, false),
+        make_key_input(VK_LMENU, false),
+        make_key_input(VK_LSHIFT, false),
     ];
-    let up_seq = [
-        make_scancode_key_input(target_vk, true),
-        make_scancode_key_input(VK_LSHIFT, true),
-        make_scancode_key_input(VK_LMENU, true),
-        make_scancode_key_input(VK_LCONTROL, true),
+    send_inputs_checked(&mods_down, "mods_down")?;
+    thread::sleep(Duration::from_millis(30));
+
+    // Stage 2: Press & hold target key (`F1` / `F2` / `S` / `Q`)
+    let key_down = [make_key_input(target_vk, false)];
+    send_inputs_checked(&key_down, "key_down")?;
+    thread::sleep(Duration::from_millis(60));
+
+    // Stage 3: Release target key first, then release modifiers
+    let key_up = [make_key_input(target_vk, true)];
+    send_inputs_checked(&key_up, "key_up")?;
+    thread::sleep(Duration::from_millis(25));
+
+    let mods_up = [
+        make_key_input(VK_LSHIFT, true),
+        make_key_input(VK_LMENU, true),
+        make_key_input(VK_LCONTROL, true),
     ];
-
-    let input_size = std::mem::size_of::<INPUT>() as i32;
-    let sent_down = unsafe { SendInput(&down_seq, input_size) };
-    if sent_down != down_seq.len() as u32 {
-        return Err(format!(
-            "SendInput(key_down) only sent {sent_down}/{} events (possible UIPI mismatch)",
-            down_seq.len()
-        ));
-    }
-
-    // Brief hold so SDL/Moonlight keyboard polling reliably registers the 4-key chord
-    thread::sleep(Duration::from_millis(35));
-
-    let sent_up = unsafe { SendInput(&up_seq, input_size) };
-    if sent_up != up_seq.len() as u32 {
-        return Err(format!(
-            "SendInput(key_up) only sent {sent_up}/{} events",
-            up_seq.len()
-        ));
-    }
+    send_inputs_checked(&mods_up, "mods_up")?;
 
     Ok(())
 }

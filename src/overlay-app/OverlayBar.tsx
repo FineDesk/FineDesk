@@ -1,12 +1,7 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Activity, Monitor, Power, Sparkles, Wifi } from "lucide-react";
-import {
-  getOverlaySessionState,
-  setOverlayClickThrough,
-  triggerOverlayHotkey,
-} from "../shared/api";
+import { getOverlaySessionState, triggerOverlayHotkey } from "../shared/api";
 import type { ActiveOverlaySession, StreamHotkey } from "../shared/types";
 
 export default function OverlayBar() {
@@ -16,21 +11,13 @@ export default function OverlayBar() {
   useEffect(() => {
     void getOverlaySessionState().then(setSession);
 
-    // Deterministic 3-second initial idle collapse safeguard; cancelled immediately if user hovers
-    let initialTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      setExpanded(false);
-      void setOverlayClickThrough(true);
-    }, 3000);
-
+    // Rust `overlay_manager.rs` is the single authoritative controller for expanded state,
+    // click-through, and Z-order (`HWND_TOPMOST`), preventing any JS/Rust timer desync.
     const win = getCurrentWebviewWindow();
     const unlistenHover = win.listen<boolean>("overlay://hover-state", (event) => {
-      if (initialTimer) {
-        clearTimeout(initialTimer);
-        initialTimer = null;
-      }
       setExpanded(event.payload);
     });
-    const unlistenSession = listen<ActiveOverlaySession>(
+    const unlistenSession = win.listen<ActiveOverlaySession>(
       "overlay://session-update",
       (event) => {
         setSession(event.payload);
@@ -38,7 +25,6 @@ export default function OverlayBar() {
     );
 
     return () => {
-      if (initialTimer) clearTimeout(initialTimer);
       void unlistenHover.then((fn) => fn());
       void unlistenSession.then((fn) => fn());
     };
@@ -54,10 +40,10 @@ export default function OverlayBar() {
   return (
     <div className="flex h-full w-full items-start justify-center bg-transparent">
       <div
-        className={`flex items-center gap-1.5 rounded-b-2xl border border-t-0 border-slate-200/85 bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-lg backdrop-blur-md transition-all duration-300 ease-out dark:border-white/15 dark:bg-slate-900/92 dark:text-slate-100 ${
+        className={`flex items-center gap-1.5 rounded-b-2xl border border-t-0 border-slate-200/85 bg-white/95 px-3 py-2 text-xs text-slate-700 shadow-lg backdrop-blur-md transition-all duration-200 ease-out dark:border-white/15 dark:bg-slate-900/92 dark:text-slate-100 ${
           expanded
             ? "translate-y-0 opacity-100"
-            : "-translate-y-[calc(100%-2px)] opacity-15"
+            : "-translate-y-[calc(100%-3px)] opacity-45"
         }`}
       >
         {/* Transport status + RTT */}
