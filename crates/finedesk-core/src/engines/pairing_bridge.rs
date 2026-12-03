@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,9 +8,18 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::engines::file_transfer::{
+    IncomingFileReceived, default_received_files_dir, handle_streaming_file_upload,
+};
 use crate::engines::sunshine_api::approve_pending_pairing_by_pin;
 
 pub const PAIRING_BRIDGE_PORT: u16 = 47995;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostPairingConfig {
@@ -17,6 +27,10 @@ pub struct HostPairingConfig {
     pub sunshine_username: Option<String>,
     pub sunshine_password: Option<String>,
     pub allow_password_pairing: bool,
+    /// Allow same-LAN private RFC1918 devices (`10/8`, `172.16/12`, `192.168/16`)
+    /// to pair and transfer files directly without Tailscale. Public internet is ALWAYS blocked.
+    #[serde(default = "default_true")]
+    pub allow_lan_pairing: bool,
 }
 
 impl Default for HostPairingConfig {
@@ -26,6 +40,7 @@ impl Default for HostPairingConfig {
             sunshine_username: None,
             sunshine_password: None,
             allow_password_pairing: true,
+            allow_lan_pairing: true,
         }
     }
 }
@@ -46,14 +61,21 @@ pub fn generate_six_digit_password() -> String {
     crate::platform::random_six_digits()
 }
 
-/// Strictly restrict incoming pairing bridge connections to Tailscale CGNAT (`100.64.0.0/10`)
-/// or loopback (`127.0.0.1`). Public and LAN origins are rejected immediately.
-pub fn is_allowed_tailscale_peer(ip: IpAddr) -> bool {
+/// Strictly restrict incoming bridge connections to Tailscale CGNAT (`100.64.0.0/10`),
+/// loopback (`127.0.0.1`), and — ONLY when `allow_lan == true` — RFC1918 private LAN ranges
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Public internet IPs are ALWAYS rejected.
+pub fn is_allowed_peer(ip: IpAddr, allow_lan: bool) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_tailscale_cgnat_v4(v4) || v4.is_loopback(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || is_tailscale_cgnat_v4(v4)
+                || (allow_lan && is_rfc1918_lan_v4(v4))
+        }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                is_tailscale_cgnat_v4(mapped) || mapped.is_loopback()
+                mapped.is_loopback()
+                    || is_tailscale_cgnat_v4(mapped)
+                    || (allow_lan && is_rfc1918_lan_v4(mapped))
             } else {
                 v6.is_loopback()
             }
@@ -61,9 +83,19 @@ pub fn is_allowed_tailscale_peer(ip: IpAddr) -> bool {
     }
 }
 
-fn is_tailscale_cgnat_v4(v4: Ipv4Addr) -> bool {
+/// Strictly Tailscale CGNAT (`100.64.0.0/10`) or loopback (`127.0.0.1`) only.
+pub fn is_allowed_tailscale_peer(ip: IpAddr) -> bool {
+    is_allowed_peer(ip, false)
+}
+
+pub fn is_tailscale_cgnat_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    o[0] == 100 && (o[1] >= 64 && o[1] <= 127)
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+pub fn is_rfc1918_lan_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +114,10 @@ pub struct BridgePingInfo {
     pub host_name: String,
     pub sunshine_bound: bool,
     pub allow_password_pairing: bool,
+    #[serde(default)]
+    pub allow_lan_pairing: bool,
+    #[serde(default)]
+    pub file_transfer_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +139,7 @@ pub struct PairingBridgeState {
     pub host_name: String,
     pub pending_requests: Mutex<HashMap<String, IncomingPairApproval>>,
     pub fail_tracker: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    pub receive_dir: Mutex<PathBuf>,
 }
 
 impl PairingBridgeState {
@@ -112,7 +149,20 @@ impl PairingBridgeState {
             host_name,
             pending_requests: Mutex::new(HashMap::new()),
             fail_tracker: Mutex::new(HashMap::new()),
+            receive_dir: Mutex::new(default_received_files_dir()),
         }
+    }
+
+    pub fn with_receive_dir(mut self, dir: PathBuf) -> Self {
+        self.receive_dir = Mutex::new(dir);
+        self
+    }
+
+    pub fn receive_dir(&self) -> PathBuf {
+        self.receive_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_received_files_dir())
     }
 
     pub fn update_config(&self, cfg: HostPairingConfig) {
@@ -201,7 +251,7 @@ impl PairingBridgeState {
         }
     }
 
-    fn is_rate_limited(&self, peer_ip: IpAddr) -> bool {
+    pub(crate) fn is_rate_limited(&self, peer_ip: IpAddr) -> bool {
         if let Ok(mut map) = self.fail_tracker.lock() {
             if let Some((count, ts)) = map.get(&peer_ip).copied() {
                 if ts.elapsed() > Duration::from_secs(60) {
@@ -214,7 +264,7 @@ impl PairingBridgeState {
         false
     }
 
-    fn record_auth_failure(&self, peer_ip: IpAddr) {
+    pub(crate) fn record_auth_failure(&self, peer_ip: IpAddr) {
         if let Ok(mut map) = self.fail_tracker.lock() {
             let now = Instant::now();
             map.entry(peer_ip)
@@ -230,25 +280,28 @@ impl PairingBridgeState {
         }
     }
 
-    fn clear_auth_failure(&self, peer_ip: IpAddr) {
+    pub(crate) fn clear_auth_failure(&self, peer_ip: IpAddr) {
         if let Ok(mut map) = self.fail_tracker.lock() {
             map.remove(&peer_ip);
         }
     }
 }
 
-/// Start lightweight Tailscale-scoped HTTP pairing bridge on `bind_ip:port`.
-pub async fn run_pairing_bridge_listener<F>(
+/// Start lightweight Tailscale + optional-LAN HTTP pairing & file-transfer bridge on `bind_addr`.
+/// Peer IP CIDR enforcement is checked dynamically on every incoming socket based on `allow_lan_pairing`.
+pub async fn run_pairing_bridge_listener<F, G>(
     bind_addr: SocketAddr,
     state: Arc<PairingBridgeState>,
     on_incoming_approval: Arc<F>,
+    on_file_received: Arc<G>,
 ) -> Result<(), String>
 where
     F: Fn(IncomingPairApproval) + Send + Sync + 'static,
+    G: Fn(IncomingFileReceived) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(bind_addr)
         .await
-        .map_err(|e| format!("绑定内网配对服务 {bind_addr} 失败: {e}"))?;
+        .map_err(|e| format!("绑定内网配对与传文件服务 {bind_addr} 失败: {e}"))?;
 
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -256,48 +309,109 @@ where
             Err(_) => continue,
         };
 
-        if !is_allowed_tailscale_peer(peer.ip()) {
+        let allow_lan = state.get_config().allow_lan_pairing;
+        if !is_allowed_peer(peer.ip(), allow_lan) {
             drop(stream);
             continue;
         }
 
         let st = state.clone();
-        let cb = on_incoming_approval.clone();
+        let cb_pair = on_incoming_approval.clone();
+        let cb_file = on_file_received.clone();
         tokio::spawn(async move {
-            let _ = handle_http_connection(stream, peer, st, cb).await;
+            let _ = handle_http_connection(stream, peer, st, cb_pair, cb_file).await;
         });
     }
 }
 
-async fn handle_http_connection<F>(
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn handle_http_connection<F, G>(
     mut stream: TcpStream,
     peer: SocketAddr,
     state: Arc<PairingBridgeState>,
     on_incoming_approval: Arc<F>,
+    on_file_received: Arc<G>,
 ) -> Result<(), ()>
 where
     F: Fn(IncomingPairApproval) + Send + Sync + 'static,
+    G: Fn(IncomingFileReceived) + Send + Sync + 'static,
 {
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-    if n == 0 {
+    // 1. Read HTTP header block cleanly until `\r\n\r\n` (handles split packets & preserves body bytes)
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Ok(());
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&raw_buf) {
+            break pos;
+        }
+        if raw_buf.len() > MAX_HTTP_HEADER_BYTES {
+            return Ok(());
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&raw_buf[..header_end]);
+    let leftover_body = &raw_buf[header_end + 4..];
+
+    let mut lines = head_str.lines();
+    let first_line = lines.next().unwrap_or("");
+    let mut req_tokens = first_line.split_whitespace();
+    let method = req_tokens.next().unwrap_or("").to_string();
+    let path_and_query = req_tokens.next().unwrap_or("").to_string();
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    // 2. Streaming binary file upload route (O(1) RAM, direct to disk + SHA256 verify)
+    if method == "POST" && path_and_query == "/v1/file-upload" {
+        handle_streaming_file_upload(
+            stream,
+            leftover_body,
+            &headers,
+            peer,
+            &state,
+            on_file_received.as_ref(),
+        )
+        .await;
         return Ok(());
     }
 
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let mut parts = raw.splitn(2, "\r\n\r\n");
-    let head = parts.next().unwrap_or("");
-    let body = parts.next().unwrap_or("").trim();
+    // 3. Standard JSON endpoints (finish reading Content-Length if fragmented)
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_JSON_BODY_BYTES);
+    let mut body_bytes = leftover_body.to_vec();
+    while body_bytes.len() < content_len {
+        let remaining = content_len - body_bytes.len();
+        let to_read = remaining.min(tmp.len());
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp[..to_read]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&tmp[..n]);
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body = body_str.trim();
 
-    let first_line = head.lines().next().unwrap_or("");
-    let mut req_tokens = first_line.split_whitespace();
-    let method = req_tokens.next().unwrap_or("");
-    let path_and_query = req_tokens.next().unwrap_or("");
-
-    let (status_line, resp_json) = match (method, path_and_query) {
+    let (status_line, resp_json) = match (method.as_str(), path_and_query.as_str()) {
         ("GET", "/v1/ping") => {
             let cfg = state.get_config();
             let info = BridgePingInfo {
@@ -305,6 +419,8 @@ where
                 host_name: state.host_name.clone(),
                 sunshine_bound: cfg.sunshine_bound(),
                 allow_password_pairing: cfg.allow_password_pairing,
+                allow_lan_pairing: cfg.allow_lan_pairing,
+                file_transfer_supported: true,
             };
             ("200 OK", serde_json::to_string(&info).unwrap_or_default())
         }
@@ -487,7 +603,7 @@ where
     )
 }
 
-// --- Client-side helpers calling the remote host's pairing bridge over Tailscale ---
+// --- Client-side helpers calling the remote host's bridge over Tailscale or LAN ---
 
 fn build_bridge_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -526,7 +642,11 @@ pub async fn send_remote_pair_request(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("无法连接对方 FineDesk 配对服务（请确认对方已打开 FineDesk 或放行内网端口）: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "无法连接对方 FineDesk 配对服务（请确认对方已打开 FineDesk 或放行内网端口）: {e}"
+            )
+        })?;
 
     let text = resp
         .text()
@@ -560,16 +680,38 @@ pub async fn poll_remote_pair_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engines::file_transfer::{percent_encode_utf8, send_file_to_peer_on_port};
 
     #[test]
-    fn enforces_tailscale_cgnat_cidr_strictly() {
+    fn enforces_tailscale_and_optional_lan_peers_strictly() {
+        // Strict Tailscale-only mode (`allow_lan = false`)
         assert!(is_allowed_tailscale_peer("100.64.0.1".parse().unwrap()));
         assert!(is_allowed_tailscale_peer("100.127.255.254".parse().unwrap()));
         assert!(is_allowed_tailscale_peer("127.0.0.1".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("192.168.1.50".parse().unwrap()));
+        assert!(!is_allowed_tailscale_peer("10.0.0.5".parse().unwrap()));
+        assert!(!is_allowed_tailscale_peer("172.16.5.2".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("8.8.8.8".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("100.63.255.255".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("100.128.0.1".parse().unwrap()));
+
+        // Tailscale + Private LAN mode (`allow_lan = true`)
+        assert!(is_allowed_peer("100.68.249.16".parse().unwrap(), true));
+        assert!(is_allowed_peer("192.168.1.50".parse().unwrap(), true));
+        assert!(is_allowed_peer("10.20.30.40".parse().unwrap(), true));
+        assert!(is_allowed_peer("172.16.0.1".parse().unwrap(), true));
+        assert!(is_allowed_peer("172.31.255.254".parse().unwrap(), true));
+        assert!(is_allowed_peer("127.0.0.1".parse().unwrap(), true));
+
+        // Public / non-RFC1918 / Clash Fake-IP MUST ALWAYS be blocked even with `allow_lan = true`
+        assert!(!is_allowed_peer("8.8.8.8".parse().unwrap(), true));
+        assert!(!is_allowed_peer("1.1.1.1".parse().unwrap(), true));
+        assert!(!is_allowed_peer("172.15.255.255".parse().unwrap(), true));
+        assert!(!is_allowed_peer("172.32.0.1".parse().unwrap(), true));
+        assert!(!is_allowed_peer("192.169.0.1".parse().unwrap(), true));
+        assert!(!is_allowed_peer("198.18.0.1".parse().unwrap(), true));
+        assert!(!is_allowed_peer("100.63.255.255".parse().unwrap(), true));
+        assert!(!is_allowed_peer("100.128.0.1".parse().unwrap(), true));
     }
 
     #[tokio::test]
@@ -585,10 +727,16 @@ mod tests {
 
         let st_clone = state.clone();
         let server_task = tokio::spawn(async move {
-            let cb = Arc::new(|_req: IncomingPairApproval| {});
-            for _ in 0..7 {
+            let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
+            let cb_file = Arc::new(|_f: IncomingFileReceived| {});
+            loop {
                 if let Ok((stream, peer)) = listener.accept().await {
-                    let _ = handle_http_connection(stream, peer, st_clone.clone(), cb.clone()).await;
+                    let st = st_clone.clone();
+                    let cp = cb_pair.clone();
+                    let cf = cb_file.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http_connection(stream, peer, st, cp, cf).await;
+                    });
                 }
             }
         });
@@ -607,6 +755,7 @@ mod tests {
         .unwrap();
         assert!(ping.online);
         assert!(ping.sunshine_bound);
+        assert!(ping.file_transfer_supported);
 
         // 5 wrong attempts -> 6th attempt must be rate-limited (429)
         for attempt in 1..=6 {
@@ -625,5 +774,130 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_file_transfer_verifies_sha256_dedups_and_blocks_attacks() {
+        let base_tmp = std::env::temp_dir().join(format!("finedesk_ft_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let recv_dir = base_tmp.join("recv");
+        let send_dir = base_tmp.join("send");
+        std::fs::create_dir_all(&send_dir).unwrap();
+
+        let src_file = send_dir.join("测试报告 2026.bin");
+        // 320 KB payload spanning multiple 64 KB streaming chunks
+        let payload: Vec<u8> = (0..(320 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let mut cfg = HostPairingConfig::default();
+        cfg.access_password = "246810".into();
+
+        let state = Arc::new(
+            PairingBridgeState::new("office-host".into(), cfg).with_receive_dir(recv_dir.clone()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let received_events: Arc<Mutex<Vec<IncomingFileReceived>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recv_ev_clone = received_events.clone();
+
+        let st_clone = state.clone();
+        let server_task = tokio::spawn(async move {
+            let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
+            let cb_file = Arc::new(move |ev: IncomingFileReceived| {
+                if let Ok(mut g) = recv_ev_clone.lock() {
+                    g.push(ev);
+                }
+            });
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let st = st_clone.clone();
+                    let cp = cb_pair.clone();
+                    let cf = cb_file.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http_connection(stream, peer, st, cp, cf).await;
+                    });
+                }
+            }
+        });
+
+        // 1. Valid streaming transfer with Chinese filename
+        let res1 = send_file_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "246810",
+            &src_file,
+            "office-pc-2",
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.status, "ok");
+        assert_eq!(res1.file_name.as_deref(), Some("测试报告 2026.bin"));
+        assert_eq!(res1.size_bytes, payload.len() as u64);
+        let saved1 = PathBuf::from(res1.saved_path.unwrap());
+        assert_eq!(std::fs::read(&saved1).unwrap(), payload);
+
+        // 2. Sending again must NOT overwrite — auto-renames to `测试报告 2026 (1).bin`
+        let res2 = send_file_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "246810",
+            &src_file,
+            "office-pc-2",
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.file_name.as_deref(), Some("测试报告 2026 (1).bin"));
+        assert_eq!(received_events.lock().unwrap().len(), 2);
+
+        // 3. Wrong password rejected with clear error
+        let bad_pwd = send_file_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "999999",
+            &src_file,
+            "office-pc-2",
+            |_| {},
+        )
+        .await;
+        assert!(bad_pwd.is_err());
+        assert!(bad_pwd.unwrap_err().contains("密码不正确"));
+
+        // 4. Tampered SHA256 rejected with 422 AND leaves ZERO `.part` files behind
+        let client = build_bridge_client(5).unwrap();
+        let bad_sha_resp = client
+            .post(format!("http://127.0.0.1:{port}/v1/file-upload"))
+            .header("X-FineDesk-Password", "246810")
+            .header("X-FineDesk-Filename", percent_encode_utf8("tampered.bin"))
+            .header("X-FineDesk-Sha256", "0".repeat(64))
+            .body(vec![1u8, 2, 3, 4])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sha_resp.status().as_u16(), 422);
+        let leftovers: Vec<_> = std::fs::read_dir(&recv_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "must delete .part file on SHA256 mismatch");
+
+        // 5. Path traversal filename rejected with 400
+        let traversal_resp = client
+            .post(format!("http://127.0.0.1:{port}/v1/file-upload"))
+            .header("X-FineDesk-Password", "246810")
+            .header("X-FineDesk-Filename", percent_encode_utf8("../../evil.exe"))
+            .header("X-FineDesk-Sha256", "a".repeat(64))
+            .body(vec![1u8, 2, 3])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(traversal_resp.status().as_u16(), 400);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

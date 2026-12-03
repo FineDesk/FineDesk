@@ -76,7 +76,11 @@ export default function OverlayBar() {
                 : "text-emerald-600 dark:text-emerald-400"
             }`}
           >
-            {session?.connection_kind === "derp_relay" ? "中继" : "P2P直连"}
+            {session?.connection_kind === "derp_relay"
+              ? "中继"
+              : session?.connection_kind === "lan_direct"
+                ? "局域网直连"
+                : "P2P直连"}
           </span>
           {session?.latency_ms != null && (
             <span className="font-mono text-slate-600 dark:text-slate-300">

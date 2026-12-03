@@ -198,14 +198,20 @@ export interface IncomingPairApproval {
 
 export type SunshineAuthState = "unreachable" | "uninitialized" | "configured";
 
+export type FirewallScope = "none" | "tailscale_only" | "tailscale_and_lan";
+
 export interface HostPairingStatusView {
   access_password: string;
   allow_password_pairing: boolean;
+  allow_lan_pairing: boolean;
   sunshine_bound: boolean;
   sunshine_username: string | null;
   credentials_encrypted: boolean;
   sunshine_auth_state: SunshineAuthState;
   firewall_rule_present: boolean;
+  firewall_scope: FirewallScope;
+  lan_ipv4_addresses: string[];
+  received_files_dir: string;
   bridge_listen_ip: string | null;
   bridge_port: number;
   pending_requests: IncomingPairApproval[];
@@ -231,10 +237,46 @@ export interface HostSetupOverview {
   tailscale_installed: boolean;
   tailscale_running: boolean;
   tailscale_ipv4: string | null;
+  lan_ipv4_addresses: string[];
+  allow_lan_pairing: boolean;
   pairing_bridge_fw_ready: boolean;
+  pairing_bridge_fw_scope: FirewallScope;
   rdp_scoped_fw_ready: boolean;
   installers: HostInstallerAvailability;
   needs_uac_for_enable: boolean;
+}
+
+export interface IncomingFileReceived {
+  file_name: string;
+  saved_path: string;
+  size_bytes: number;
+  sha256: string;
+  sender_name: string;
+  sender_ip: string;
+  received_at: string;
+}
+
+export interface FileUploadResponse {
+  status: string;
+  saved_path: string | null;
+  file_name: string | null;
+  size_bytes: number;
+  sha256: string | null;
+  message: string;
+}
+
+export interface FileTransferProgress {
+  file_name: string;
+  sent_bytes: number;
+  total_bytes: number;
+  speed_mbps: number;
+  stage: string; // "hashing" | "uploading" | "verifying" | "done"
+}
+
+export interface PickedFileInfo {
+  path: string;
+  file_name: string;
+  size_bytes: number;
 }
 
 export interface HostSetupProgressEvent {

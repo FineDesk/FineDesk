@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use finedesk_core::engines::diagnostics::{
     DiagnosticExportResult, default_diagnostics_output_dir, export_sanitized_diagnostics_zip,
 };
+use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::installer::{
     HostInstallerAvailability, default_moonlight_runtime_dir, ensure_verified_component_file,
     inspect_host_installers,
@@ -41,11 +42,15 @@ pub struct SunshineDiffPreview {
 pub struct HostPairingStatusView {
     pub access_password: String,
     pub allow_password_pairing: bool,
+    pub allow_lan_pairing: bool,
     pub sunshine_bound: bool,
     pub sunshine_username: Option<String>,
     pub credentials_encrypted: bool,
     pub sunshine_auth_state: SunshineAuthState,
     pub firewall_rule_present: bool,
+    pub firewall_scope: String, // "none" | "tailscale_only" | "tailscale_and_lan"
+    pub lan_ipv4_addresses: Vec<String>,
+    pub received_files_dir: String,
     pub bridge_listen_ip: Option<String>,
     pub bridge_port: u16,
     pub pending_requests: Vec<IncomingPairApproval>,
@@ -63,7 +68,10 @@ pub struct HostSetupOverview {
     pub tailscale_installed: bool,
     pub tailscale_running: bool,
     pub tailscale_ipv4: Option<String>,
+    pub lan_ipv4_addresses: Vec<String>,
+    pub allow_lan_pairing: bool,
     pub pairing_bridge_fw_ready: bool,
+    pub pairing_bridge_fw_scope: String,
     pub rdp_scoped_fw_ready: bool,
     pub installers: HostInstallerAvailability,
     pub needs_uac_for_enable: bool,
@@ -148,21 +156,33 @@ pub async fn get_host_pairing_status(app: AppHandle) -> Result<HostPairingStatus
     let state = app.state::<AppState>();
     let cfg = state.pairing_bridge.get_config();
     let listen_ip = state.bridge_listen_ip.lock().ok().and_then(|g| g.clone());
+    let receive_dir = state
+        .pairing_bridge
+        .receive_dir()
+        .to_string_lossy()
+        .into_owned();
     let auth_state = probe_sunshine_auth_state().await;
-    let fw_present = tokio::task::spawn_blocking(
-        finedesk_core::platform::probe_pairing_bridge_firewall_rule,
-    )
+    let (fw_scope, lan_ips) = tokio::task::spawn_blocking(|| {
+        (
+            finedesk_core::platform::probe_pairing_bridge_firewall_scope(),
+            finedesk_core::platform::detect_local_lan_ipv4s(),
+        )
+    })
     .await
-    .unwrap_or(false);
+    .unwrap_or_else(|_| ("none".to_string(), Vec::new()));
 
     Ok(HostPairingStatusView {
         access_password: cfg.access_password.clone(),
         allow_password_pairing: cfg.allow_password_pairing,
+        allow_lan_pairing: cfg.allow_lan_pairing,
         sunshine_bound: cfg.sunshine_bound(),
         sunshine_username: cfg.sunshine_username,
         credentials_encrypted: is_host_credentials_encrypted_on_disk(),
         sunshine_auth_state: auth_state,
-        firewall_rule_present: fw_present,
+        firewall_rule_present: fw_scope != "none",
+        firewall_scope: fw_scope,
+        lan_ipv4_addresses: lan_ips,
+        received_files_dir: receive_dir,
         bridge_listen_ip: listen_ip,
         bridge_port: PAIRING_BRIDGE_PORT,
         pending_requests: state.pairing_bridge.list_pending(),
@@ -174,6 +194,7 @@ pub async fn get_host_setup_overview(app: AppHandle) -> Result<HostSetupOverview
     let state = app.state::<AppState>();
     let cfg = state.pairing_bridge.get_config();
     let sunshine_bound = cfg.sunshine_bound();
+    let allow_lan_pairing = cfg.allow_lan_pairing;
 
     let (ss, auth_state, blocking_res) = tokio::join!(
         finedesk_core::platform::probe_sunshine_service(),
@@ -181,15 +202,17 @@ pub async fn get_host_setup_overview(app: AppHandle) -> Result<HostSetupOverview
         tokio::task::spawn_blocking(|| {
             let ts = query_local_tailscale();
             let gpus = finedesk_core::platform::probe_gpus();
-            let fw_47995 = finedesk_core::platform::probe_pairing_bridge_firewall_rule();
+            let fw_scope = finedesk_core::platform::probe_pairing_bridge_firewall_scope();
+            let lan_ips = finedesk_core::platform::detect_local_lan_ipv4s();
             let rdp = finedesk_core::platform::probe_rdp_status();
             let installers = inspect_host_installers();
-            (ts, gpus, fw_47995, rdp, installers)
+            (ts, gpus, fw_scope, lan_ips, rdp, installers)
         })
     );
 
-    let (ts, gpus, fw_47995, rdp, installers) =
+    let (ts, gpus, fw_scope, lan_ips, rdp, installers) =
         blocking_res.map_err(|e| format!("检测本机环境失败: {e}"))?;
+    let fw_47995 = fw_scope != "none";
 
     let has_nvenc = gpus.iter().any(|g| g.supports_nvenc);
     let target_conf = ss
@@ -223,7 +246,10 @@ pub async fn get_host_setup_overview(app: AppHandle) -> Result<HostSetupOverview
         tailscale_installed: ts.installed,
         tailscale_running: ts.backend_state == "Running",
         tailscale_ipv4: ts.self_ipv4,
+        lan_ipv4_addresses: lan_ips,
+        allow_lan_pairing,
         pairing_bridge_fw_ready: fw_47995,
+        pairing_bridge_fw_scope: fw_scope,
         rdp_scoped_fw_ready: rdp.scoped_firewall_rule_present,
         installers,
         needs_uac_for_enable: needs_uac,
@@ -244,12 +270,23 @@ pub async fn one_click_enable_host(
     apply_optimal_config: bool,
     enable_scoped_rdp: bool,
     takeover_existing_creds: bool,
+    allow_lan_pairing: Option<bool>,
 ) -> Result<OneClickHostResult, String> {
     let mut logs = Vec::new();
     let mut backup_path = None;
 
     emit_setup_progress(&app, "checking", "正在检测本机组件与画质基线...", 5);
     let overview = get_host_setup_overview(app.clone()).await?;
+    let lan_enabled = allow_lan_pairing.unwrap_or(overview.allow_lan_pairing);
+    {
+        let state = app.state::<AppState>();
+        let mut cfg = state.pairing_bridge.get_config();
+        if cfg.allow_lan_pairing != lan_enabled {
+            cfg.allow_lan_pairing = lan_enabled;
+            let _ = save_host_pairing_config(&cfg);
+            state.pairing_bridge.update_config(cfg);
+        }
+    }
     let has_nvenc = tokio::task::spawn_blocking(|| {
         finedesk_core::platform::probe_gpus()
             .iter()
@@ -349,7 +386,13 @@ pub async fn one_click_enable_host(
 
     let need_conf = apply_optimal_config
         && (sunshine_msi_path.is_some() || overview.config_diff_count > 0);
-    let need_fw_47995 = !overview.pairing_bridge_fw_ready;
+    let desired_fw_scope = if lan_enabled {
+        "tailscale_and_lan"
+    } else {
+        "tailscale_only"
+    };
+    let need_fw_47995 =
+        !overview.pairing_bridge_fw_ready || overview.pairing_bridge_fw_scope != desired_fw_scope;
     let need_rdp = enable_scoped_rdp && !overview.rdp_scoped_fw_ready;
     let need_start_svc = overview.sunshine_installed && !overview.sunshine_running;
 
@@ -394,6 +437,7 @@ pub async fn one_click_enable_host(
                 || takeover_creds.is_some(),
             enable_scoped_rdp_100_64: need_rdp,
             enable_pairing_bridge_fw_100_64: need_fw_47995,
+            allow_lan_in_pairing_bridge_fw: lan_enabled,
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -632,6 +676,49 @@ pub async fn update_host_access_password(
 }
 
 #[tauri::command]
+pub async fn set_allow_lan_pairing(
+    app: AppHandle,
+    allow_lan: bool,
+) -> Result<HostPairingStatusView, String> {
+    let state = app.state::<AppState>();
+    let mut cfg = state.pairing_bridge.get_config();
+    cfg.allow_lan_pairing = allow_lan;
+    save_host_pairing_config(&cfg)?;
+    state.pairing_bridge.update_config(cfg);
+
+    let view = get_host_pairing_status(app.clone()).await?;
+    let _ = app.emit("host://pairing-updated", view.clone());
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn get_received_files(app: AppHandle) -> Result<Vec<IncomingFileReceived>, String> {
+    let state = app.state::<AppState>();
+    let list = state
+        .recent_received_files
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn open_received_files_dir(app: AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let dir = state.pairing_bridge.receive_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建接收文件夹失败: {e}"))?;
+    let dir_str = dir.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir_str)
+            .spawn()
+            .map_err(|e| format!("打开接收文件夹失败: {e}"))?;
+    }
+    Ok(dir_str)
+}
+
+#[tauri::command]
 pub async fn decide_incoming_pair_request(
     app: AppHandle,
     request_id: String,
@@ -754,6 +841,7 @@ pub async fn one_click_restore_host(
             restart_sunshine_service: false,
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: false,
+            allow_lan_in_pairing_bridge_fw: false,
             restore_sunshine_conf_from_latest_bak: restore_sunshine_conf,
             remove_finedesk_firewall_rules: remove_firewall_rules,
             stop_sunshine_service,
@@ -804,7 +892,13 @@ pub async fn one_click_restore_host(
 }
 
 #[tauri::command]
-pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
+pub async fn allow_pairing_bridge_firewall(
+    app: AppHandle,
+    allow_lan: Option<bool>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let include_lan = allow_lan.unwrap_or_else(|| state.pairing_bridge.get_config().allow_lan_pairing);
+
     #[cfg(windows)]
     {
         use finedesk_core::platform::windows::uac::{ElevatedApplyPlan, launch_self_elevated};
@@ -828,6 +922,7 @@ pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
             restart_sunshine_service: false,
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: true,
+            allow_lan_in_pairing_bridge_fw: include_lan,
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -837,10 +932,24 @@ pub async fn allow_pairing_bridge_firewall() -> Result<(), String> {
             .map_err(|e| format!("序列化防火墙计划失败: {e}"))?;
         std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时计划失败: {e}"))?;
         launch_self_elevated(&plan_path)?;
+
+        // Wait briefly for UAC child to finish writing result so caller UI refreshes immediately
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            if out_path.is_file() {
+                let _ = std::fs::remove_file(&out_path);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Ok(view) = get_host_pairing_status(app.clone()).await {
+            let _ = app.emit("host://pairing-updated", view);
+        }
         Ok(())
     }
     #[cfg(not(windows))]
     {
+        let _ = (app, include_lan);
         Ok(())
     }
 }

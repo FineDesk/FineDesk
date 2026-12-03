@@ -54,6 +54,14 @@ fn check_3389_listening() -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeFirewallScope {
+    None,
+    TailscaleOnly,
+    TailscaleAndLan,
+}
+
 fn check_named_tailscale_firewall_rule(rule_name: &str) -> bool {
     let out = Command::new("netsh")
         .args([
@@ -77,8 +85,42 @@ fn check_named_tailscale_firewall_rule(rule_name: &str) -> bool {
     }
 }
 
+pub fn check_pairing_bridge_firewall_scope() -> BridgeFirewallScope {
+    let out = Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            &format!("name={FINEDESK_PAIRING_BRIDGE_RULE_NAME}"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let has_ts = stdout.contains("100.64.0.0/10")
+                || stdout.contains("100.64.0.0/255.192.0.0")
+                || stdout.contains("100.64.0.0-100.127.255.255");
+            if !has_ts {
+                return BridgeFirewallScope::None;
+            }
+            let has_lan = stdout.contains("192.168.0.0")
+                || stdout.contains("10.0.0.0")
+                || stdout.contains("172.16.0.0");
+            if has_lan {
+                BridgeFirewallScope::TailscaleAndLan
+            } else {
+                BridgeFirewallScope::TailscaleOnly
+            }
+        }
+        _ => BridgeFirewallScope::None,
+    }
+}
+
 pub fn check_pairing_bridge_firewall_rule() -> bool {
-    check_named_tailscale_firewall_rule(FINEDESK_PAIRING_BRIDGE_RULE_NAME)
+    check_pairing_bridge_firewall_scope() != BridgeFirewallScope::None
 }
 
 pub fn probe_rdp_status() -> RdpAuditStatus {

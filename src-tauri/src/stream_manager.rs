@@ -336,10 +336,25 @@ pub async fn start_managed_stream(
         finedesk_core::model::WindowMode::BorderlessFullscreen
     ) && cfg.game_opts;
 
+    let initial_conn_kind = cfg
+        .host
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| {
+            let o = ip.octets();
+            ip.is_loopback()
+                || o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+        })
+        .map(|_| "lan_direct")
+        .unwrap_or("direct_p2p");
+
     let session = ActiveOverlaySession {
         host_name: card.name.clone(),
         host_ip: cfg.host.clone(),
-        connection_kind: "direct_p2p".into(),
+        connection_kind: initial_conn_kind.into(),
         latency_ms: None,
         resolution_label: format!("{}x{}", cfg.width, cfg.height),
         fps: cfg.fps,

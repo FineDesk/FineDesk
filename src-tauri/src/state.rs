@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::pairing_bridge::{HostPairingConfig, PairingBridgeState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +125,7 @@ pub struct AppState {
     pub managed_stream: Mutex<Option<ManagedStreamProcess>>,
     pub pairing_bridge: Arc<PairingBridgeState>,
     pub bridge_listen_ip: Mutex<Option<String>>,
+    pub recent_received_files: Mutex<Vec<IncomingFileReceived>>,
 }
 
 impl AppState {
@@ -137,6 +139,7 @@ impl AppState {
             managed_stream: Mutex::new(None),
             pairing_bridge: Arc::new(PairingBridgeState::new(host_name, cfg)),
             bridge_listen_ip: Mutex::new(None),
+            recent_received_files: Mutex::new(Vec::new()),
         }
     }
 }

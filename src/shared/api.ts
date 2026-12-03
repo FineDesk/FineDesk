@@ -3,11 +3,14 @@ import type {
   ActiveOverlaySession,
   DeviceCard,
   DiagnosticExportResult,
+  FileUploadResponse,
   HostPairingStatusView,
   HostSetupOverview,
+  IncomingFileReceived,
   MoonlightRuntimeStatus,
   OneClickHostResult,
   PairLaunchInfo,
+  PickedFileInfo,
   PortableClientBundle,
   PreflightReport,
   RestoreHostResult,
@@ -102,12 +105,14 @@ export function oneClickEnableHost(options: {
   applyOptimalConfig: boolean;
   enableScopedRdp: boolean;
   takeoverExistingCreds: boolean;
+  allowLanPairing?: boolean;
 }): Promise<OneClickHostResult> {
   return invoke<OneClickHostResult>("one_click_enable_host", {
     installTailscale: options.installTailscale,
     applyOptimalConfig: options.applyOptimalConfig,
     enableScopedRdp: options.enableScopedRdp,
     takeoverExistingCreds: options.takeoverExistingCreds,
+    allowLanPairing: options.allowLanPairing ?? true,
   });
 }
 
@@ -161,6 +166,18 @@ export function updateHostAccessPassword(
   });
 }
 
+export function setAllowLanPairing(allowLan: boolean): Promise<HostPairingStatusView> {
+  return invoke<HostPairingStatusView>("set_allow_lan_pairing", { allowLan });
+}
+
+export function getReceivedFiles(): Promise<IncomingFileReceived[]> {
+  return invoke<IncomingFileReceived[]>("get_received_files");
+}
+
+export function openReceivedFilesDir(): Promise<string> {
+  return invoke<string>("open_received_files_dir");
+}
+
 export function decideIncomingPairRequest(
   requestId: string,
   approve: boolean,
@@ -171,8 +188,26 @@ export function decideIncomingPairRequest(
   });
 }
 
-export function allowPairingBridgeFirewall(): Promise<void> {
-  return invoke<void>("allow_pairing_bridge_firewall");
+export function allowPairingBridgeFirewall(allowLan?: boolean): Promise<void> {
+  return invoke<void>("allow_pairing_bridge_firewall", {
+    allowLan: allowLan ?? null,
+  });
+}
+
+export function pickLocalFileToSend(): Promise<PickedFileInfo | null> {
+  return invoke<PickedFileInfo | null>("pick_local_file_to_send");
+}
+
+export function sendFileToDevice(
+  hostIp: string,
+  accessPassword: string,
+  localFilePath: string,
+): Promise<FileUploadResponse> {
+  return invoke<FileUploadResponse>("send_file_to_device", {
+    hostIp,
+    accessPassword,
+    localFilePath,
+  });
 }
 
 export function stopActiveStream(): Promise<void> {

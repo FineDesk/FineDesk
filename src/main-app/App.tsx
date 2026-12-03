@@ -11,6 +11,8 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileCheck2,
+  FileUp,
   FolderArchive,
   FolderOpen,
   KeyRound,
@@ -19,6 +21,7 @@ import {
   Monitor,
   Moon,
   MoreHorizontal,
+  Network,
   Pencil,
   Play,
   Plus,
@@ -26,6 +29,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Send,
   Settings2,
   Share2,
   Shield,
@@ -50,6 +54,7 @@ import {
   getHostPairingStatus,
   getHostSetupOverview,
   getMoonlightRuntimeStatus,
+  getReceivedFiles,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
@@ -59,12 +64,16 @@ import {
   oneClickEnableHost,
   oneClickRestoreHost,
   openOverlayPreview,
+  openReceivedFilesDir,
   pairHostDevice,
+  pickLocalFileToSend,
   pingDeviceLatency,
   previewSunshineConfDiff,
   revealFileInExplorer,
   runPreflight,
   saveDevices,
+  sendFileToDevice,
+  setAllowLanPairing,
   setWindowTheme,
   smartConnectDevice,
   stopActiveStream,
@@ -75,13 +84,17 @@ import type {
   DeviceCard,
   DiagnosticExportResult,
   DownloadProgressEvent,
+  FileTransferProgress,
+  FileUploadResponse,
   HostPairingStatusView,
   HostSetupOverview,
   HostSetupProgressEvent,
+  IncomingFileReceived,
   IncomingPairApproval,
   MoonlightRuntimeStatus,
   OneClickHostResult,
   PairLaunchInfo,
+  PickedFileInfo,
   PortableClientBundle,
   PreflightReport,
   RestoreHostResult,
@@ -122,6 +135,13 @@ function presetFromCard(card: DeviceCard): QualityPreset {
   if (!card.yuv444 || card.bitrate_kbps <= 35000) return "smooth";
   if (card.bitrate_kbps >= 80000) return "ultra";
   return "office";
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 interface MergedDevice {
@@ -189,6 +209,7 @@ export default function App() {
   const [optApplyOptimalConfig, setOptApplyOptimalConfig] = useState(true);
   const [optEnableScopedRdp, setOptEnableScopedRdp] = useState(false);
   const [optTakeoverExisting, setOptTakeoverExisting] = useState(true);
+  const [optAllowLanPairing, setOptAllowLanPairing] = useState(true);
   const [showManualLegacyBind, setShowManualLegacyBind] = useState(false);
   const [enablingHost, setEnablingHost] = useState(false);
   const [hostSetupProgress, setHostSetupProgress] = useState<HostSetupProgressEvent | null>(null);
@@ -202,6 +223,19 @@ export default function App() {
   const [hostAuthError, setHostAuthError] = useState<string | null>(null);
   const [bindingSunshine, setBindingSunshine] = useState(false);
   const [copiedHostPwd, setCopiedHostPwd] = useState(false);
+  const [copiedIpKey, setCopiedIpKey] = useState<string | null>(null);
+
+  // P1-2: Fast P2P file transfer state (port 47995)
+  const [receivedFiles, setReceivedFiles] = useState<IncomingFileReceived[]>([]);
+  const [hostPwdCache, setHostPwdCache] = useState<Record<string, string>>({});
+  const [fileModalCard, setFileModalCard] = useState<DeviceCard | null>(null);
+  const [pickedFile, setPickedFile] = useState<PickedFileInfo | null>(null);
+  const [filePathInput, setFilePathInput] = useState("");
+  const [filePwdInput, setFilePwdInput] = useState("");
+  const [sendingFile, setSendingFile] = useState(false);
+  const [fileProgress, setFileProgress] = useState<FileTransferProgress | null>(null);
+  const [fileResult, setFileResult] = useState<FileUploadResponse | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
 
   // Moonlight fallback setup modal (only if auto-download fails or opened from Diagnostics)
   const [showRuntimeModal, setShowRuntimeModal] = useState(false);
@@ -261,19 +295,21 @@ export default function App() {
   const refreshAll = async () => {
     setLoading(true);
     try {
-      const [preflightRes, stored, rt, active, pairing, overview] = await Promise.all([
+      const [preflightRes, stored, rt, active, pairing, overview, recFiles] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
         getMoonlightRuntimeStatus().catch(() => null),
         isStreamActive().catch(() => false),
         getHostPairingStatus().catch(() => null),
         getHostSetupOverview().catch(() => null),
+        getReceivedFiles().catch(() => [] as IncomingFileReceived[]),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
       setRuntimeStatus(rt);
       setHostPairing(pairing);
       setHostOverview(overview);
+      setReceivedFiles(recFiles);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -327,6 +363,16 @@ export default function App() {
     const unlistenSetupProgress = listen<HostSetupProgressEvent>("host://setup-progress", (ev) => {
       setHostSetupProgress(ev.payload);
     });
+    const unlistenFileReceived = listen<IncomingFileReceived>("host://file-received", (ev) => {
+      setReceivedFiles((prev) => [ev.payload, ...prev].slice(0, 5));
+      showToast(`已收到来自 ${ev.payload.sender_name} 的文件：${ev.payload.file_name}`);
+    });
+    const unlistenFileProgress = listen<FileTransferProgress>(
+      "client://file-transfer-progress",
+      (ev) => {
+        setFileProgress(ev.payload);
+      },
+    );
     const closeMenus = () => setOpenMenuIp(null);
     window.addEventListener("click", closeMenus);
 
@@ -338,6 +384,8 @@ export default function App() {
       void unlistenIncomingPair.then((fn) => fn());
       void unlistenPairingUpdated.then((fn) => fn());
       void unlistenSetupProgress.then((fn) => fn());
+      void unlistenFileReceived.then((fn) => fn());
+      void unlistenFileProgress.then((fn) => fn());
     };
   }, []);
 
@@ -392,15 +440,24 @@ export default function App() {
     report?.profile.tailscale.installed &&
     report?.profile.tailscale.backend_state === "Running";
 
+  const localLanIps = hostPairing?.lan_ipv4_addresses ?? hostOverview?.lan_ipv4_addresses ?? [];
+  const primaryLanIp = localLanIps[0] ?? null;
+  const lanModeReady = Boolean(primaryLanIp) && (hostPairing?.allow_lan_pairing ?? true);
+
   const hostReady =
     Boolean(report?.profile.sunshine.installed) &&
     Boolean(report?.profile.sunshine.all_required_ports_open) &&
-    Boolean(tailscaleOnline);
+    (Boolean(tailscaleOnline) || lanModeReady);
 
   const hostFullyReady = Boolean(hostReady && hostPairing?.sunshine_bound);
 
   const blockingAlert = useMemo<
-    { text: string; actionLabel: string; actionType: "diagnostics" | "enable_host" | "ts_login" } | null
+    {
+      text: string;
+      actionLabel: string;
+      actionType: "diagnostics" | "enable_host" | "ts_login";
+      tone: "warn" | "info";
+    } | null
   >(() => {
     if (!report) return null;
     if (report.profile.proxy.fake_ip_hijack_detected) {
@@ -408,24 +465,43 @@ export default function App() {
         text: "检测到代理软件拦截了组网域名，可能导致无法直连。请一键复制避让规则。",
         actionLabel: "去处理",
         actionType: "diagnostics",
+        tone: "warn",
       };
     }
     if (!report.profile.tailscale.installed) {
+      if (primaryLanIp) {
+        return {
+          text: `当前处于纯局域网直连模式（本机 IP：${primaryLanIp}），同局域网无需登录账号，直接点「添加电脑」输入对方 IP 即可秒连；如需跨外网远程可随时安装组网。`,
+          actionLabel: "安装跨网组网",
+          actionType: "enable_host",
+          tone: "info",
+        };
+      }
       return {
         text: "本机尚未安装安全组网组件，点右侧按钮即可一键自动安装。",
         actionLabel: "一键安装",
         actionType: "enable_host",
+        tone: "warn",
       };
     }
     if (report.profile.tailscale.backend_state !== "Running") {
+      if (primaryLanIp) {
+        return {
+          text: `纯局域网直连可用（本机 IP：${primaryLanIp}），同网段点「添加电脑」即可直连；如需跨外网远程，登录安全组网即可自动发现其他电脑。`,
+          actionLabel: "登录跨网组网",
+          actionType: "ts_login",
+          tone: "info",
+        };
+      }
       return {
         text: "安全组网尚未登录，登录同一账号后将自动发现你的其他电脑。",
         actionLabel: "立即登录",
         actionType: "ts_login",
+        tone: "warn",
       };
     }
     return null;
-  }, [report]);
+  }, [report, primaryLanIp]);
 
   const diagnosticIssueCount = useMemo(() => {
     if (!report) return 0;
@@ -541,7 +617,7 @@ export default function App() {
     const hostCard: DeviceCard = {
       id: `host-${report.profile.hostname}`,
       name: report.profile.tailscale.self_hostname || report.profile.hostname,
-      tailscale_ip: report.profile.tailscale.self_ipv4 || "100.64.0.1",
+      tailscale_ip: report.profile.tailscale.self_ipv4 || primaryLanIp || "192.168.1.100",
       app_name: "Desktop",
       host_max_refresh_hz: report.profile.primary_max_refresh_hz || 120,
       preferred_width: 1920,
@@ -611,6 +687,12 @@ export default function App() {
         askHostApproval,
       );
       if (res.outcome === "connected") {
+        if (!askHostApproval && connectPwdInput.trim()) {
+          setHostPwdCache((prev) => ({
+            ...prev,
+            [passwordModal.card.tailscale_ip]: connectPwdInput.trim(),
+          }));
+        }
         setPasswordModal(null);
         showToast(`首次验证成功，正在进入 ${passwordModal.card.name} 桌面！`);
       } else if (res.outcome === "manual_pin_fallback") {
@@ -651,6 +733,7 @@ export default function App() {
       setOptInstallTailscale(!fresh.tailscale_installed);
       setOptApplyOptimalConfig(fresh.config_diff_count > 0 || !fresh.sunshine_installed);
       setOptEnableScopedRdp(fresh.rdp_scoped_fw_ready);
+      setOptAllowLanPairing(fresh.allow_lan_pairing);
       setOptTakeoverExisting(
         fresh.sunshine_installed &&
           !fresh.sunshine_bound &&
@@ -670,6 +753,7 @@ export default function App() {
         applyOptimalConfig: optApplyOptimalConfig,
         enableScopedRdp: optEnableScopedRdp,
         takeoverExistingCreds: optTakeoverExisting,
+        allowLanPairing: optAllowLanPairing,
       });
       setHostSetupResult(res);
       setHostPairing(res.pairing_status);
@@ -726,12 +810,106 @@ export default function App() {
     }
   };
 
-  const handleAllowFirewall = async () => {
+  const handleAllowFirewall = async (includeLan?: boolean) => {
+    const allowLan = includeLan ?? hostPairing?.allow_lan_pairing ?? true;
     try {
-      await allowPairingBridgeFirewall();
-      showToast("已触发仅限 Tailscale 内网的 47995 端口放行");
+      await allowPairingBridgeFirewall(allowLan);
+      const updated = await getHostPairingStatus().catch(() => null);
+      if (updated) setHostPairing(updated);
+      showToast(
+        allowLan
+          ? "已放行仅限 Tailscale 与私有局域网的 47995 端口（严禁公网）"
+          : "已放行仅限 Tailscale 内网的 47995 端口",
+      );
     } catch (err) {
       showToast(String(err), true);
+    }
+  };
+
+  const handleToggleLanPairing = async (allowLan: boolean) => {
+    try {
+      const updated = await setAllowLanPairing(allowLan);
+      setHostPairing(updated);
+      showToast(
+        allowLan
+          ? "已开启同局域网免组网直连与传文件（仅限私有内网段）"
+          : "已切回严格仅限 Tailscale 组网访问模式",
+      );
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const handleCopyIpText = async (key: string, ip: string) => {
+    await navigator.clipboard.writeText(ip);
+    setCopiedIpKey(key);
+    setTimeout(() => setCopiedIpKey((cur) => (cur === key ? null : cur)), 1600);
+  };
+
+  const handleOpenReceivedDir = async () => {
+    try {
+      await openReceivedFilesDir();
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  };
+
+  const openFileTransferModal = (card: DeviceCard) => {
+    setFileModalCard(card);
+    setPickedFile(null);
+    setFilePathInput("");
+    setFilePwdInput(hostPwdCache[card.tailscale_ip] ?? "");
+    setFileProgress(null);
+    setFileResult(null);
+    setFileError(null);
+  };
+
+  const handlePickLocalFile = async () => {
+    setFileError(null);
+    try {
+      const picked = await pickLocalFileToSend();
+      if (picked) {
+        setPickedFile(picked);
+        setFilePathInput(picked.path);
+        setFileResult(null);
+      }
+    } catch (err) {
+      setFileError(String(err));
+    }
+  };
+
+  const handleSendFile = async () => {
+    if (!fileModalCard) return;
+    const cleanPath = filePathInput.trim();
+    const pwd = filePwdInput.trim();
+    if (!cleanPath) {
+      setFileError("请先点击「选择本地文件」或粘贴本地文件路径");
+      return;
+    }
+    if (!pwd) {
+      setFileError("请输入对方 FineDesk 底部的 6 位连接密码");
+      return;
+    }
+
+    setFileError(null);
+    setFileResult(null);
+    setSendingFile(true);
+    setFileProgress({
+      file_name: pickedFile?.file_name || cleanPath.split(/[\\/]/).pop() || "文件",
+      sent_bytes: 0,
+      total_bytes: pickedFile?.size_bytes ?? 0,
+      speed_mbps: 0,
+      stage: "hashing",
+    });
+    try {
+      const res = await sendFileToDevice(fileModalCard.tailscale_ip, pwd, cleanPath);
+      setFileResult(res);
+      setHostPwdCache((prev) => ({ ...prev, [fileModalCard.tailscale_ip]: pwd }));
+      showToast(`文件已极速送达 ${fileModalCard.name}（SHA256 校验通过）`);
+    } catch (err) {
+      setFileError(String(err));
+    } finally {
+      setSendingFile(false);
     }
   };
 
@@ -794,7 +972,12 @@ export default function App() {
       const res = await pingDeviceLatency(ip);
       setPingMap((prev) => ({ ...prev, [ip]: res }));
       if (res.reachable) {
-        const kindText = res.connection_kind === "direct_p2p" ? "直连" : "中继";
+        const kindText =
+          res.connection_kind === "lan_direct"
+            ? "局域网直连"
+            : res.connection_kind === "direct_p2p"
+              ? "P2P直连"
+              : "中继";
         showToast(`${ip} 可达：${kindText} ${res.latency_ms ?? "?"}ms`);
       } else {
         showToast(`${ip} 当前不可达或对方已关机`, true);
@@ -941,15 +1124,21 @@ export default function App() {
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
               tailscaleOnline
                 ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300"
-                : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300"
+                : lanModeReady
+                  ? "bg-sky-50 text-sky-700 hover:bg-sky-100 dark:bg-sky-500/15 dark:text-sky-300"
+                  : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300"
             }`}
           >
             <span
               className={`h-2 w-2 rounded-full ${
-                tailscaleOnline ? "bg-emerald-500" : "bg-amber-500"
+                tailscaleOnline
+                  ? "bg-emerald-500"
+                  : lanModeReady
+                    ? "bg-sky-500"
+                    : "bg-amber-500"
               }`}
             />
-            {tailscaleOnline ? "组网就绪" : "待连接组网"}
+            {tailscaleOnline ? "组网就绪" : lanModeReady ? "局域网直连" : "待连接网络"}
           </button>
 
           <button
@@ -1048,11 +1237,62 @@ export default function App() {
               </div>
             )}
 
-            {/* Gentle alert banner ONLY when a real blocking issue exists */}
+            {/* Incoming P2P Received Files Banner */}
+            {receivedFiles.map((file, idx) => (
+              <div
+                key={`${file.saved_path}-${idx}`}
+                className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/95 px-4 py-3 shadow-sm dark:border-emerald-500/35 dark:bg-emerald-500/15"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
+                    <FileCheck2 className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                      已收到来自「{file.sender_name}」的文件：{file.file_name}（
+                      {formatBytes(file.size_bytes)}）
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
+                      {file.saved_path} · SHA256 已校验
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    onClick={() => void handleRevealDiagZip(file.saved_path)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    打开文件夹
+                  </button>
+                  <button
+                    onClick={() =>
+                      setReceivedFiles((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    title="关闭提示"
+                    className="rounded-lg p-1 text-emerald-600/70 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {/* Gentle alert banner ONLY when a real blocking issue or LAN-only mode hint exists */}
             {blockingAlert && (
-              <div className="mb-5 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+              <div
+                className={`mb-5 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
+                  blockingAlert.tone === "info"
+                    ? "border-sky-200 bg-sky-50/90 text-sky-800 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200"
+                    : "border-amber-200 bg-amber-50/90 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+                }`}
+              >
                 <div className="flex items-center gap-2.5">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                  {blockingAlert.tone === "info" ? (
+                    <Network className="h-4 w-4 shrink-0 text-sky-500" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                  )}
                   <span>{blockingAlert.text}</span>
                 </div>
                 <button
@@ -1065,7 +1305,11 @@ export default function App() {
                       void handleLaunchTailscaleLogin();
                     }
                   }}
-                  className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500"
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium text-white ${
+                    blockingAlert.tone === "info"
+                      ? "bg-sky-600 hover:bg-sky-500"
+                      : "bg-amber-600 hover:bg-amber-500"
+                  }`}
                 >
                   {blockingAlert.actionLabel}
                 </button>
@@ -1109,7 +1353,7 @@ export default function App() {
                   还没有可连接的电脑
                 </div>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  在另一台电脑安装 FineDesk 并登录同一 Tailscale 账号后，它会自动出现在这里。
+                  在同局域网点击「添加电脑」输入对方局域网 IP 即可免登录秒连，或登录同一安全组网账号自动发现。
                 </p>
               </div>
             ) : (
@@ -1123,16 +1367,24 @@ export default function App() {
 
                   const statusLabel =
                     ping && ping.reachable
-                      ? `${connKind === "direct_p2p" ? "直连" : "中继"} ${ping.latency_ms ?? ""}ms`
+                      ? `${
+                          connKind === "lan_direct"
+                            ? "局域网直连"
+                            : connKind === "direct_p2p"
+                              ? "直连"
+                              : "中继"
+                        } ${ping.latency_ms ?? ""}ms`
                       : item.online === false
                         ? "当前离线"
-                        : connKind === "direct_p2p"
-                          ? "在线 · 极速直连"
-                          : connKind === "derp_relay"
-                            ? "在线 · 中继连接"
-                            : isOnline
-                              ? "在线"
-                              : "手动添加";
+                        : connKind === "lan_direct"
+                          ? "局域网直连"
+                          : connKind === "direct_p2p"
+                            ? "在线 · 极速直连"
+                            : connKind === "derp_relay"
+                              ? "在线 · 中继连接"
+                              : isOnline
+                                ? "在线"
+                                : "手动添加";
 
                   return (
                     <div
@@ -1198,9 +1450,18 @@ export default function App() {
                         </div>
 
                         <button
+                          onClick={() => openFileTransferModal(item.card)}
+                          title="通过端口 47995 局域网/P2P 极速直传文件"
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          传文件
+                        </button>
+
+                        <button
                           onClick={() => handleSmartConnect(item.card)}
                           disabled={isConnecting}
-                          className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                          className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
                             isOnline || item.online === null
                               ? "bg-blue-600 text-white shadow-2xs hover:bg-blue-500"
                               : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
@@ -1631,7 +1892,13 @@ export default function App() {
             <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
               {report
                 ? `${report.profile.tailscale.self_hostname || report.profile.hostname} · ${
-                    report.profile.tailscale.self_ipv4 ?? "未入网"
+                    report.profile.tailscale.self_ipv4 && primaryLanIp
+                      ? `${report.profile.tailscale.self_ipv4} · 局域网 ${primaryLanIp}`
+                      : report.profile.tailscale.self_ipv4
+                        ? report.profile.tailscale.self_ipv4
+                        : primaryLanIp
+                          ? `局域网 ${primaryLanIp}`
+                          : "未入网"
                   } · ${report.profile.primary_max_refresh_hz}Hz`
                 : "检测中..."}
             </div>
@@ -1829,6 +2096,39 @@ export default function App() {
                       {copiedHostPwd ? "已复制" : "复制密码"}
                     </button>
                   </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-emerald-700/90 dark:text-emerald-300">
+                    {report?.profile.tailscale.self_ipv4 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyIpText("ok-ts", report.profile.tailscale.self_ipv4!)
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-white/90 px-2 py-0.5 font-mono text-[11px] text-slate-700 shadow-2xs hover:bg-white dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        组网 IP: {report.profile.tailscale.self_ipv4}
+                        {copiedIpKey === "ok-ts" ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3 text-slate-400" />
+                        )}
+                      </button>
+                    )}
+                    {hostSetupResult.pairing_status.lan_ipv4_addresses.slice(0, 2).map((ip) => (
+                      <button
+                        key={ip}
+                        type="button"
+                        onClick={() => void handleCopyIpText(`ok-lan-${ip}`, ip)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-white/90 px-2 py-0.5 font-mono text-[11px] text-slate-700 shadow-2xs hover:bg-white dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        局域网 IP: {ip}
+                        {copiedIpKey === `ok-lan-${ip}` ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3 text-slate-400" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
                   <div className="mt-2 flex items-center gap-1.5 text-[11px] text-emerald-700/80 dark:text-emerald-400">
                     <ShieldCheck className="h-3.5 w-3.5" />
                     内部凭据已通过 Windows DPAPI 系统级加密保护，仅本机当前账户可解密
@@ -2010,6 +2310,18 @@ export default function App() {
                       </span>
                     </div>
                     <div className="mt-1.5 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                      <label className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          disabled={enablingHost}
+                          checked={optAllowLanPairing}
+                          onChange={(e) => setOptAllowLanPairing(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                        <span>
+                          允许同局域网设备免组网直连与传文件（仅限私有内网段，严禁公网）
+                        </span>
+                      </label>
                       {!hostOverview?.tailscale_installed && (
                         <label className="flex cursor-pointer items-center gap-2">
                           <input
@@ -2025,9 +2337,9 @@ export default function App() {
                         </label>
                       )}
                       <div className="text-slate-500 dark:text-slate-400">
-                        {hostOverview?.pairing_bridge_fw_ready
-                          ? "已放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口 47995。"
-                          : "将自动放行仅限 Tailscale 内网（100.64.0.0/10）的自动配对端口，绝不暴露公网。"}
+                        {primaryLanIp
+                          ? `本机局域网 IP：${localLanIps.join(" / ")} · 仅放行内网 47995，绝不暴露公网。`
+                          : "将自动放行仅限内网段的 47995 端口，绝不暴露公网。"}
                       </div>
                       <label className="flex cursor-pointer items-center gap-2 pt-0.5">
                         <input
@@ -2037,7 +2349,7 @@ export default function App() {
                           onChange={(e) => setOptEnableScopedRdp(e.target.checked)}
                           className="rounded border-slate-300 text-blue-600"
                         />
-                        <span>同时开启应急远程桌面传文件通道（仅限内网 100.64.0.0/10）</span>
+                        <span>同时开启应急远程桌面通道（仅限内网 100.64.0.0/10）</span>
                       </label>
                     </div>
                   </div>
@@ -2164,23 +2476,102 @@ export default function App() {
               </div>
             </div>
 
+            {/* 本机可连接内网地址（组网 IP + 局域网 IP 一键复制） */}
+            {(report?.profile.tailscale.self_ipv4 || localLanIps.length > 0) && (
+              <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
+                <div className="mb-1.5 font-medium text-slate-600 dark:text-slate-300">
+                  本机可连接内网地址（供另一台电脑添加或传文件）
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {report?.profile.tailscale.self_ipv4 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyIpText("auth-ts", report.profile.tailscale.self_ipv4!)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 hover:border-blue-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      <span className="text-[10px] font-sans text-emerald-600 dark:text-emerald-400">
+                        跨网
+                      </span>
+                      {report.profile.tailscale.self_ipv4}
+                      {copiedIpKey === "auth-ts" ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3 text-slate-400" />
+                      )}
+                    </button>
+                  )}
+                  {localLanIps.slice(0, 2).map((ip) => (
+                    <button
+                      key={ip}
+                      type="button"
+                      onClick={() => void handleCopyIpText(`auth-lan-${ip}`, ip)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 hover:border-blue-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      <span className="text-[10px] font-sans text-sky-600 dark:text-sky-400">
+                        局域网
+                      </span>
+                      {ip}
+                      {copiedIpKey === `auth-lan-${ip}` ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3 text-slate-400" />
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Pure LAN Direct Toggle */}
+            <label className="mt-3 flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
+              <div>
+                <div className="font-medium text-slate-800 dark:text-slate-100">
+                  允许同局域网设备免组网直连与传文件
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  仅限私有内网段（192.168 / 10 / 172.16），公网始终拦截
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={hostPairing?.allow_lan_pairing ?? true}
+                onChange={(e) => void handleToggleLanPairing(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              />
+            </label>
+
             {/* Security & Firewall Status Summary */}
-            <div className="mt-3.5 flex items-center justify-between rounded-xl border border-emerald-200/80 bg-emerald-50/60 px-3.5 py-2.5 text-xs dark:border-emerald-500/25 dark:bg-emerald-500/10">
+            <div className="mt-3 flex items-center justify-between rounded-xl border border-emerald-200/80 bg-emerald-50/60 px-3.5 py-2.5 text-xs dark:border-emerald-500/25 dark:bg-emerald-500/10">
               <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
                 <ShieldCheck className="h-4 w-4 shrink-0" />
                 <span>
                   {hostPairing?.credentials_encrypted
-                    ? "已启用 Windows DPAPI 系统级本地加密"
+                    ? "已启用 Windows DPAPI 本地加密"
                     : "本机托管服务已激活"}
                 </span>
               </div>
-              {hostPairing?.firewall_rule_present ? (
+              {hostPairing?.firewall_scope === "tailscale_and_lan" ? (
                 <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                  内网端口已放行
+                  已放行组网+局域网
+                </span>
+              ) : hostPairing?.firewall_scope === "tailscale_only" &&
+                hostPairing.allow_lan_pairing ? (
+                <button
+                  onClick={() => void handleAllowFirewall(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500"
+                >
+                  <Shield className="h-3 w-3" />
+                  放行局域网端口
+                </button>
+              ) : hostPairing?.firewall_rule_present ? (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                  仅限组网放行
                 </span>
               ) : (
                 <button
-                  onClick={handleAllowFirewall}
+                  onClick={() => void handleAllowFirewall()}
                   className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500"
                 >
                   <Shield className="h-3 w-3" />
@@ -2196,15 +2587,25 @@ export default function App() {
             )}
 
             <div className="mt-3.5 flex items-center justify-between border-t border-slate-200/80 pt-3 text-[11px] dark:border-slate-800">
-              <button
-                onClick={() => {
-                  setShowHostAuthModal(false);
-                  void openHostEnableModal();
-                }}
-                className="text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-400"
-              >
-                重新检测或部署被控服务
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => {
+                    setShowHostAuthModal(false);
+                    void openHostEnableModal();
+                  }}
+                  className="text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-400"
+                >
+                  重新部署服务
+                </button>
+                <button
+                  onClick={() => void handleOpenReceivedDir()}
+                  title={hostPairing?.received_files_dir || "D:\\FineDesk-Received"}
+                  className="inline-flex items-center gap-1 text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-sky-400"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  打开文件接收目录
+                </button>
+              </div>
               <button
                 onClick={() => setShowHostAuthModal(false)}
                 className="rounded-lg bg-slate-100 px-3 py-1 font-medium text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200"
@@ -2362,12 +2763,12 @@ export default function App() {
               </div>
               <div>
                 <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
-                  Tailscale 地址
+                  电脑 IP 地址（支持局域网 IP 或 Tailscale IP）
                 </label>
                 <input
                   value={newIp}
                   onChange={(e) => setNewIp(e.target.value)}
-                  placeholder="例如：100.68.249.16"
+                  placeholder="例如：192.168.1.50 或 100.68.249.16"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
                 />
               </div>
@@ -2439,6 +2840,208 @@ export default function App() {
                 立即导入
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Fast P2P File Transfer Over Port 47995 */}
+      {fileModalCard && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
+                  <FileUp className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold leading-tight">
+                    极速传文件给 {fileModalCard.name}
+                  </h2>
+                  <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {fileModalCard.tailscale_ip}:47995 · 点对点直传 · SHA256 校验
+                  </p>
+                </div>
+              </div>
+              {!sendingFile && (
+                <button
+                  onClick={() => setFileModalCard(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+
+            {fileResult?.status === "ok" ? (
+              <div className="mt-3 space-y-3">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/85 p-3.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                  <div className="flex items-center gap-1.5 font-semibold text-emerald-800 dark:text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    文件已极速送达且 SHA256 完整校验通过！
+                  </div>
+                  <div className="mt-1.5 text-emerald-700/90 dark:text-emerald-300/85">
+                    文件名：<strong>{fileResult.file_name}</strong>（
+                    {formatBytes(fileResult.size_bytes)}）
+                  </div>
+                  {fileResult.saved_path && (
+                    <div className="mt-1 truncate font-mono text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
+                      对方保存位置：{fileResult.saved_path}
+                    </div>
+                  )}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    onClick={() => {
+                      setFileResult(null);
+                      setPickedFile(null);
+                      setFilePathInput("");
+                      setFileProgress(null);
+                    }}
+                    className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    继续传下一个文件
+                  </button>
+                  <button
+                    onClick={() => setFileModalCard(null)}
+                    className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                  >
+                    完成
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 space-y-3 text-xs">
+                <div>
+                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                    1. 选择要发送的文件（不经过第三方服务器，单文件上限 4 GB）
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={sendingFile}
+                      onClick={handlePickLocalFile}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-slate-700 dark:hover:bg-slate-600"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      选择本地文件
+                    </button>
+                    <input
+                      disabled={sendingFile}
+                      value={filePathInput}
+                      onChange={(e) => {
+                        setFilePathInput(e.target.value);
+                        setPickedFile(null);
+                      }}
+                      placeholder="点击左侧选择文件，或粘贴完整文件路径"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                    />
+                  </div>
+                  {pickedFile && (
+                    <div className="mt-1.5 flex items-center justify-between rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-800/70 dark:text-slate-300">
+                      <span className="truncate font-medium">{pickedFile.file_name}</span>
+                      <span className="shrink-0 font-mono text-slate-500">
+                        {formatBytes(pickedFile.size_bytes)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                    2. 对方 FineDesk 底部显示的 6 位连接密码
+                  </label>
+                  <input
+                    type="password"
+                    disabled={sendingFile}
+                    value={filePwdInput}
+                    onChange={(e) => setFilePwdInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !sendingFile) {
+                        void handleSendFile();
+                      }
+                    }}
+                    placeholder="输入对方连接密码（本会话自动记住，免重复输入）"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm tracking-widest outline-none placeholder:font-sans placeholder:text-xs placeholder:tracking-normal focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                  />
+                </div>
+
+                {sendingFile && fileProgress && (
+                  <div className="space-y-1.5 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                      <span>
+                        {fileProgress.stage === "hashing"
+                          ? "正在计算文件 SHA256 校验码..."
+                          : fileProgress.stage === "verifying"
+                            ? "传输完成，等待对方校验完整性..."
+                            : `极速传输中 · ${fileProgress.speed_mbps.toFixed(1)} MB/s`}
+                      </span>
+                      <span className="font-mono">
+                        {fileProgress.total_bytes > 0
+                          ? `${Math.min(100, Math.round((fileProgress.sent_bytes / fileProgress.total_bytes) * 100))}%`
+                          : "..."}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                      <div
+                        className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                        style={{
+                          width: `${
+                            fileProgress.total_bytes > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (fileProgress.sent_bytes / fileProgress.total_bytes) * 100,
+                                  ),
+                                )
+                              : 15
+                          }%`,
+                        }}
+                      />
+                    </div>
+                    {fileProgress.total_bytes > 0 && (
+                      <div className="text-right font-mono text-[10px] text-slate-400">
+                        {formatBytes(fileProgress.sent_bytes)} /{" "}
+                        {formatBytes(fileProgress.total_bytes)}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {fileError && (
+                  <div className="rounded-xl bg-rose-50 p-2.5 text-xs text-rose-600 dark:bg-rose-500/15 dark:text-rose-300">
+                    {fileError}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  {!sendingFile && (
+                    <button
+                      onClick={() => setFileModalCard(null)}
+                      className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      取消
+                    </button>
+                  )}
+                  <button
+                    disabled={sendingFile}
+                    onClick={handleSendFile}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {sendingFile ? (
+                      <>
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        正在极速发送...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-3.5 w-3.5" />
+                        立即发送文件
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

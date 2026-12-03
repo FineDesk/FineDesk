@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Theme};
 
+use finedesk_core::engines::file_transfer::{
+    FileTransferProgress, FileUploadResponse, send_file_to_peer,
+};
 use finedesk_core::engines::installer::{
     MoonlightRuntimeStatus, default_moonlight_runtime_dir, download_and_install_moonlight,
     extract_moonlight_zip, inspect_moonlight_runtime, load_moonlight_component,
@@ -158,11 +161,69 @@ pub async fn launch_rdp_fallback(host_ip: String) -> Result<(), String> {
     launch_emergency_rdp(&host_ip)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PickedFileInfo {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
 #[tauri::command]
 pub async fn ping_device_latency(host_ip: String) -> Result<TailscalePingResult, String> {
     tokio::task::spawn_blocking(move || ping_tailscale_peer(&host_ip))
         .await
         .map_err(|e| format!("延迟探测失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn pick_local_file_to_send() -> Result<Option<PickedFileInfo>, String> {
+    let selected = tokio::task::spawn_blocking(|| {
+        platform::pick_local_file_dialog("选择要极速直传给对方的文件 - FineDesk")
+    })
+    .await
+    .map_err(|e| format!("打开系统文件选择器失败: {e}"))?;
+
+    let Some(path_str) = selected else {
+        return Ok(None);
+    };
+    let path_buf = PathBuf::from(&path_str);
+    let meta = fs::metadata(&path_buf).map_err(|e| format!("读取所选文件信息失败: {e}"))?;
+    let file_name = path_buf
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(Some(PickedFileInfo {
+        path: path_str,
+        file_name,
+        size_bytes: meta.len(),
+    }))
+}
+
+#[tauri::command]
+pub async fn send_file_to_device(
+    app: AppHandle,
+    host_ip: String,
+    access_password: String,
+    local_file_path: String,
+) -> Result<FileUploadResponse, String> {
+    let clean_path = PathBuf::from(local_file_path.trim().trim_matches('"'));
+    let sender_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "FineDesk-Client".to_string());
+
+    let app_prog = app.clone();
+    send_file_to_peer(
+        &host_ip,
+        &access_password,
+        &clean_path,
+        &sender_name,
+        move |prog: FileTransferProgress| {
+            let _ = app_prog.emit("client://file-transfer-progress", prog);
+        },
+    )
+    .await
 }
 
 #[tauri::command]

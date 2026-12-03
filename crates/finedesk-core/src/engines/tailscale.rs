@@ -211,7 +211,10 @@ pub fn parse_tailscale_ping_output(stdout: &str) -> TailscalePingResult {
     }
 }
 
-/// Run a single lightweight `tailscale ping -c 1 --timeout=3s <target>` probe.
+/// Probe peer latency:
+/// - For RFC1918 private LAN / loopback targets: measures direct TCP RTT against FineDesk (47995)
+///   or Sunshine (47989/47984) ports and returns `connection_kind = "lan_direct"`.
+/// - For Tailscale CGNAT (`100.64.0.0/10`) or hostnames: runs `tailscale ping -c 1 --timeout=3s`.
 pub fn ping_tailscale_peer(target_ip: &str) -> TailscalePingResult {
     let clean = target_ip.trim();
     if clean.is_empty() {
@@ -221,6 +224,17 @@ pub fn ping_tailscale_peer(target_ip: &str) -> TailscalePingResult {
             latency_ms: None,
             detail: "Empty target IP".into(),
         };
+    }
+
+    if let Ok(ip) = clean.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        let is_lan_or_loopback = ip.is_loopback()
+            || o[0] == 10
+            || (o[0] == 172 && (16..=31).contains(&o[1]))
+            || (o[0] == 192 && o[1] == 168);
+        if is_lan_or_loopback {
+            return ping_lan_direct_ipv4(ip);
+        }
     }
 
     let candidates = [
@@ -253,6 +267,59 @@ pub fn ping_tailscale_peer(target_ip: &str) -> TailscalePingResult {
         connection_kind: "unreachable".into(),
         latency_ms: None,
         detail: "Tailscale CLI not found".into(),
+    }
+}
+
+fn ping_lan_direct_ipv4(ip: std::net::Ipv4Addr) -> TailscalePingResult {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    for port in [47995u16, 47989, 47984] {
+        let addr = SocketAddr::from((ip, port));
+        let start = Instant::now();
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(800)).is_ok() {
+            let rtt = start.elapsed().as_millis().max(1) as u32;
+            return TailscalePingResult {
+                reachable: true,
+                connection_kind: "lan_direct".into(),
+                latency_ms: Some(rtt),
+                detail: format!("LAN direct TCP {ip}:{port} in {rtt}ms"),
+            };
+        }
+    }
+
+    // Fallback to single ICMP echo so user knows whether the PC is online even if service ports are closed
+    let mut cmd = Command::new("ping");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.args(["-n", "1", "-w", "900", &ip.to_string()])
+            .creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["-c", "1", "-W", "1", &ip.to_string()]);
+    }
+
+    let start = Instant::now();
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let rtt = start.elapsed().as_millis().max(1) as u32;
+            return TailscalePingResult {
+                reachable: true,
+                connection_kind: "lan_direct".into(),
+                latency_ms: Some(rtt.min(999)),
+                detail: format!("LAN ICMP reachable ({ip}) - service ports not open yet"),
+            };
+        }
+    }
+
+    TailscalePingResult {
+        reachable: false,
+        connection_kind: "unreachable".into(),
+        latency_ms: None,
+        detail: format!("LAN host {ip} unreachable"),
     }
 }
 

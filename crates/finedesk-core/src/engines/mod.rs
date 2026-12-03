@@ -1,4 +1,5 @@
 pub mod diagnostics;
+pub mod file_transfer;
 pub mod installer;
 pub mod moonlight;
 pub mod negotiator;

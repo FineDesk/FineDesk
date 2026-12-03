@@ -114,6 +114,44 @@ pub fn probe_pairing_bridge_firewall_rule() -> bool {
     }
 }
 
+pub fn probe_pairing_bridge_firewall_scope() -> String {
+    #[cfg(windows)]
+    {
+        match windows::firewall::check_pairing_bridge_firewall_scope() {
+            windows::firewall::BridgeFirewallScope::None => "none".to_string(),
+            windows::firewall::BridgeFirewallScope::TailscaleOnly => "tailscale_only".to_string(),
+            windows::firewall::BridgeFirewallScope::TailscaleAndLan => "tailscale_and_lan".to_string(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "tailscale_and_lan".to_string()
+    }
+}
+
+pub fn detect_local_lan_ipv4s() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::network::detect_local_lan_ipv4s()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn pick_local_file_dialog(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::dialog::pick_local_file_dialog(title)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
 pub fn configure_overlay_window_native(hwnd_raw: isize) -> Result<(), String> {
     #[cfg(windows)]
     {

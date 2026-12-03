@@ -43,6 +43,8 @@ pub struct ElevatedApplyPlan {
     #[serde(default)]
     pub enable_pairing_bridge_fw_100_64: bool,
     #[serde(default)]
+    pub allow_lan_in_pairing_bridge_fw: bool,
+    #[serde(default)]
     pub restore_sunshine_conf_from_latest_bak: bool,
     #[serde(default)]
     pub remove_finedesk_firewall_rules: bool,
@@ -482,7 +484,8 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         }
     }
 
-    // 7. Strictly scoped FineDesk pairing bridge rule (ONLY 100.64.0.0/10 TCP 47995)
+    // 7. Strictly scoped FineDesk pairing & P2P file-transfer bridge rule (TCP 47995)
+    //    Allows Tailscale (100.64.0.0/10) and optionally RFC1918 private LAN ONLY — never public internet.
     if all_ok && plan.enable_pairing_bridge_fw_100_64 {
         let _ = Command::new("netsh")
             .args([
@@ -495,6 +498,12 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
 
+        let remote_ip_arg = if plan.allow_lan_in_pairing_bridge_fw {
+            "remoteip=100.64.0.0/10,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        } else {
+            "remoteip=100.64.0.0/10"
+        };
+
         let fw = Command::new("netsh")
             .args([
                 "advfirewall",
@@ -506,14 +515,18 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 "action=allow",
                 "protocol=TCP",
                 "localport=47995",
-                "remoteip=100.64.0.0/10",
+                remote_ip_arg,
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
 
         match fw {
             Ok(s) if s.success() => {
-                logs.push("已放行仅限 Tailscale (100.64.0.0/10) 的内网自动配对端口 47995".into());
+                if plan.allow_lan_in_pairing_bridge_fw {
+                    logs.push("已放行仅限 Tailscale 与私有局域网（RFC1918）的配对/传文件端口 47995（严禁公网访问）".into());
+                } else {
+                    logs.push("已放行仅限 Tailscale (100.64.0.0/10) 的内网自动配对端口 47995".into());
+                }
             }
             _ => {
                 all_ok = false;
