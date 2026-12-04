@@ -264,6 +264,18 @@ pub fn close_window_by_pid(pid: u32) -> bool {
     }
 }
 
+pub fn rebrand_window_by_pid(pid: u32, title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::rebrand_window_by_pid(pid, title)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, title);
+        false
+    }
+}
+
 pub fn encrypt_local_secret(plaintext: &str) -> Result<String, String> {
     #[cfg(windows)]
     {

@@ -75,6 +75,7 @@ pub fn merge_optimal_sunshine_conf(
     desired.insert("upnp", "disabled".into());
     desired.insert("address_family", "ipv4".into());
     desired.insert("hevc_mode", "0".into());
+    desired.insert("system_tray", "disabled".into());
 
     if opts.use_nvenc {
         desired.insert("encoder", "nvenc".into());
@@ -182,6 +183,7 @@ mod tests {
             merge_optimal_sunshine_conf(existing, &SunshineConfigOptions::default());
         assert!(merged.contains("sunshine_name = MyOfficePC"));
         assert!(merged.contains("hevc_mode = 0"));
+        assert!(merged.contains("system_tray = disabled"));
         assert!(merged.contains("dd_configuration_option = verify_only"));
         assert!(merged.contains("nvenc_twopass = full_res"));
         assert!(diff.iter().any(|d| d == "hevc_mode: 3 -> 0"));

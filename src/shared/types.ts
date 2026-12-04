@@ -390,3 +390,11 @@ export interface ActiveOverlaySession {
   is_windowed: boolean;
   is_preview_mode: boolean;
 }
+
+export interface EngineTrayStatusView {
+  sunshine_installed: boolean;
+  sunshine_tray_hidden: boolean;
+  tailscale_installed: boolean;
+  tailscale_tray_hidden: boolean;
+  all_hidden: boolean;
+}

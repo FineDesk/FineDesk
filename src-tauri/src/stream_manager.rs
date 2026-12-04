@@ -172,14 +172,21 @@ pub async fn smart_connect_flow(
         });
     }
 
-    // Start pairing process with a fresh 4-digit PIN
+    // Start pairing process with a fresh 4-digit PIN (hidden window so no external UI flashes)
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &host_ip, Some(&pin));
-    let mut pair_child = Command::new(&pair_spec.executable)
+    let mut pair_cmd = Command::new(&pair_spec.executable);
+    pair_cmd
         .current_dir(&pair_spec.working_dir)
-        .args(&pair_spec.args)
+        .args(&pair_spec.args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        pair_cmd.creation_flags(0x0800_0000);
+    }
+    let mut pair_child = pair_cmd
         .spawn()
-        .map_err(|e| format!("启动 Moonlight 配对进程失败: {e}"))?;
+        .map_err(|e| format!("启动画面引擎配对进程失败: {e}"))?;
 
     // Give Moonlight ~450ms to submit the pairing handshake to Sunshine before bridge approves it
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -300,14 +307,14 @@ async fn wait_for_pair_child_and_connect(
         match pair_child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() && !is_host_paired_in_ini(&runtime_dir, &host_ip) {
-                    return Err("配对已由对方批准，但本地 Moonlight 保存证书失败，请重试一次。".to_string());
+                    return Err("配对已由对方批准，但本地保存配对证书失败，请重试一次。".to_string());
                 }
                 break;
             }
             Ok(None) => {
                 if tokio::time::Instant::now() >= deadline {
                     let _ = pair_child.kill();
-                    return Err("等待本地 Moonlight 完成配对超时，请重试。".to_string());
+                    return Err("等待本地完成安全配对超时，请重试。".to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -378,15 +385,30 @@ pub async fn start_managed_stream_with_options(
 
     let cfg = negotiate_stream_config(&card, &local_gpus, native_res);
     ensure_portable_config(&runtime_dir, &cfg)
-        .map_err(|e| format!("写入 Moonlight 便携配置失败: {e}"))?;
+        .map_err(|e| format!("写入超清画面引擎配置失败: {e}"))?;
 
     let spec = build_stream_launch_spec(&runtime_dir, &cfg);
     let child = Command::new(&spec.executable)
         .current_dir(&spec.working_dir)
         .args(&spec.args)
         .spawn()
-        .map_err(|e| format!("启动 Moonlight 失败: {e}"))?;
+        .map_err(|e| format!("启动超清画面引擎失败: {e}"))?;
     let pid = child.id();
+    let branded_title = format!("FineDesk 远程桌面 — {}", card.name);
+
+    // Fast Win32 rebrand burst: override window title bar & taskbar icon as soon as the window appears
+    // (catches both initial Qt window and SDL2 stream surface title resets).
+    {
+        let burst_title = branded_title.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..60 {
+                let t = burst_title.clone();
+                let _ = tokio::task::spawn_blocking(move || platform::rebrand_window_by_pid(pid, &t))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        });
+    }
 
     let codec_label = match (cfg.video_codec, cfg.yuv444) {
         (finedesk_core::model::VideoCodec::Hevc, true) => "HEVC 4:4:4",
@@ -457,17 +479,24 @@ pub async fn start_managed_stream_with_options(
         },
     );
 
-    // Spawn lifecycle monitor: exits overlay when Moonlight exits + refreshes live P2P RTT
+    // Spawn lifecycle monitor: exits overlay when remote viewer exits + keeps FineDesk title/icon + refreshes live P2P RTT
     let app_handle = app.clone();
     let host_ip = cfg.host.clone();
     let exit_ephemeral_pwd = ephemeral_close_password;
     let exit_cleanup_ini = cleanup_ini_on_exit;
+    let monitor_title = branded_title;
     tauri::async_runtime::spawn(async move {
         let mut tick_count: u32 = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         loop {
             interval.tick().await;
             tick_count = tick_count.wrapping_add(1);
+
+            if tick_count <= 24 || tick_count % 6 == 0 {
+                let t = monitor_title.clone();
+                let _ = tokio::task::spawn_blocking(move || platform::rebrand_window_by_pid(pid, &t))
+                    .await;
+            }
 
             let still_running = {
                 let state = app_handle.state::<AppState>();

@@ -58,6 +58,7 @@ import {
 } from "lucide-react";
 import {
   allowPairingBridgeFirewall,
+  applySilentEngineMode,
   bindSunshineCredentials,
   clearSavedPeerPassword,
   closeOverlayPreview,
@@ -68,6 +69,7 @@ import {
   exportDiagnosticsZip,
   exportPortableBundle,
   getAllChatHistories,
+  getEngineTrayStatus,
   getHostIncomingSessionStatus,
   getHostPairingStatus,
   getHostSetupOverview,
@@ -110,6 +112,7 @@ import type {
   DeviceCard,
   DiagnosticExportResult,
   DownloadProgressEvent,
+  EngineTrayStatusView,
   FileTransferProgress,
   FileUploadResponse,
   HostIncomingSessionStatus,
@@ -227,6 +230,8 @@ export default function App() {
   const [showHostInviteModal, setShowHostInviteModal] = useState(false);
   const [showAssistOtherModal, setShowAssistOtherModal] = useState(false);
   const [showWanModal, setShowWanModal] = useState(false);
+  const [engineTrayStatus, setEngineTrayStatus] = useState<EngineTrayStatusView | null>(null);
+  const [applyingSilentMode, setApplyingSilentMode] = useState(false);
   const [exportedShareCode, setExportedShareCode] = useState("");
   const [pendingImportBundle, setPendingImportBundle] = useState<PortableClientBundle | null>(null);
   const [importingWanJoin, setImportingWanJoin] = useState(false);
@@ -376,6 +381,7 @@ export default function App() {
         incomingSt,
         allChats,
         tempInv,
+        traySt,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -388,6 +394,7 @@ export default function App() {
         getHostIncomingSessionStatus().catch(() => null),
         getAllChatHistories().catch(() => ({}) as Record<string, ChatMessage[]>),
         getTempInviteStatus().catch(() => null),
+        getEngineTrayStatus().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -399,6 +406,7 @@ export default function App() {
       setIncomingSession(incomingSt);
       setChatHistories(allChats);
       setActiveTempInvite(tempInv);
+      setEngineTrayStatus(traySt);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -916,7 +924,7 @@ export default function App() {
         setPairInfo({
           host: passwordModal.card.name,
           pin: res.pin,
-          note: "对方 FineDesk 尚未开启免浏览器自动配对，请在对方 Sunshine 页面输入下方 4 位数字，输完后本机将自动进入桌面：",
+          note: "对方 FineDesk 尚未开启免密自动配对，请在对方被控端管理页面输入下方 4 位数字，输完后本机将自动进入桌面：",
         });
       }
     } catch (err) {
@@ -1034,8 +1042,8 @@ export default function App() {
       if (updated) setHostPairing(updated);
       showToast(
         allowLan
-          ? "已放行仅限 Tailscale 与私有局域网的 47995 端口（严禁公网）"
-          : "已放行仅限 Tailscale 内网的 47995 端口",
+          ? "已放行仅限加密私网与私有局域网的 47995 端口（严禁公网）"
+          : "已放行仅限加密私网的 47995 端口",
       );
     } catch (err) {
       showToast(String(err), true);
@@ -1049,7 +1057,7 @@ export default function App() {
       showToast(
         allowLan
           ? "已开启同局域网免组网直连与传文件（仅限私有内网段）"
-          : "已切回严格仅限 Tailscale 组网访问模式",
+          : "已切回严格仅限加密私网访问模式",
       );
     } catch (err) {
       showToast(String(err), true);
@@ -1276,10 +1284,23 @@ export default function App() {
     }
   };
 
+  const handleApplySilentEngineMode = async () => {
+    setApplyingSilentMode(true);
+    try {
+      await applySilentEngineMode();
+      await refreshAll();
+      showToast("已开启全静默无托盘模式，后台服务继续正常运行");
+    } catch (e) {
+      showToast(`开启无托盘模式失败：${String(e)}`, true);
+    } finally {
+      setApplyingSilentMode(false);
+    }
+  };
+
   const handleInstallFromLocal = async (zipOverride?: string) => {
     const path = (zipOverride ?? localZipInput).trim();
     if (!path) {
-      setRuntimeError("请输入本地 MoonlightPortable 压缩包的完整路径。");
+      setRuntimeError("请输入本地超清画面引擎离线压缩包的完整路径。");
       return;
     }
     setInstallingRuntime(true);
@@ -2203,10 +2224,43 @@ export default function App() {
               </div>
             )}
 
+            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                  <span>后台静默模式（隐藏引擎托盘图标）</span>
+                  {engineTrayStatus?.all_hidden ? (
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      已隐藏
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                      检测到托盘图标
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {engineTrayStatus?.all_hidden
+                    ? "被控引擎与跨网私网均以纯后台系统服务运行，任务栏托盘零冗余图标。"
+                    : "可一键隐藏右下角第三方引擎托盘图标，仅保留后台服务静默运行，不影响远程与跨网连接。"}
+                </div>
+              </div>
+              <button
+                disabled={applyingSilentMode || Boolean(engineTrayStatus?.all_hidden)}
+                onClick={() => void handleApplySilentEngineMode()}
+                className="shrink-0 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:bg-slate-100 disabled:text-slate-400 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
+              >
+                {applyingSilentMode
+                  ? "正在应用中..."
+                  : engineTrayStatus?.all_hidden
+                    ? "已全静默"
+                    : "一键隐藏引擎托盘"}
+              </button>
+            </div>
+
             <div className="flex items-center justify-between rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
               <div>
                 <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                  主控端解码引擎（Moonlight Portable {runtimeStatus?.locked_version ?? "v6.2.0"}）
+                  主控端超清画面引擎（内置 {runtimeStatus?.locked_version ?? "v6.2.0"}）
                 </div>
                 <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {runtimeStatus?.ready
@@ -2285,7 +2339,7 @@ export default function App() {
                     <div className="mb-2 flex items-center justify-between">
                       <div>
                         <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                          Sunshine 配置文件与凭据加密状态
+                          被控端画质配置与凭据加密状态
                         </div>
                         <div className="font-mono text-[11px] text-slate-400">
                           {diffPreview.target_path} · 本地凭据：
@@ -2317,7 +2371,7 @@ export default function App() {
                     <pre className="max-h-36 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-xs text-emerald-300">
                       {diffPreview.diff_lines.length > 0
                         ? diffPreview.diff_lines.join("\n")
-                        : "当前 sunshine.conf 已完全符合 1:1 超清画质基线。"}
+                        : "当前底层画质配置已完全符合 1:1 超清画质与无托盘静默基线。"}
                     </pre>
                   </div>
                 )}
@@ -2403,7 +2457,7 @@ export default function App() {
                         onChange={(e) => setRestoreConfBak(e.target.checked)}
                         className="rounded border-slate-300 text-rose-600"
                       />
-                      <span>从最近 .bak 还原 sunshine.conf</span>
+                      <span>从最近备份还原底层画质配置</span>
                     </label>
                     <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
                       <input
@@ -2438,6 +2492,16 @@ export default function App() {
                       {restoringHost ? "正在执行无残留清理..." : "执行无残留清理 / 还原"}
                     </button>
                   </div>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200/85 bg-white p-4 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                    关于 FineDesk 与开源许可
+                  </div>
+                  <p className="mt-1 leading-relaxed">
+                    FineDesk 以 GPL-3.0 协议开源，零服务器月费。底层编解码与加密私网能力依托优秀开源项目：
+                    Sunshine（GPL-3.0）、Moonlight（GPL-3.0）及 Tailscale（BSD-3-Clause）。
+                  </p>
                 </div>
               </>
             )}
@@ -3245,7 +3309,7 @@ export default function App() {
               )}
             </div>
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              正常情况下 FineDesk 会静默自动准备 Moonlight Portable；若离线环境需要手动覆盖，可在此导入。
+              正常情况下 FineDesk 会静默自动准备内置超清画面引擎；若离线环境需要手动覆盖，可在此导入官方离线包。
             </p>
 
             {runtimeStatus?.detected_local_archive && !installingRuntime && (
@@ -3283,7 +3347,7 @@ export default function App() {
                     <input
                       value={localZipInput}
                       onChange={(e) => setLocalZipInput(e.target.value)}
-                      placeholder="输入本地 MoonlightPortable-x64-6.2.0.zip 路径"
+                      placeholder="输入本地离线画面引擎压缩包路径（.zip）"
                       className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
                     />
                     <button
@@ -3331,7 +3395,7 @@ export default function App() {
           <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <h2 className="text-base font-semibold">正在配对 {pairInfo.host}</h2>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              {pairInfo.note ?? "请在被控电脑的 Sunshine 界面输入下方 4 位配对码，完成后会自动进入桌面："}
+              {pairInfo.note ?? "请在被控电脑的管理界面输入下方 4 位配对码，完成后会自动进入桌面："}
             </p>
             <div className="my-4 rounded-2xl bg-slate-100 py-4 font-mono text-3xl font-bold tracking-[0.35em] text-blue-600 dark:bg-slate-800 dark:text-sky-400">
               {pairInfo.pin}
@@ -3375,12 +3439,12 @@ export default function App() {
               </div>
               <div>
                 <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
-                  电脑 IP 地址（支持局域网 IP 或 Tailscale IP）
+                  电脑 IP 地址（支持局域网 IP 或跨网加密 IP）
                 </label>
                 <input
                   value={newIp}
                   onChange={(e) => setNewIp(e.target.value)}
-                  placeholder="例如：192.168.1.50 或 100.68.249.16"
+                  placeholder="例如：192.168.1.100 或 100.64.0.10"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
                 />
               </div>
@@ -3905,7 +3969,7 @@ export default function App() {
             <div className="mb-3">
               <div className="mb-1 flex items-center justify-between">
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                  可选：附带 Tailscale AuthKey（新电脑导入后免浏览器一键跨网入网）
+                  可选：附带跨网组网密钥（新电脑导入后免浏览器一键入网）
                 </label>
                 <button
                   type="button"

@@ -52,7 +52,153 @@ pub struct ElevatedApplyPlan {
     pub remove_finedesk_firewall_rules: bool,
     #[serde(default)]
     pub stop_sunshine_service: bool,
+    #[serde(default)]
+    pub hide_engine_trays: bool,
     pub status_output_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineTrayStatus {
+    pub sunshine_installed: bool,
+    pub sunshine_tray_hidden: bool,
+    pub tailscale_installed: bool,
+    pub tailscale_tray_hidden: bool,
+    pub all_hidden: bool,
+}
+
+/// Inspect whether Sunshine and Tailscale tray icons are already silenced on this machine.
+pub fn probe_engine_tray_status() -> EngineTrayStatus {
+    let conf_path = resolve_sunshine_conf_after_install(None);
+    let sunshine_installed = read_sunshine_image_path_from_registry().is_some()
+        || conf_path.exists()
+        || Path::new(r"C:\Program Files\Sunshine\sunshine.exe").is_file();
+    let sunshine_tray_hidden = if !sunshine_installed {
+        true
+    } else {
+        fs::read_to_string(&conf_path)
+            .ok()
+            .is_some_and(|txt| {
+                txt.lines().any(|line| {
+                    let t = line.trim();
+                    if let Some((k, v)) = t.split_once('=') {
+                        k.trim().eq_ignore_ascii_case("system_tray")
+                            && matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "disabled" | "false" | "0" | "no" | "off"
+                            )
+                    } else {
+                        false
+                    }
+                })
+            })
+    };
+
+    let tailscale_installed = find_tailscale_cli_exe().is_some();
+    let tailscale_tray_hidden = if !tailscale_installed {
+        true
+    } else {
+        let common_lnk = Path::new(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\Tailscale.lnk",
+        );
+        let user_lnk = std::env::var("APPDATA")
+            .ok()
+            .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Startup\Tailscale.lnk"));
+        let has_startup_lnk =
+            common_lnk.exists() || user_lnk.as_ref().is_some_and(|p| p.exists());
+        let ipn_running = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq tailscale-ipn.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("tailscale-ipn.exe")
+            });
+        !has_startup_lnk && !ipn_running
+    };
+
+    EngineTrayStatus {
+        sunshine_installed,
+        sunshine_tray_hidden,
+        tailscale_installed,
+        tailscale_tray_hidden,
+        all_hidden: sunshine_tray_hidden && tailscale_tray_hidden,
+    }
+}
+
+/// Remove Tailscale's Startup tray shortcut and close `tailscale-ipn.exe` while keeping the
+/// background Windows Service (`Tailscale` / `tailscaled.exe`) running unattended.
+fn silence_tailscale_tray_gui() -> Vec<String> {
+    let mut logs = Vec::new();
+    let mut candidates = vec![PathBuf::from(
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\Tailscale.lnk",
+    )];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\Startup\Tailscale.lnk"),
+        );
+    }
+    for lnk in candidates {
+        if lnk.exists() {
+            if fs::remove_file(&lnk).is_ok() {
+                logs.push(format!("已移除后台私网托盘开机自启项: {}", lnk.display()));
+            }
+        }
+    }
+
+    let _ = Command::new("taskkill")
+        .args(["/IM", "tailscale-ipn.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    if find_tailscale_cli_exe().is_some() {
+        let _ = Command::new("net")
+            .args(["start", "Tailscale"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        logs.push("已隐藏跨网私网托盘图标，后台服务继续无人值守运行".into());
+    }
+    logs
+}
+
+/// Ensure `system_tray = disabled` is set in `sunshine.conf` without altering unrelated settings.
+fn ensure_sunshine_tray_disabled_only(existing: &str) -> (String, bool) {
+    let mut found = false;
+    let mut changed = false;
+    let mut out = Vec::new();
+    for raw in existing.lines() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("system_tray") {
+                    found = true;
+                    if !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "disabled" | "false" | "0"
+                    ) {
+                        changed = true;
+                    }
+                    out.push("system_tray = disabled".to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    if !found {
+        changed = true;
+        if !out.is_empty() && !out.last().unwrap().is_empty() {
+            out.push(String::new());
+        }
+        out.push("system_tray = disabled".to_string());
+    }
+    let mut joined = out.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, changed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,13 +530,14 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match run_msi_silent_install(msi_path, &["TS_UNATTENDEDMODE=always"]) {
+            match run_msi_silent_install(msi_path, &["TS_UNATTENDEDMODE=always", "TS_NOLAUNCH=1"]) {
                 Ok(code) => {
-                    logs.push(format!("已静默安装安全组网组件 Tailscale（退出码 {code}）"));
+                    logs.push(format!("已静默安装跨网安全私网服务（退出码 {code}）"));
+                    logs.extend(silence_tailscale_tray_gui());
                 }
                 Err(e) => {
                     all_ok = false;
-                    logs.push(format!("静默安装 Tailscale 失败: {e}"));
+                    logs.push(format!("静默安装跨网安全私网失败: {e}"));
                 }
             }
         }
@@ -461,6 +608,34 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                         logs.push(format!("写入底层配置文件失败: {e}"));
                     }
                 }
+            }
+        }
+    }
+
+    // 3b. Silence engine tray icons when requested even without full config rewrite
+    if all_ok && plan.hide_engine_trays {
+        logs.extend(silence_tailscale_tray_gui());
+        if !should_apply_conf && resolved_conf.exists() {
+            let existing = fs::read_to_string(&resolved_conf).unwrap_or_default();
+            let (updated, changed) = ensure_sunshine_tray_disabled_only(&existing);
+            if changed {
+                let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                let bak = resolved_conf.with_extension(format!("conf.bak.{stamp}"));
+                if fs::copy(&resolved_conf, &bak).is_ok() {
+                    backup_path = Some(bak.to_string_lossy().into_owned());
+                }
+                match fs::write(&resolved_conf, updated) {
+                    Ok(_) => {
+                        sunshine_touched = true;
+                        logs.push("已开启被控服务无托盘静默模式（system_tray = disabled）".into());
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        logs.push(format!("写入无托盘配置失败: {e}"));
+                    }
+                }
+            } else {
+                logs.push("被控服务已处于无托盘静默模式".into());
             }
         }
     }

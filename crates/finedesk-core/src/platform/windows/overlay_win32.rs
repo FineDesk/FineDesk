@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -9,13 +11,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_HOME, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
     VK_Q, VK_S, VK_SHIFT, VK_X,
 };
+use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsWindowVisible, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_CLOSE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, WM_CLOSE, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 
 use crate::platform::StreamHotkey;
 
@@ -148,6 +152,141 @@ pub fn close_window_by_pid(pid: u32) -> bool {
     } else {
         false
     }
+}
+
+/// Cached process-lifetime FineDesk `(HICON_BIG, HICON_SMALL)` extracted once from our own exe
+/// so cross-process `WM_SETICON` handles remain valid for the entire remote session.
+fn cached_finedesk_icons() -> Option<(isize, isize)> {
+    static ICONS: OnceLock<Option<(isize, isize)>> = OnceLock::new();
+    *ICONS.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let wide: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut big = HICON::default();
+        let mut small = HICON::default();
+        let count = unsafe {
+            ExtractIconExW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                Some(&mut big),
+                Some(&mut small),
+                1,
+            )
+        };
+        if count == 0 || (big.0.is_null() && small.0.is_null()) {
+            return None;
+        }
+        let big_raw = if !big.0.is_null() {
+            big.0 as isize
+        } else {
+            small.0 as isize
+        };
+        let small_raw = if !small.0.is_null() {
+            small.0 as isize
+        } else {
+            big.0 as isize
+        };
+        Some((big_raw, small_raw))
+    })
+}
+
+struct RebrandCtx {
+    target_pid: u32,
+    desired_title: String,
+    desired_wide: Vec<u16>,
+    icons: Option<(isize, isize)>,
+    matched: usize,
+}
+
+unsafe extern "system" fn enum_rebrand_pid_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut RebrandCtx) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != ctx.target_pid {
+        return BOOL(1);
+    }
+    // Only rebrand top-level unowned windows (skip IME/tooltip/child helper windows)
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+        .ok()
+        .is_some_and(|h| !h.0.is_null());
+    if has_owner {
+        return BOOL(1);
+    }
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    let mut title_buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut title_buf) } as usize;
+    let cur_title = String::from_utf16_lossy(&title_buf[..len]);
+    if !visible && cur_title.is_empty() {
+        return BOOL(1);
+    }
+
+    ctx.matched += 1;
+    if cur_title != ctx.desired_title {
+        unsafe {
+            let _ = SetWindowTextW(hwnd, PCWSTR(ctx.desired_wide.as_ptr()));
+        }
+    }
+    if let Some((big, small)) = ctx.icons {
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(big),
+                SMTO_ABORTIFHUNG,
+                150,
+                None,
+            );
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(small),
+                SMTO_ABORTIFHUNG,
+                150,
+                None,
+            );
+            // ICON_SMALL2 (2) ensures Windows Alt+Tab and taskbar hover thumbnails use our icon
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(2),
+                LPARAM(small),
+                SMTO_ABORTIFHUNG,
+                150,
+                None,
+            );
+        }
+    }
+    BOOL(1)
+}
+
+/// Replace the window title bar, Alt+Tab label, and taskbar icon of a managed remote-viewer
+/// process with FineDesk's own title and embedded `F` icon.
+pub fn rebrand_window_by_pid(pid: u32, title: &str) -> bool {
+    let desired_wide: Vec<u16> = std::ffi::OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ctx = RebrandCtx {
+        target_pid: pid,
+        desired_title: title.to_string(),
+        desired_wide,
+        icons: cached_finedesk_icons(),
+        matched: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_rebrand_pid_windows),
+            LPARAM(&mut ctx as *mut RebrandCtx as isize),
+        );
+    }
+    ctx.matched > 0
 }
 
 fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {

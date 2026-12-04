@@ -303,6 +303,8 @@ pub fn run() {
             commands::host::open_external_url,
             commands::host::encode_portable_share_code,
             commands::host::decode_portable_share_code,
+            commands::host::get_engine_tray_status,
+            commands::host::apply_silent_engine_mode,
             commands::client::set_window_theme,
             commands::client::load_saved_devices,
             commands::client::save_devices,

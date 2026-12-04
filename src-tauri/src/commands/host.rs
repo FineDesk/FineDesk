@@ -501,6 +501,7 @@ pub async fn one_click_enable_host(
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
+            hide_engine_trays: true,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -668,19 +669,15 @@ pub async fn launch_tailscale_login() -> Result<(), String> {
         use std::process::Command;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let gui = Path::new(r"C:\Program Files\Tailscale\tailscale-ipn.exe");
-        if gui.is_file() {
-            let _ = Command::new(gui).spawn();
-        }
         let cli = Path::new(r"C:\Program Files\Tailscale\tailscale.exe");
         if cli.is_file() {
             let _ = Command::new(cli)
-                .args(["up"])
+                .args(["up", "--unattended"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             return Ok(());
         }
-        Err("未找到 Tailscale 客户端程序，请先勾选安装安全组网组件。".into())
+        Err("未找到跨网安全私网组件，请先一键离线安装。".into())
     }
     #[cfg(not(windows))]
     {
@@ -906,6 +903,7 @@ pub async fn one_click_restore_host(
             restore_sunshine_conf_from_latest_bak: restore_sunshine_conf,
             remove_finedesk_firewall_rules: remove_firewall_rules,
             stop_sunshine_service,
+            hide_engine_trays: false,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -988,6 +986,7 @@ pub async fn allow_pairing_bridge_firewall(
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
+            hide_engine_trays: false,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)
@@ -1271,6 +1270,7 @@ pub async fn join_tailscale_with_auth_key(
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
+            hide_engine_trays: true,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1420,6 +1420,7 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
                 restore_sunshine_conf_from_latest_bak: false,
                 remove_finedesk_firewall_rules: false,
                 stop_sunshine_service: false,
+                hide_engine_trays: true,
                 status_output_path: out_path.to_string_lossy().into_owned(),
             };
             let raw = serde_json::to_string_pretty(&plan)
@@ -1515,4 +1516,125 @@ pub async fn decode_portable_share_code(raw_text: String) -> Result<PortableClie
     }
     serde_json::from_str::<PortableClientBundle>(trimmed)
         .map_err(|e| format!("格式无法识别，请粘贴完整的 FineDesk 分享码或 JSON 配置: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineTrayStatusView {
+    pub sunshine_installed: bool,
+    pub sunshine_tray_hidden: bool,
+    pub tailscale_installed: bool,
+    pub tailscale_tray_hidden: bool,
+    pub all_hidden: bool,
+}
+
+#[tauri::command]
+pub async fn get_engine_tray_status() -> Result<EngineTrayStatusView, String> {
+    #[cfg(windows)]
+    {
+        let st = tokio::task::spawn_blocking(
+            finedesk_core::platform::windows::uac::probe_engine_tray_status,
+        )
+        .await
+        .map_err(|e| format!("检测后台引擎托盘状态失败: {e}"))?;
+        Ok(EngineTrayStatusView {
+            sunshine_installed: st.sunshine_installed,
+            sunshine_tray_hidden: st.sunshine_tray_hidden,
+            tailscale_installed: st.tailscale_installed,
+            tailscale_tray_hidden: st.tailscale_tray_hidden,
+            all_hidden: st.all_hidden,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(EngineTrayStatusView {
+            sunshine_installed: false,
+            sunshine_tray_hidden: true,
+            tailscale_installed: false,
+            tailscale_tray_hidden: true,
+            all_hidden: true,
+        })
+    }
+}
+
+/// One-click silent background mode: writes `system_tray = disabled` into Sunshine config,
+/// removes Tailscale Startup tray shortcut, stops `tailscale-ipn.exe`, and keeps both services running.
+#[tauri::command]
+pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        use finedesk_core::platform::windows::uac::{
+            ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+        };
+
+        let tmp = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let plan_path = tmp.join(format!("finedesk_silent_plan_{stamp}.json"));
+        let out_path = tmp.join(format!("finedesk_silent_out_{stamp}.json"));
+
+        let plan = ElevatedApplyPlan {
+            install_sunshine_msi_path: None,
+            install_tailscale_msi_path: None,
+            tailscale_auth_key: None,
+            sunshine_config_path: None,
+            apply_optimal_sunshine_config: false,
+            sync_refresh_rate: true,
+            use_nvenc: true,
+            reset_sunshine_creds: None,
+            restart_sunshine_service: false,
+            enable_scoped_rdp_100_64: false,
+            enable_pairing_bridge_fw_100_64: false,
+            allow_lan_in_pairing_bridge_fw: true,
+            restore_sunshine_conf_from_latest_bak: false,
+            remove_finedesk_firewall_rules: false,
+            stop_sunshine_service: false,
+            hide_engine_trays: true,
+            status_output_path: out_path.to_string_lossy().into_owned(),
+        };
+        let raw = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("序列化静默模式计划失败: {e}"))?;
+        std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时计划失败: {e}"))?;
+
+        if let Err(err) = launch_self_elevated(&plan_path) {
+            let _ = std::fs::remove_file(&plan_path);
+            return Err(err);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let elevated_res: ElevatedApplyResult = loop {
+            if out_path.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&out_path) {
+                    if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                        let _ = std::fs::remove_file(&out_path);
+                        break parsed;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err("等待开启后台静默模式超时（60 秒）".into());
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        if !elevated_res.success {
+            return Err(format!(
+                "开启后台静默模式失败：\n{}",
+                elevated_res.logs.join("\n")
+            ));
+        }
+
+        // Wait briefly if SunshineService restarted so UI status reflects ready state
+        let _ = wait_for_sunshine_ready(20).await;
+        if let Ok(view) = get_host_pairing_status(app.clone()).await {
+            let _ = app.emit("host://pairing-updated", view);
+        }
+        Ok(elevated_res.logs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Ok(vec!["当前系统无需隐藏引擎托盘".into()])
+    }
 }

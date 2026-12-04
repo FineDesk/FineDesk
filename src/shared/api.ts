@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   DeviceCard,
   DiagnosticExportResult,
+  EngineTrayStatusView,
   FileUploadResponse,
   HostIncomingSessionStatus,
   HostPairingStatusView,
@@ -262,6 +263,14 @@ export function encodePortableShareCode(bundle: PortableClientBundle): Promise<s
 
 export function decodePortableShareCode(rawText: string): Promise<PortableClientBundle> {
   return invoke<PortableClientBundle>("decode_portable_share_code", { rawText });
+}
+
+export function getEngineTrayStatus(): Promise<EngineTrayStatusView> {
+  return invoke<EngineTrayStatusView>("get_engine_tray_status");
+}
+
+export function applySilentEngineMode(): Promise<string[]> {
+  return invoke<string[]>("apply_silent_engine_mode");
 }
 
 export function pickLocalFileToSend(): Promise<PickedFileInfo | null> {

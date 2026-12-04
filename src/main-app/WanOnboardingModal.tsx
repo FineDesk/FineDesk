@@ -43,7 +43,7 @@ export function WanOnboardingModal({
   const handleAuthKeyJoin = async () => {
     const trimmed = authKey.trim();
     if (!trimmed) {
-      setError("请先粘贴从 Tailscale 后台复制的 tskey-auth-... 密钥");
+      setError("请先粘贴跨网组网密钥（tskey-auth-...）");
       return;
     }
     setError(null);
@@ -146,7 +146,7 @@ export function WanOnboardingModal({
               跨外网连接（其实比局域网更省事）
             </div>
             <p className="mt-1 leading-relaxed text-slate-500 dark:text-slate-400">
-              两台电脑加入同一个免费加密私网后，设备会自动出现在列表中，**不需要记 IP、不需要开路由器端口**。
+              两台电脑加入同一个免费加密私网后，设备会自动出现在列表中，<strong>不需要记 IP、不需要开路由器端口</strong>。
             </p>
           </div>
         </div>
@@ -174,7 +174,7 @@ export function WanOnboardingModal({
             <code className="rounded bg-white/80 px-1 py-0.5 font-mono dark:bg-slate-800">
               tskey-auth-...
             </code>{" "}
-            密钥。把密钥粘到新电脑这里点一键入网，将自动离线安装组件并静默加入，**新电脑全程无需翻墙登录浏览器**。
+            密钥。把密钥粘到新电脑这里点一键入网，将自动离线安装组件并静默加入，<strong>新电脑全程无需翻墙登录浏览器</strong>。
           </p>
 
           <div className="mt-3 flex gap-2">
