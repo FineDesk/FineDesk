@@ -1347,14 +1347,14 @@ where
 fn build_bridge_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(7))
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("创建内网配对客户端失败: {e}"))
 }
 
 pub async fn probe_remote_bridge(host_ip: &str) -> Option<BridgePingInfo> {
-    let client = build_bridge_client(3).ok()?;
+    let client = build_bridge_client(8).ok()?;
     let url = format!("http://{}:{}/v1/ping", host_ip.trim(), PAIRING_BRIDGE_PORT);
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -1368,24 +1368,38 @@ pub async fn send_remote_pair_request(
     host_ip: &str,
     payload: &PairRequestPayload,
 ) -> Result<PairRequestResponse, String> {
-    let client = build_bridge_client(16)?;
+    let client = build_bridge_client(22)?;
     let url = format!(
         "http://{}:{}/v1/pair-request",
         host_ip.trim(),
         PAIRING_BRIDGE_PORT
     );
     let body = serde_json::to_string(payload).map_err(|e| format!("序列化配对请求失败: {e}"))?;
-    let resp = client
-        .post(url)
-        .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            format!(
-                "无法连接对方 FineDesk 配对服务（请确认对方已打开 FineDesk 或放行内网端口）: {e}"
-            )
-        })?;
+    let mut last_err = String::new();
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        match client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = format!(
+                    "无法连接对方 FineDesk 配对服务（请确认对方已打开 FineDesk 且跨网已连通）: {e}"
+                );
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                }
+            }
+        }
+    }
+    let resp = resp_opt.ok_or(last_err)?;
 
     let text = resp
         .text()

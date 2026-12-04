@@ -9,6 +9,7 @@ import type {
   HostIncomingSessionStatus,
   HostPairingStatusView,
   HostSetupOverview,
+  ImportShareCodeResult,
   IncomingFileReceived,
   MoonlightRuntimeStatus,
   OneClickHostResult,
@@ -44,11 +45,21 @@ export function previewSunshineConfDiff(
 export function exportPortableBundle(
   device: DeviceCard,
   tailscaleAuthKey: string | null,
+  includeAccessPassword = true,
 ): Promise<PortableClientBundle> {
   return invoke<PortableClientBundle>("export_portable_bundle", {
     device,
     tailscaleAuthKey,
+    includeAccessPassword,
   });
+}
+
+export function getSavedHostWanAuthKey(): Promise<string | null> {
+  return invoke<string | null>("get_saved_host_wan_auth_key");
+}
+
+export function importAndPairShareCode(rawText: string): Promise<ImportShareCodeResult> {
+  return invoke<ImportShareCodeResult>("import_and_pair_share_code", { rawText });
 }
 
 export function setWindowTheme(dark: boolean): Promise<void> {

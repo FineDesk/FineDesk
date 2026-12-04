@@ -152,7 +152,18 @@ export interface PortableClientBundle {
   device: DeviceCard;
   stream_config: StreamLaunchConfig;
   tailscale_auth_key: string | null;
+  access_password?: string | null;
+  lan_ips?: string[];
   security_warning: string;
+}
+
+export interface ImportShareCodeResult {
+  device: DeviceCard;
+  joined_wan: boolean;
+  wan_ip: string | null;
+  paired: boolean;
+  password_saved: boolean;
+  message: string;
 }
 
 export interface MoonlightRuntimeStatus {

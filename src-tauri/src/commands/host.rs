@@ -195,9 +195,38 @@ pub async fn preview_sunshine_conf_diff(
 
 #[tauri::command]
 pub async fn export_portable_bundle(
+    app: AppHandle,
     device: DeviceCard,
     tailscale_auth_key: Option<String>,
+    include_access_password: Option<bool>,
 ) -> Result<PortableClientBundle, String> {
+    let clean_key = tailscale_auth_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Remember host's cross-internet AuthKey encrypted via DPAPI so user only ever pastes it once
+    if let Some(ref k) = clean_key {
+        let _ = crate::state::save_host_wan_auth_key(k);
+    }
+
+    let embedded_pwd = if include_access_password.unwrap_or(true) {
+        let state = app.state::<AppState>();
+        let pwd = state.pairing_bridge.get_config().access_password;
+        if pwd.trim().is_empty() {
+            None
+        } else {
+            Some(pwd)
+        }
+    } else {
+        None
+    };
+
+    let lan_ips = tokio::task::spawn_blocking(finedesk_core::platform::detect_local_lan_ipv4s)
+        .await
+        .unwrap_or_default();
+
     let stream_cfg = negotiate_stream_config(
         &device,
         &[],
@@ -206,8 +235,15 @@ pub async fn export_portable_bundle(
     Ok(PortableClientBundle::new(
         device,
         stream_cfg,
-        tailscale_auth_key,
+        clean_key,
+        embedded_pwd,
+        lan_ips,
     ))
+}
+
+#[tauri::command]
+pub async fn get_saved_host_wan_auth_key() -> Result<Option<String>, String> {
+    Ok(crate::state::load_host_wan_auth_key())
 }
 
 #[tauri::command]
@@ -622,19 +658,15 @@ pub async fn one_click_enable_host(
         }
     }
 
-    // 6. Dynamically start Tailscale-scoped pairing bridge if Tailscale IP just came online
+    // 6. Dynamically start pairing bridge on available interfaces
     crate::ensure_tailscale_bridge_started(app.clone());
 
-    let ts_after = tokio::task::spawn_blocking(query_local_tailscale)
-        .await
-        .ok();
-    let needs_tailscale_login = ts_after
-        .as_ref()
-        .is_some_and(|s| s.installed && s.backend_state != "Running");
+    // Never prompt users to log into a web page after enabling local host control!
+    let needs_tailscale_login = false;
 
     let pairing_status = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", pairing_status.clone());
-    emit_setup_progress(&app, "done", "本机被控服务已全部配置完成！", 100);
+    emit_setup_progress(&app, "done", "本机被控服务已全部配置完成（免登录、无托盘）！", 100);
 
     Ok(OneClickHostResult {
         success: true,
@@ -1174,11 +1206,13 @@ pub async fn create_temp_invite(
 
     let clean_auth_key = tailscale_auth_key
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(crate::state::load_host_wan_auth_key);
     if let Some(ref k) = clean_auth_key {
         if !k.starts_with("tskey-") {
             return Err("附带的跨网组网密钥格式不正确（应以 tskey-auth- 开头）".to_string());
         }
+        let _ = crate::state::save_host_wan_auth_key(k);
     }
 
     let (ts, lan_ips, max_hz) = tokio::task::spawn_blocking(|| {

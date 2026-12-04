@@ -157,10 +157,16 @@ pub async fn smart_connect_flow(
         return Ok(SmartConnectResult::Connected { config: cfg });
     }
 
-    let has_pwd = access_password
+    // Auto-use previously saved DPAPI password (e.g. from imported FD-SHARE exclusive code)
+    // so users never get asked for a password or 4-digit PIN again!
+    let effective_password = access_password
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::state::load_peer_access_password(&host_ip));
+
+    let has_pwd = effective_password.is_some();
 
     // First click on an unpaired host: probe remote FineDesk bridge and ask user for ToDesk password / one-click allow
     if !has_pwd && !ask_host_approval {
@@ -188,8 +194,9 @@ pub async fn smart_connect_flow(
         .spawn()
         .map_err(|e| format!("启动画面引擎配对进程失败: {e}"))?;
 
-    // Give Moonlight ~450ms to submit the pairing handshake to Sunshine before bridge approves it
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    // Give remote handshake slightly more time over cross-internet WAN so Sunshine registers the pending challenge first
+    let handshake_wait_ms = if classify_ip_kind(&host_ip) == "lan_direct" { 500 } else { 1100 };
+    tokio::time::sleep(Duration::from_millis(handshake_wait_ms)).await;
 
     let my_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -200,7 +207,7 @@ pub async fn smart_connect_flow(
         &PairRequestPayload {
             client_name: my_name,
             pin: pin.clone(),
-            access_password: access_password.clone(),
+            access_password: effective_password.clone(),
         },
     )
     .await;
@@ -209,7 +216,7 @@ pub async fn smart_connect_flow(
         Ok(resp) if resp.status == "approved" => {
             // Persist verified access password encrypted via Windows DPAPI so future file transfers
             // and chat require ZERO repeated password prompts.
-            if let Some(pwd) = access_password
+            if let Some(pwd) = effective_password
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -255,32 +262,11 @@ pub async fn smart_connect_flow(
             Err(resp.message)
         }
         Err(bridge_err) => {
-            // Seamless fallback: keep Moonlight pair running and show 4-digit PIN;
-            // once the user finishes entering PIN in Sunshine WebUI, auto-launch stream!
-            let app_clone = app.clone();
-            let card_clone = card.clone();
-            tauri::async_runtime::spawn(async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-                loop {
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    match pair_child.try_wait() {
-                        Ok(Some(status)) if status.success() => {
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            let _ = start_managed_stream(&app_clone, card_clone).await;
-                            break;
-                        }
-                        Ok(Some(_)) => break,
-                        _ => tokio::time::sleep(Duration::from_millis(500)).await,
-                    }
-                }
-            });
-
-            Ok(SmartConnectResult::ManualPinFallback {
-                pin,
-                reason: bridge_err,
-            })
+            // Never dump users into a confusing 4-digit legacy PIN popup; surface exact reachability cause cleanly.
+            let _ = pair_child.kill();
+            Err(format!(
+                "自动配对暂未连通对方主机（{host_ip}），请确认办公室主机已保持 FineDesk 运行且双方网络畅通。详情：{bridge_err}"
+            ))
         }
     }
 }
@@ -766,14 +752,46 @@ pub async fn connect_via_temp_invite_flow(
         return Err("该临时邀请码已过期，请让对方重新生成新的邀请码。".to_string());
     }
 
-    let Some((best_ip, _kind)) = pick_best_reachable_candidate_ip(&payload.candidate_ips).await
-    else {
+    let mut best_opt = pick_best_reachable_candidate_ip(&payload.candidate_ips).await;
+
+    // If not reachable yet and the temporary invite carries a cross-internet key,
+    // silently install/join cross-internet mesh right inside this single click (zero browser, zero tray!)
+    if best_opt.is_none() {
+        if let Some(auth_key) = payload
+            .tailscale_auth_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            emit_import_progress(
+                app,
+                "wan",
+                "检测到临时跨网密钥，正在免浏览器自动入网并打通直连...",
+                35,
+            );
+            crate::commands::host::join_tailscale_with_auth_key(app.clone(), auth_key.to_string())
+                .await?;
+            emit_import_progress(app, "probe", "入网成功，正在探测对方主机直连线路...", 75);
+            for attempt in 0..5 {
+                best_opt = pick_best_reachable_candidate_ip(&payload.candidate_ips).await;
+                if best_opt.is_some() {
+                    break;
+                }
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+
+    let Some((best_ip, _kind)) = best_opt else {
         return Err(format!(
-            "当前无法连通对方电脑（尝试地址：{}）。若不在同一局域网，请先完成跨网安全组网后再试。",
+            "当前无法连通对方电脑（尝试地址：{}）。请确认对方已保持 FineDesk 运行且双方网络畅通。",
             payload.candidate_ips.join(" / ")
         ));
     };
 
+    emit_import_progress(app, "pair", "线路已连通，正在自动免密配对并进入桌面...", 90);
     let runtime_dir = ensure_moonlight_silently(app).await?;
     let my_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -781,7 +799,7 @@ pub async fn connect_via_temp_invite_flow(
 
     let card = DeviceCard {
         id: format!("temp-invite-{}", payload.invite_id),
-        name: format!("{}（临时协助）", payload.host_name),
+        name: format!("{}（临时远程）", payload.host_name),
         tailscale_ip: best_ip.clone(),
         app_name: "Desktop".into(),
         host_max_refresh_hz: payload.host_max_refresh_hz.clamp(60, 240),
@@ -810,13 +828,21 @@ pub async fn connect_via_temp_invite_flow(
     // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
-    let mut pair_child = Command::new(&pair_spec.executable)
+    let mut pair_cmd = Command::new(&pair_spec.executable);
+    pair_cmd
         .current_dir(&pair_spec.working_dir)
-        .args(&pair_spec.args)
+        .args(&pair_spec.args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        pair_cmd.creation_flags(0x0800_0000);
+    }
+    let mut pair_child = pair_cmd
         .spawn()
-        .map_err(|e| format!("启动 Moonlight 临时配对失败: {e}"))?;
+        .map_err(|e| format!("启动临时免密配对失败: {e}"))?;
 
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    let wait_ms = if classify_ip_kind(&best_ip) == "lan_direct" { 550 } else { 1200 };
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 
     let bridge_res = send_remote_pair_request(
         &best_ip,
@@ -912,5 +938,262 @@ pub fn start_pairing_session(host: &str) -> Result<PairLaunchInfo, String> {
     Ok(PairLaunchInfo {
         host: host.trim().to_string(),
         pin,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportShareCodeResult {
+    pub device: DeviceCard,
+    pub joined_wan: bool,
+    pub wan_ip: Option<String>,
+    pub paired: bool,
+    pub password_saved: bool,
+    pub message: String,
+}
+
+fn emit_import_progress(app: &AppHandle, stage: &str, message: impl Into<String>, percent: u8) {
+    let _ = app.emit(
+        "host://setup-progress",
+        crate::commands::host::HostSetupProgressEvent {
+            stage: stage.to_string(),
+            message: message.into(),
+            percent,
+        },
+    );
+}
+
+/// Headless one-shot silent pairing using the host's 6-digit password (no stream launch yet).
+pub async fn silent_pair_with_password(
+    app: &AppHandle,
+    host_ip: &str,
+    access_password: &str,
+) -> Result<(), String> {
+    let runtime_dir = ensure_moonlight_silently(app).await?;
+    let clean_ip = host_ip.trim().to_string();
+    let clean_pwd = access_password.trim().to_string();
+
+    if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+        return Ok(());
+    }
+
+    let pin = generate_four_digit_pin();
+    let pair_spec = build_pair_launch_spec(&runtime_dir, &clean_ip, Some(&pin));
+    let mut pair_cmd = Command::new(&pair_spec.executable);
+    pair_cmd
+        .current_dir(&pair_spec.working_dir)
+        .args(&pair_spec.args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        pair_cmd.creation_flags(0x0800_0000);
+    }
+    let mut pair_child = pair_cmd
+        .spawn()
+        .map_err(|e| format!("启动静默配对进程失败: {e}"))?;
+
+    let wait_ms = if classify_ip_kind(&clean_ip) == "lan_direct" { 550 } else { 1200 };
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+    let my_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "FineDesk-Client".to_string());
+
+    let resp = send_remote_pair_request(
+        &clean_ip,
+        &PairRequestPayload {
+            client_name: my_name,
+            pin,
+            access_password: Some(clean_pwd),
+        },
+    )
+    .await;
+
+    match resp {
+        Ok(r) if r.status == "approved" => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            loop {
+                if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    if pair_child.try_wait().ok().flatten().is_none() {
+                        let _ = pair_child.kill();
+                        let _ = pair_child.wait();
+                    }
+                    return Ok(());
+                }
+                if let Ok(Some(st)) = pair_child.try_wait() {
+                    if st.success() || is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+                        return Ok(());
+                    }
+                    return Err("对方已批准配对，但本地保存配对证书失败".into());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = pair_child.kill();
+                    return Err("等待本地保存配对证书超时".into());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        Ok(r) => {
+            let _ = pair_child.kill();
+            Err(r.message)
+        }
+        Err(e) => {
+            let _ = pair_child.kill();
+            Err(e)
+        }
+    }
+}
+
+/// All-in-one exclusive code import:
+/// 1) Decode `FD-SHARE:...` (device + embedded 6-digit password + optional cross-internet key)
+/// 2) If cross-internet key is embedded and not yet online -> silently install & join mesh (zero browser, zero tray!)
+/// 3) Wait cleanly for host bridge `:47995` reachability (preferring Tailscale IP or reachable LAN IP)
+/// 4) Save device card + save embedded password encrypted via Windows DPAPI
+/// 5) Silently complete pairing immediately so clicking "连接桌面" connects in 1 click with ZERO prompts!
+pub async fn import_and_pair_share_code_flow(
+    app: &AppHandle,
+    raw_text: String,
+) -> Result<ImportShareCodeResult, String> {
+    emit_import_progress(app, "parse", "正在解析主机专属连接码...", 10);
+    let bundle = crate::commands::host::decode_portable_share_code(raw_text).await?;
+    let mut card = bundle.device.clone();
+    if card.tailscale_ip.trim().is_empty() {
+        return Err("专属连接码缺少主机地址，请确认复制完整。".into());
+    }
+
+    let mut joined_wan = false;
+    let mut wan_ip: Option<String> = None;
+
+    // Step 1: Silent zero-browser cross-internet join if auth key is bundled & local mesh is not yet running
+    if let Some(auth_key) = bundle
+        .tailscale_auth_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ts = tokio::task::spawn_blocking(query_local_tailscale)
+            .await
+            .ok();
+        let already_online = ts
+            .as_ref()
+            .is_some_and(|s| s.installed && s.backend_state == "Running");
+        if already_online {
+            wan_ip = ts.and_then(|s| s.self_ipv4);
+        } else {
+            emit_import_progress(
+                app,
+                "wan",
+                "检测到跨外网密钥，正在免浏览器自动安装并静默入网...",
+                25,
+            );
+            let st = crate::commands::host::join_tailscale_with_auth_key(
+                app.clone(),
+                auth_key.to_string(),
+            )
+            .await?;
+            joined_wan = true;
+            wan_ip = st.self_ipv4;
+        }
+    }
+
+    // Step 2: Determine best reachable IP (probe primary IP + LAN fallbacks; wait briefly after fresh WAN join)
+    let mut candidates = vec![card.tailscale_ip.trim().to_string()];
+    for lan in &bundle.lan_ips {
+        let trimmed = lan.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_string());
+        }
+    }
+
+    emit_import_progress(app, "probe", "正在打通到办公室主机的直连通道...", 72);
+    let mut reachable_ip: Option<String> = None;
+    let max_probes = if joined_wan { 5 } else { 2 };
+    for attempt in 0..max_probes {
+        for cand in &candidates {
+            if probe_remote_bridge(cand).await.is_some() {
+                reachable_ip = Some(cand.clone());
+                break;
+            }
+        }
+        if reachable_ip.is_some() {
+            break;
+        }
+        if attempt + 1 < max_probes {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    if let Some(ref best) = reachable_ip {
+        card.tailscale_ip = best.clone();
+    }
+
+    // Step 3: Persist device card & DPAPI-encrypted password for all host candidate IPs
+    crate::commands::client::upsert_saved_device(card.clone())?;
+    let mut password_saved = false;
+    let embedded_pwd = bundle
+        .access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref pwd) = embedded_pwd {
+        for ip in &candidates {
+            if crate::state::save_peer_access_password(ip, pwd).is_ok() {
+                password_saved = true;
+            }
+        }
+        let _ = app.emit(
+            "client://peer-passwords-updated",
+            crate::state::list_saved_peer_password_hosts(),
+        );
+    }
+
+    // Step 4: Silently complete pairing right away so clicking "连接桌面" is 1-click zero-prompt!
+    let mut paired = false;
+    let mut pair_note: Option<String> = None;
+    if let Some(ref pwd) = embedded_pwd {
+        if let Some(ref best) = reachable_ip {
+            emit_import_progress(
+                app,
+                "pair",
+                "已连接主机，正在自动完成加密配对（免输密码、免输 4 位码）...",
+                88,
+            );
+            match silent_pair_with_password(app, best, pwd).await {
+                Ok(()) => paired = true,
+                Err(e) => {
+                    // Retry once in case remote Sunshine was still waking up
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    match silent_pair_with_password(app, best, pwd).await {
+                        Ok(()) => paired = true,
+                        Err(_) => pair_note = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    emit_import_progress(app, "done", "全部完成！点击「连接桌面」即可一键免密直连。", 100);
+
+    let message = if paired {
+        format!("已成功添加「{}」并自动完成配对！现在直接点「连接桌面」即可一键免密直连。", card.name)
+    } else if password_saved {
+        if let Some(note) = pair_note {
+            format!("已添加「{}」并记住免密凭据（后台自动配对暂未连通：{note}），确认主机开着 FineDesk 后点「连接桌面」将自动完成配对。", card.name)
+        } else {
+            format!("已添加「{}」并记住免密凭据！主机在线时点「连接桌面」将自动免密配对直连。", card.name)
+        }
+    } else {
+        format!("已导入设备「{}」", card.name)
+    };
+
+    Ok(ImportShareCodeResult {
+        device: card,
+        joined_wan,
+        wan_ip,
+        paired,
+        password_saved,
+        message,
     })
 }

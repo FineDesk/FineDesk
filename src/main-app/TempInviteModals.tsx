@@ -19,7 +19,7 @@ import {
 import {
   connectWithTempInvite,
   createTempInvite,
-  joinTailscaleFromInvite,
+  getSavedHostWanAuthKey,
   openExternalUrl,
   parseInviteCode,
   revokeTempInvite,
@@ -73,6 +73,14 @@ export function HostInviteModal({
   const [copiedMode, setCopiedMode] = useState<"text" | "code" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    void getSavedHostWanAuthKey()
+      .then((k) => {
+        if (k) setAuthKeyInput(k);
+      })
+      .catch(() => {});
+  }, []);
+
   const handleGenerate = async () => {
     setError(null);
     setCreating(true);
@@ -122,10 +130,10 @@ export function HostInviteModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                邀请他人临时控制本机
+                临时远程邀请（断开即失效）
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                独立临时密码，不泄露本机固定密码；断开后自动销毁并解绑访客证书
+                生成一段临时全能码，对方粘贴一键免密连入，断开后自动焚毁解绑
               </p>
             </div>
           </div>
@@ -394,7 +402,6 @@ export function AssistOtherModal({
   const [probing, setProbing] = useState(false);
   const [preview, setPreview] = useState<ParsedInvitePreview | null>(null);
   const [preferWindowed, setPreferWindowed] = useState(true);
-  const [joiningWan, setJoiningWan] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -431,26 +438,12 @@ export function AssistOtherModal({
     return () => window.clearTimeout(timer);
   }, [rawText]);
 
-  const handleJoinFromInvite = async () => {
-    setError(null);
-    setJoiningWan(true);
-    try {
-      await joinTailscaleFromInvite(rawText);
-      onShowToast("已自动加入跨网安全私网，正在重新探测对方电脑...");
-      await probeText(rawText);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setJoiningWan(false);
-    }
-  };
-
   const handleConnect = async () => {
     setError(null);
     setConnecting(true);
     try {
       const cfg = await connectWithTempInvite(rawText, preferWindowed);
-      onShowToast(`已进入临时协助画面 · ${cfg.width}×${cfg.height} @ ${cfg.fps}Hz`);
+      onShowToast(`已进入临时远程画面 · ${cfg.width}×${cfg.height} @ ${cfg.fps}Hz`);
       onConnected();
       onClose();
     } catch (err) {
@@ -470,10 +463,10 @@ export function AssistOtherModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                协助他人（粘贴临时邀请码）
+                临时远程连接（粘贴临时全能码）
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                自动识别局域网或跨网最快线路，本次协助不保存对方设备与密码
+                粘贴对方临时码点一次即可自动入网并免密连接，断开立即失效、不留记录
               </p>
             </div>
           </div>
@@ -533,20 +526,13 @@ export function AssistOtherModal({
             {preview.needs_tailscale_join && !preview.is_expired && (
               <div className="mt-2.5 rounded-lg border border-blue-200 bg-blue-50/90 p-2.5 text-[11px] text-blue-800 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-200">
                 {preview.has_tailscale_auth_key ? (
-                  <div className="flex items-center justify-between gap-2">
-                    <span>检测到对方在外网，且此邀请已附带一键入网密钥。</span>
-                    <button
-                      disabled={joiningWan}
-                      onClick={() => void handleJoinFromInvite()}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
-                    >
-                      <KeyRound className="h-3 w-3" />
-                      {joiningWan ? "自动入网中..." : "一键静默入网"}
-                    </button>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                    <span>已识别跨网临时全能码！直接点下方「一键免密连接」即可自动入网并直连。</span>
                   </div>
                 ) : (
                   <div className="flex items-center justify-between gap-2">
-                    <span>对方不在当前局域网，需先加入同一跨网安全私网。</span>
+                    <span>对方不在当前局域网且临时码未附带跨网密钥，请先通过专属码接入跨外网。</span>
                     <button
                       onClick={() => {
                         onClose();
@@ -555,14 +541,14 @@ export function AssistOtherModal({
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 font-semibold text-white hover:bg-blue-500"
                     >
                       <Wifi className="h-3 w-3" />
-                      去跨网组网
+                      去跨网连接
                     </button>
                   </div>
                 )}
               </div>
             )}
 
-            {joiningWan && setupProgress && (
+            {connecting && setupProgress && (
               <div className="mt-2.5 space-y-1">
                 <div className="flex justify-between text-[11px] text-blue-700 dark:text-sky-300">
                   <span>{setupProgress.message}</span>
@@ -618,11 +604,10 @@ export function AssistOtherModal({
           <button
             disabled={
               connecting ||
-              joiningWan ||
               probing ||
               !preview ||
               preview.is_expired ||
-              !preview.best_ip
+              (!preview.best_ip && !preview.has_tailscale_auth_key)
             }
             onClick={() => void handleConnect()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-50"
@@ -632,7 +617,7 @@ export function AssistOtherModal({
             ) : (
               <Play className="h-3.5 w-3.5 fill-current" />
             )}
-            {connecting ? "正在建立临时协助..." : "立即协助连接"}
+            {connecting ? "正在免密连接..." : "一键免密连接"}
           </button>
         </div>
       </div>

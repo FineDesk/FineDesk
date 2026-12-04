@@ -24,9 +24,9 @@ use finedesk_core::platform;
 use crate::overlay_manager::{destroy_overlay_window, spawn_overlay_window};
 use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::{
-    PairLaunchInfo, ParsedInvitePreview, SmartConnectResult, connect_via_temp_invite_flow,
-    parse_and_probe_invite, smart_connect_flow, start_managed_stream, start_pairing_session,
-    stop_managed_stream,
+    ImportShareCodeResult, PairLaunchInfo, ParsedInvitePreview, SmartConnectResult,
+    connect_via_temp_invite_flow, import_and_pair_share_code_flow, parse_and_probe_invite,
+    smart_connect_flow, start_managed_stream, start_pairing_session, stop_managed_stream,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -52,6 +52,36 @@ pub async fn set_window_theme(app: AppHandle, dark: bool) -> Result<(), String> 
             .map_err(|e| format!("同步窗口主题失败: {e}"))?;
     }
     Ok(())
+}
+
+pub fn upsert_saved_device(card: DeviceCard) -> Result<Vec<DeviceCard>, String> {
+    let path = devices_store_path();
+    let mut list: Vec<DeviceCard> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<DeviceCard>>(&raw).ok())
+        .unwrap_or_default();
+    if let Some(pos) = list
+        .iter()
+        .position(|c| c.id == card.id || c.tailscale_ip == card.tailscale_ip)
+    {
+        list[pos] = card;
+    } else {
+        list.insert(0, card);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(&list).map_err(|e| format!("序列化设备列表失败: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("保存设备列表失败: {e}"))?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn import_and_pair_share_code(
+    app: AppHandle,
+    raw_text: String,
+) -> Result<ImportShareCodeResult, String> {
+    import_and_pair_share_code_flow(&app, raw_text).await
 }
 
 #[tauri::command]

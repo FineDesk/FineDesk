@@ -201,12 +201,15 @@ pub fn load_peer_access_password_at(path: &Path, host_ip: &str) -> Option<String
         .filter(|s| !s.trim().is_empty())
 }
 
+const HOST_WAN_AUTH_KEY_SLOT: &str = "__host_wan_auth_key__";
+
 pub fn list_saved_peer_password_hosts_at(path: &Path) -> Vec<String> {
     let Ok(_guard) = peer_secrets_lock().lock() else {
         return Vec::new();
     };
     let map = read_peer_secrets_map(path);
     map.into_iter()
+        .filter(|(host, _)| host != HOST_WAN_AUTH_KEY_SLOT)
         .filter_map(|(host, stored)| {
             finedesk_core::platform::decrypt_local_secret(&stored)
                 .ok()
@@ -214,6 +217,19 @@ pub fn list_saved_peer_password_hosts_at(path: &Path) -> Vec<String> {
                 .map(|_| host)
         })
         .collect()
+}
+
+pub fn save_host_wan_auth_key(auth_key: &str) -> Result<(), String> {
+    let path = peer_secrets_store_path();
+    let trimmed = auth_key.trim();
+    if trimmed.is_empty() {
+        return clear_peer_access_password_at(&path, HOST_WAN_AUTH_KEY_SLOT);
+    }
+    save_peer_access_password_at(&path, HOST_WAN_AUTH_KEY_SLOT, trimmed)
+}
+
+pub fn load_host_wan_auth_key() -> Option<String> {
+    load_peer_access_password_at(&peer_secrets_store_path(), HOST_WAN_AUTH_KEY_SLOT)
 }
 
 pub fn clear_peer_access_password_at(path: &Path, host_ip: &str) -> Result<(), String> {
