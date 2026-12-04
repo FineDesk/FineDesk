@@ -45,7 +45,10 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
 }
 
 export default function ChatDrawer({
@@ -457,9 +460,13 @@ export default function ChatDrawer({
               </span>
               <span className="shrink-0 font-mono text-blue-700 dark:text-sky-300">
                 {fileProgress?.stage === "packing"
-                  ? "零压缩打包中..."
+                  ? fileProgress.sent_bytes > 0
+                    ? `打包中 ${formatBytes(fileProgress.sent_bytes)}`
+                    : "零压缩打包中..."
                   : fileProgress?.stage === "hashing"
-                    ? "计算校验码..."
+                    ? fileProgress.total_bytes > 0
+                      ? `校验中 ${Math.min(100, Math.round((fileProgress.sent_bytes / fileProgress.total_bytes) * 100))}%`
+                      : "计算校验码..."
                     : fileProgress?.stage === "verifying"
                       ? "对方校验还原中..."
                       : fileProgress

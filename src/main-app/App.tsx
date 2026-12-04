@@ -169,7 +169,10 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
 }
 
 interface MergedDevice {
@@ -3638,7 +3641,7 @@ export default function App() {
               <div className="mt-3 space-y-3 text-xs">
                 <div>
                   <label className="mb-1.5 block font-medium text-slate-600 dark:text-slate-300">
-                    1. 选择要发送的文件或文件夹（支持多选、整文件夹及直接拖入本窗口，单项上限 4 GB）
+                    1. 选择要发送的文件或文件夹（支持多选、整文件夹及直接拖入本窗口，不限文件大小，流式直传）
                   </label>
                   <div className="flex flex-wrap gap-2">
                     <button
@@ -3799,9 +3802,13 @@ export default function App() {
                           ? `第 ${fileBatchIndex.current}/${fileBatchIndex.total} 项 · `
                           : ""}
                         {fileProgress.stage === "packing"
-                          ? `正在零压缩打包文件夹「${fileProgress.file_name}」...`
+                          ? fileProgress.sent_bytes > 0
+                            ? `正在零压缩打包「${fileProgress.file_name}」· 已打包 ${formatBytes(fileProgress.sent_bytes)}（${fileProgress.speed_mbps.toFixed(1)} MB/s）`
+                            : `正在零压缩打包文件夹「${fileProgress.file_name}」...`
                           : fileProgress.stage === "hashing"
-                            ? `正在计算「${fileProgress.file_name}」SHA256 校验码...`
+                            ? fileProgress.speed_mbps > 0
+                              ? `正在校验「${fileProgress.file_name}」SHA256 · ${fileProgress.speed_mbps.toFixed(1)} MB/s`
+                              : `正在计算「${fileProgress.file_name}」SHA256 校验码...`
                             : fileProgress.stage === "verifying"
                               ? "传输完成，等待对方校验并原样还原..."
                               : `极速传输「${fileProgress.file_name}」· ${fileProgress.speed_mbps.toFixed(1)} MB/s`}

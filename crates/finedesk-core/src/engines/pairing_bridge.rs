@@ -1717,6 +1717,49 @@ mod tests {
             .unwrap();
         assert_eq!(traversal_resp.status().as_u16(), 400);
 
+        // 6. Unlimited size check: a 10 GiB Content-Length upload passes auth + header checks
+        //    with `100 Continue` (NOT 413 Payload Too Large) and cleans up `.part` when aborted.
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut raw = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let ten_gib: u64 = 10 * 1024 * 1024 * 1024;
+            let req = format!(
+                "POST /v1/file-upload HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Length: {ten_gib}\r\n\
+                 Expect: 100-continue\r\n\
+                 X-FineDesk-Password: 246810\r\n\
+                 X-FineDesk-Filename: big_iso_10gb.iso\r\n\
+                 X-FineDesk-Sha256: {}\r\n\
+                 Connection: close\r\n\r\n",
+                "b".repeat(64)
+            );
+            raw.write_all(req.as_bytes()).await.unwrap();
+            let mut hs = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut hs))
+                .await
+                .unwrap()
+                .unwrap();
+            let hs_str = String::from_utf8_lossy(&hs[..n]);
+            assert!(
+                hs_str.contains("100 Continue"),
+                "expected 100 Continue for 10 GiB upload, got: {hs_str}"
+            );
+            drop(raw);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let part_leftovers: Vec<_> = std::fs::read_dir(&recv_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+                .collect();
+            assert!(
+                part_leftovers.is_empty(),
+                "must clean up .part file after aborted large upload"
+            );
+        }
+
         server_task.abort();
         let _ = std::fs::remove_dir_all(&base_tmp);
     }

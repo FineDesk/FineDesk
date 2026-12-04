@@ -13,10 +13,31 @@ use crate::engines::pairing_bridge::{
     PAIRING_BRIDGE_PORT, PairingBridgeState, PasswordAuthKind,
 };
 
-/// Maximum allowed single file or folder transfer size (4 GiB) to prevent disk exhaustion attacks.
-pub const MAX_FILE_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_FOLDER_FILES: u32 = 20_000;
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// Unlimited P2P file/folder transfer size (bounded only by available disk space);
+/// uses constant O(1) 256 KiB streaming buffers + ZIP64 for folders.
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const RECEIVER_IDLE_READ_TIMEOUT_SECS: u64 = 120;
+
+/// Compute generous post-upload response/unpack timeout scaled to payload size so multi-GB
+/// or multi-hundred-GB folders never falsely time out while the receiver flushes or unpacks.
+fn post_upload_response_timeout_secs(total_bytes: u64, is_folder: bool) -> u64 {
+    if is_folder {
+        // Assume conservative 10 MiB/s worst-case disk unpack speed + 5 min base margin
+        let extra = total_bytes / (10 * 1024 * 1024);
+        300u64.saturating_add(extra)
+    } else {
+        // Assume conservative 50 MiB/s flush / antivirus scan speed + 60s base margin
+        let extra = total_bytes / (50 * 1024 * 1024);
+        60u64.saturating_add(extra)
+    }
+}
+
+/// Validate the incoming `Content-Length` header for streaming upload (no artificial size cap).
+fn parse_upload_content_length(headers: &HashMap<String, String>) -> Option<u64> {
+    headers
+        .get("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncomingFileReceived {
@@ -196,10 +217,21 @@ pub fn allocate_unique_dest_path(dir: &Path, clean_name: &str) -> PathBuf {
     dir.join(format!("{stamp}_{clean_name}"))
 }
 
-/// Pack a local folder into a zero-compression (`Stored`) temporary ZIP under `D:\FineDesk-Received\.staging\`
+/// Pack a local folder into a zero-compression (`Stored`, ZIP64) temporary ZIP under `D:\FineDesk-Received\.staging\`
 /// (falling back to OS temp dir) so LAN transfer runs at full disk/wire speed without CPU bottleneck.
 /// Symlinks/junctions are skipped safely to avoid escaping the selected folder or infinite recursion.
 pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u64, u32), String> {
+    pack_folder_to_temp_zip_with_progress(folder_path, |_, _| {})
+}
+
+/// Pack a local folder into a zero-compression (`Stored`, ZIP64) temporary ZIP with periodic progress callbacks.
+pub fn pack_folder_to_temp_zip_with_progress<F>(
+    folder_path: &Path,
+    mut on_packed: F,
+) -> Result<(PathBuf, String, u64, u32), String>
+where
+    F: FnMut(u64, f64),
+{
     if !folder_path.is_dir() {
         return Err("所选路径不是有效文件夹".into());
     }
@@ -234,6 +266,9 @@ pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u
     let mut stack: Vec<(PathBuf, String)> = vec![(folder_path.to_path_buf(), String::new())];
     let mut total_bytes: u64 = 0;
     let mut file_count: u32 = 0;
+    let mut copy_buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let start = Instant::now();
+    let mut last_emit = Instant::now();
 
     let res: Result<(), String> = (|| {
         while let Some((cur_dir, rel_prefix)) = stack.pop() {
@@ -263,26 +298,28 @@ pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u
                 if ft.is_dir() {
                     stack.push((entry.path(), rel_path));
                 } else if ft.is_file() {
-                    file_count += 1;
-                    if file_count > MAX_FOLDER_FILES {
-                        return Err(format!(
-                            "文件夹内文件数量超过安全上限（{MAX_FOLDER_FILES} 个），建议先分批或打包发送"
-                        ));
-                    }
-                    let meta = entry
-                        .metadata()
-                        .map_err(|e| format!("读取子文件信息失败: {e}"))?;
-                    total_bytes = total_bytes.saturating_add(meta.len());
-                    if total_bytes > MAX_FILE_TRANSFER_BYTES {
-                        return Err("文件夹总大小超过 4 GB 传输上限".into());
-                    }
+                    file_count = file_count.saturating_add(1);
 
                     zip.start_file(&rel_path, opts)
                         .map_err(|e| format!("写入打包条目失败 ({rel_path}): {e}"))?;
                     let mut src = std::fs::File::open(entry.path())
                         .map_err(|e| format!("打开子文件失败 ({rel_path}): {e}"))?;
-                    std::io::copy(&mut src, &mut zip)
-                        .map_err(|e| format!("打包子文件数据失败 ({rel_path}): {e}"))?;
+                    loop {
+                        let n = std::io::Read::read(&mut src, &mut copy_buf)
+                            .map_err(|e| format!("读取子文件数据失败 ({rel_path}): {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        std::io::Write::write_all(&mut zip, &copy_buf[..n])
+                            .map_err(|e| format!("打包子文件数据失败 ({rel_path}): {e}"))?;
+                        total_bytes = total_bytes.saturating_add(n as u64);
+                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                            let secs = start.elapsed().as_secs_f64().max(0.001);
+                            let mbps = (total_bytes as f64 / (1024.0 * 1024.0)) / secs;
+                            on_packed(total_bytes, (mbps * 10.0).round() / 10.0);
+                            last_emit = Instant::now();
+                        }
+                    }
                 }
             }
 
@@ -292,6 +329,9 @@ pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u
             }
         }
         zip.finish().map_err(|e| format!("封装文件夹数据失败: {e}"))?;
+        let secs = start.elapsed().as_secs_f64().max(0.001);
+        let mbps = (total_bytes as f64 / (1024.0 * 1024.0)) / secs;
+        on_packed(total_bytes, (mbps * 10.0).round() / 10.0);
         Ok(())
     })();
 
@@ -303,7 +343,7 @@ pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u
     Ok((temp_zip, folder_name, total_bytes, file_count))
 }
 
-/// Safely extract a received folder ZIP archive into `dest_dir`, blocking Zip-Slip path traversal,
+/// Safely extract a received folder ZIP/ZIP64 archive into `dest_dir`, blocking Zip-Slip path traversal,
 /// drive prefixes, absolute paths, and Windows reserved filenames.
 pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32, String> {
     let file =
@@ -311,14 +351,9 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("文件夹数据包格式校验失败: {e}"))?;
 
-    if archive.len() > (MAX_FOLDER_FILES as usize) * 2 {
-        return Err("文件夹包含条目过多，已拦截".into());
-    }
-
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
 
     let mut extracted_files: u32 = 0;
-    let mut total_unpacked: u64 = 0;
 
     let res: Result<(), String> = (|| {
         for i in 0..archive.len() {
@@ -347,10 +382,6 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
                 std::fs::create_dir_all(&out_path)
                     .map_err(|e| format!("创建子目录失败: {e}"))?;
             } else {
-                total_unpacked = total_unpacked.saturating_add(entry.size());
-                if total_unpacked > MAX_FILE_TRANSFER_BYTES {
-                    return Err("解压后文件夹体积超出 4 GB 安全上限，已中止".into());
-                }
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("创建父级目录失败: {e}"))?;
@@ -359,7 +390,7 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
                     .map_err(|e| format!("写入子文件失败: {e}"))?;
                 std::io::copy(&mut entry, &mut out_file)
                     .map_err(|e| format!("还原文件数据失败: {e}"))?;
-                extracted_files += 1;
+                extracted_files = extracted_files.saturating_add(1);
             }
         }
         Ok(())
@@ -373,7 +404,7 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
     Ok(extracted_files)
 }
 
-/// Inspect a local file or folder recursively (bounded by safety limit) for UI preview before transfer.
+/// Inspect a local file or folder recursively for UI preview before transfer (unlimited).
 pub fn summarize_local_transfer_item(path: &Path) -> Result<(String, u64, bool, u32), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("无法读取路径信息: {e}"))?;
     let name = path
@@ -407,9 +438,6 @@ pub fn summarize_local_transfer_item(path: &Path) -> Result<(String, u64, bool, 
                 file_count = file_count.saturating_add(1);
                 if let Ok(m) = entry.metadata() {
                     total_bytes = total_bytes.saturating_add(m.len());
-                }
-                if file_count >= MAX_FOLDER_FILES {
-                    break;
                 }
             }
         }
@@ -487,21 +515,9 @@ pub async fn handle_streaming_file_upload<G>(
     }
     state.clear_auth_failure(peer.ip());
 
-    // 2. Validate Content-Length, filename, and expected SHA256 header
-    let content_len: u64 = match headers
-        .get("content-length")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-    {
-        Some(n) if n <= MAX_FILE_TRANSFER_BYTES => n,
-        Some(_) => {
-            write_json_response(
-                &mut stream,
-                "413 Payload Too Large",
-                &err_resp("error", "单个文件超过 4 GB 安全上限".into()),
-            )
-            .await;
-            return;
-        }
+    // 2. Validate Content-Length (unlimited size), filename, and expected SHA256 header
+    let content_len: u64 = match parse_upload_content_length(headers) {
+        Some(n) => n,
         None => {
             write_json_response(
                 &mut stream,
@@ -614,7 +630,7 @@ pub async fn handle_streaming_file_upload<G>(
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
 
-    let initial_take = leftover_body.len().min(content_len as usize);
+    let initial_take = (leftover_body.len() as u64).min(content_len) as usize;
     if initial_take > 0 {
         let slice = &leftover_body[..initial_take];
         hasher.update(slice);
@@ -634,10 +650,9 @@ pub async fn handle_streaming_file_upload<G>(
 
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_SIZE];
     while received < content_len {
-        let remaining = (content_len - received) as usize;
-        let to_read = remaining.min(chunk_buf.len());
+        let to_read = (content_len - received).min(chunk_buf.len() as u64) as usize;
         let read_res = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(RECEIVER_IDLE_READ_TIMEOUT_SECS),
             stream.read(&mut chunk_buf[..to_read]),
         )
         .await;
@@ -672,7 +687,7 @@ pub async fn handle_streaming_file_upload<G>(
                 write_json_response(
                     &mut stream,
                     "408 Request Timeout",
-                    &err_resp("error", "接收文件超时（30 秒无数据）".into()),
+                    &err_resp("error", format!("接收文件超时（{RECEIVER_IDLE_READ_TIMEOUT_SECS} 秒无数据）")),
                 )
                 .await;
                 return;
@@ -814,7 +829,7 @@ pub async fn send_file_to_peer<F>(
     on_progress: F,
 ) -> Result<FileUploadResponse, String>
 where
-    F: Fn(FileTransferProgress) + Send + Sync,
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
 {
     send_file_to_peer_on_port(
         host_ip,
@@ -836,8 +851,9 @@ pub async fn send_file_to_peer_on_port<F>(
     on_progress: F,
 ) -> Result<FileUploadResponse, String>
 where
-    F: Fn(FileTransferProgress) + Send + Sync,
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
 {
+    let on_progress = std::sync::Arc::new(on_progress);
     let meta = tokio::fs::metadata(local_path)
         .await
         .map_err(|e| format!("无法读取待发送路径: {e}"))?;
@@ -850,17 +866,28 @@ where
             .unwrap_or("文件夹")
             .to_string();
         on_progress(FileTransferProgress {
-            file_name: dir_label,
+            file_name: dir_label.clone(),
             sent_bytes: 0,
             total_bytes: 0,
             speed_mbps: 0.0,
             stage: "packing".into(),
         });
         let path_owned = local_path.to_path_buf();
-        let (zip_path, folder_name, _raw_bytes, _count) =
-            tokio::task::spawn_blocking(move || pack_folder_to_temp_zip(&path_owned))
-                .await
-                .map_err(|e| format!("打包文件夹任务异常: {e}"))??;
+        let prog_pack = std::sync::Arc::clone(&on_progress);
+        let dir_label_pack = dir_label;
+        let (zip_path, folder_name, _raw_bytes, _count) = tokio::task::spawn_blocking(move || {
+            pack_folder_to_temp_zip_with_progress(&path_owned, |packed_bytes, speed_mbps| {
+                prog_pack(FileTransferProgress {
+                    file_name: dir_label_pack.clone(),
+                    sent_bytes: packed_bytes,
+                    total_bytes: 0,
+                    speed_mbps,
+                    stage: "packing".into(),
+                });
+            })
+        })
+        .await
+        .map_err(|e| format!("打包文件夹任务异常: {e}"))??;
         temp_archive_to_cleanup = Some(zip_path.clone());
         (zip_path, folder_name, true)
     } else if meta.is_file() {
@@ -882,7 +909,7 @@ where
         &display_name,
         is_folder,
         sender_name,
-        on_progress,
+        &*on_progress,
     )
     .await;
 
@@ -902,7 +929,7 @@ async fn send_prepared_payload_on_port<F>(
     file_name: &str,
     is_folder: bool,
     sender_name: &str,
-    on_progress: F,
+    on_progress: &F,
 ) -> Result<FileUploadResponse, String>
 where
     F: Fn(FileTransferProgress) + Send + Sync,
@@ -911,12 +938,9 @@ where
         .await
         .map_err(|e| format!("无法读取待发送文件: {e}"))?;
     let total_bytes = meta.len();
-    if total_bytes > MAX_FILE_TRANSFER_BYTES {
-        return Err("待传输内容超过 4 GB 安全上限".into());
-    }
     let file_name = file_name.to_string();
 
-    // Pass 1: Compute SHA256 incrementally
+    // Pass 1: Compute SHA256 incrementally with live progress callbacks for multi-GB files
     on_progress(FileTransferProgress {
         file_name: file_name.clone(),
         sent_bytes: 0,
@@ -930,6 +954,9 @@ where
         .map_err(|e| format!("打开文件计算校验码失败: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    let hash_start = Instant::now();
+    let mut hash_last_emit = Instant::now();
+    let mut hashed_bytes: u64 = 0;
     loop {
         let n = hash_file
             .read(&mut buf)
@@ -939,6 +966,19 @@ where
             break;
         }
         hasher.update(&buf[..n]);
+        hashed_bytes += n as u64;
+        if hash_last_emit.elapsed() >= Duration::from_millis(120) || hashed_bytes == total_bytes {
+            let secs = hash_start.elapsed().as_secs_f64().max(0.001);
+            let mbps = (hashed_bytes as f64 / (1024.0 * 1024.0)) / secs;
+            on_progress(FileTransferProgress {
+                file_name: file_name.clone(),
+                sent_bytes: hashed_bytes,
+                total_bytes,
+                speed_mbps: (mbps * 10.0).round() / 10.0,
+                stage: "hashing".into(),
+            });
+            hash_last_emit = Instant::now();
+        }
     }
     drop(hash_file);
     let sha256_hex = hex::encode(hasher.finalize());
@@ -1084,10 +1124,10 @@ where
         });
     }
 
-    // Read HTTP response (max 64 KB; allow extra time when receiver unpacks a large folder)
+    // Read HTTP response (max 64 KB; timeout scales dynamically for large files/folders)
     let mut resp_bytes = Vec::new();
     let mut resp_chunk = [0u8; 4096];
-    let resp_timeout_secs = if is_folder { 120 } else { 20 };
+    let resp_timeout_secs = post_upload_response_timeout_secs(total_bytes, is_folder);
     let read_all = tokio::time::timeout(Duration::from_secs(resp_timeout_secs), async {
         loop {
             match stream.read(&mut resp_chunk).await {
@@ -1188,5 +1228,64 @@ mod tests {
         assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "report (2).pdf");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn allows_multi_gigabyte_and_terabyte_content_length_without_cap() {
+        let mut headers = HashMap::new();
+        let ten_gb: u64 = 10 * 1024 * 1024 * 1024;
+        headers.insert("content-length".to_string(), ten_gb.to_string());
+        assert_eq!(parse_upload_content_length(&headers), Some(ten_gb));
+
+        let two_tb: u64 = 2 * 1024 * 1024 * 1024 * 1024;
+        headers.insert("content-length".to_string(), two_tb.to_string());
+        assert_eq!(parse_upload_content_length(&headers), Some(two_tb));
+
+        headers.insert("content-length".to_string(), "not-a-number".to_string());
+        assert_eq!(parse_upload_content_length(&headers), None);
+    }
+
+    #[test]
+    fn response_timeout_scales_for_large_files_and_folders() {
+        let ten_gb: u64 = 10 * 1024 * 1024 * 1024;
+        assert!(post_upload_response_timeout_secs(1024, false) >= 60);
+        assert!(post_upload_response_timeout_secs(1024, true) >= 300);
+        assert!(post_upload_response_timeout_secs(ten_gb, true) >= 1200);
+        assert!(post_upload_response_timeout_secs(ten_gb, false) >= 250);
+    }
+
+    #[test]
+    fn folder_pack_and_extract_roundtrip_with_zip64_options() {
+        let base = std::env::temp_dir().join(format!("finedesk_zip64_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("demo_dir");
+        std::fs::create_dir_all(src.join("nested").join("empty_sub")).unwrap();
+        std::fs::write(src.join("a.bin"), vec![0x5Au8; 300 * 1024]).unwrap();
+        std::fs::write(src.join("nested").join("b.txt"), "无限传输测试").unwrap();
+
+        let mut progress_seen = false;
+        let (zip_path, folder_name, total_bytes, count) =
+            pack_folder_to_temp_zip_with_progress(&src, |packed, _| {
+                if packed > 0 {
+                    progress_seen = true;
+                }
+            })
+            .unwrap();
+        assert_eq!(folder_name, "demo_dir");
+        assert_eq!(count, 2);
+        assert!(total_bytes > 300 * 1024);
+        assert!(progress_seen);
+
+        let dst = base.join("out_dir");
+        let extracted = extract_folder_zip_safely(&zip_path, &dst).unwrap();
+        assert_eq!(extracted, 2);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("nested").join("b.txt")).unwrap(),
+            "无限传输测试"
+        );
+        assert!(dst.join("nested").join("empty_sub").is_dir());
+
+        let _ = std::fs::remove_file(&zip_path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
