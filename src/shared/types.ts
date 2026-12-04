@@ -347,6 +347,36 @@ export interface HostIncomingSessionStatus {
   can_disconnect: boolean;
 }
 
+export interface TempInviteView {
+  invite_id: string;
+  temp_password: string;
+  invite_code: string;
+  share_text: string;
+  candidate_ips: string[];
+  created_at_unix: number;
+  expires_at_unix: number;
+  auto_revoke_on_disconnect: boolean;
+  status: "waiting" | "paired" | "active" | string;
+  guest_name: string | null;
+  guest_ip: string | null;
+  includes_tailscale_auth_key: boolean;
+}
+
+export interface ParsedInvitePreview {
+  invite_id: string;
+  host_name: string;
+  candidate_ips: string[];
+  best_ip: string | null;
+  best_connection_kind: "lan_direct" | "tailscale" | string | null;
+  expires_at_unix: number;
+  is_expired: boolean;
+  host_max_refresh_hz: number;
+  has_tailscale_auth_key: boolean;
+  tailscale_installed: boolean;
+  tailscale_running: boolean;
+  needs_tailscale_join: boolean;
+}
+
 export interface ActiveOverlaySession {
   host_name: string;
   host_ip: string;

@@ -10,14 +10,16 @@ use finedesk_core::engines::installer::{
     inspect_moonlight_runtime, load_moonlight_component,
 };
 use finedesk_core::engines::moonlight::{
-    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_config, is_host_paired_in_ini,
+    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_config,
+    is_host_paired_in_ini, remove_host_from_moonlight_ini,
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
-    PairRequestPayload, poll_remote_pair_status, probe_remote_bridge, send_remote_pair_request,
-    send_remote_session_close,
+    PairRequestPayload, decode_temp_invite_code, is_rfc1918_lan_v4, poll_remote_pair_status,
+    probe_remote_bridge, send_remote_invite_redeem, send_remote_pair_request,
+    send_remote_session_close, unix_now_secs,
 };
-use finedesk_core::engines::tailscale::ping_tailscale_peer;
+use finedesk_core::engines::tailscale::{ping_tailscale_peer, query_local_tailscale};
 use finedesk_core::model::{DeviceCard, StreamLaunchConfig};
 use finedesk_core::platform::{self, StreamHotkey};
 
@@ -36,6 +38,22 @@ pub struct StreamStateEvent {
 pub struct PairLaunchInfo {
     pub host: String,
     pub pin: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsedInvitePreview {
+    pub invite_id: String,
+    pub host_name: String,
+    pub candidate_ips: Vec<String>,
+    pub best_ip: Option<String>,
+    pub best_connection_kind: Option<String>, // "lan_direct" | "tailscale"
+    pub expires_at_unix: u64,
+    pub is_expired: bool,
+    pub host_max_refresh_hz: u32,
+    pub has_tailscale_auth_key: bool,
+    pub tailscale_installed: bool,
+    pub tailscale_running: bool,
+    pub needs_tailscale_join: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,6 +338,15 @@ pub async fn start_managed_stream(
     app: &AppHandle,
     card: DeviceCard,
 ) -> Result<StreamLaunchConfig, String> {
+    start_managed_stream_with_options(app, card, None, false).await
+}
+
+pub async fn start_managed_stream_with_options(
+    app: &AppHandle,
+    card: DeviceCard,
+    ephemeral_close_password: Option<String>,
+    cleanup_ini_on_exit: bool,
+) -> Result<StreamLaunchConfig, String> {
     let runtime_dir = default_moonlight_runtime_dir();
     let rt_status = inspect_moonlight_runtime(&runtime_dir);
     if !rt_status.ready {
@@ -415,6 +442,8 @@ pub async fn start_managed_stream(
             pid,
             host_name: card.name.clone(),
             host_ip: cfg.host.clone(),
+            ephemeral_close_password: ephemeral_close_password.clone(),
+            cleanup_ini_on_exit,
         });
     }
 
@@ -431,6 +460,8 @@ pub async fn start_managed_stream(
     // Spawn lifecycle monitor: exits overlay when Moonlight exits + refreshes live P2P RTT
     let app_handle = app.clone();
     let host_ip = cfg.host.clone();
+    let exit_ephemeral_pwd = ephemeral_close_password;
+    let exit_cleanup_ini = cleanup_ini_on_exit;
     tauri::async_runtime::spawn(async move {
         let mut tick_count: u32 = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(500));
@@ -464,8 +495,16 @@ pub async fn start_managed_stream(
 
             if !still_running {
                 let ip_to_close = host_ip.clone();
+                let pwd_override = exit_ephemeral_pwd.clone();
+                let do_clean_ini = exit_cleanup_ini;
                 tauri::async_runtime::spawn(async move {
-                    notify_host_session_close_if_saved(&ip_to_close).await;
+                    notify_host_session_close(&ip_to_close, pwd_override.as_deref()).await;
+                    if do_clean_ini {
+                        let _ = remove_host_from_moonlight_ini(
+                            &default_moonlight_runtime_dir(),
+                            &ip_to_close,
+                        );
+                    }
                 });
                 let _ = destroy_overlay_window(&app_handle);
                 let _ = app_handle.emit(
@@ -520,7 +559,11 @@ pub async fn start_managed_stream(
 
 /// Best-effort headless notification to the remote FineDesk host (`:47995/v1/session-close`)
 /// so Sunshine closes its paused `Desktop` app immediately without popping up Moonlight's Qt GUI.
-async fn notify_host_session_close_if_saved(host_ip: &str) {
+async fn notify_host_session_close(host_ip: &str, ephemeral_password: Option<&str>) {
+    if let Some(pwd) = ephemeral_password.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = send_remote_session_close(host_ip, pwd).await;
+        return;
+    }
     if let Some(pwd) = crate::state::load_peer_access_password(host_ip) {
         let _ = send_remote_session_close(host_ip, &pwd).await;
     }
@@ -529,16 +572,23 @@ async fn notify_host_session_close_if_saved(host_ip: &str) {
 /// Gracefully terminate the active Moonlight stream and immediately notify the remote FineDesk host
 /// to close its paused Desktop app so the Host never stays stuck in "后台挂起".
 pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
-    let target_info: Option<(u32, String)> = {
+    let target_info: Option<(u32, String, Option<String>, bool)> = {
         let state = app.state::<AppState>();
         let guard = state
             .managed_stream
             .lock()
             .map_err(|_| "状态锁异常".to_string())?;
-        guard.as_ref().map(|p| (p.pid, p.host_ip.clone()))
+        guard.as_ref().map(|p| {
+            (
+                p.pid,
+                p.host_ip.clone(),
+                p.ephemeral_close_password.clone(),
+                p.cleanup_ini_on_exit,
+            )
+        })
     };
 
-    if let Some((pid, host_ip)) = target_info {
+    if let Some((pid, host_ip, ephemeral_pwd, cleanup_ini)) = target_info {
         let _ = tokio::task::spawn_blocking(move || {
             platform::send_stream_hotkey_to_pid(Some(pid), StreamHotkey::QuitStream)
         })
@@ -563,8 +613,11 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
             }
         }
 
-        // Notify host headlessly over port 47995 to close Sunshine Desktop app right away
-        notify_host_session_close_if_saved(&host_ip).await;
+        // Notify host headlessly over port 47995 to close Sunshine Desktop app (and auto-revoke temp invite)
+        notify_host_session_close(&host_ip, ephemeral_pwd.as_deref()).await;
+        if cleanup_ini {
+            let _ = remove_host_from_moonlight_ini(&default_moonlight_runtime_dir(), &host_ip);
+        }
     }
 
     let _ = destroy_overlay_window(app);
@@ -577,6 +630,222 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
         },
     );
     Ok(())
+}
+
+fn classify_ip_kind(ip: &str) -> String {
+    if let Ok(v4) = ip.trim().parse::<std::net::Ipv4Addr>() {
+        if v4.is_loopback() || is_rfc1918_lan_v4(v4) {
+            return "lan_direct".to_string();
+        }
+    }
+    "tailscale".to_string()
+}
+
+async fn pick_best_reachable_candidate_ip(candidate_ips: &[String]) -> Option<(String, String)> {
+    let mut handles = Vec::new();
+    for ip in candidate_ips {
+        let trimmed = ip.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        handles.push(tokio::spawn(async move {
+            let reachable = probe_remote_bridge(&trimmed).await.is_some();
+            (trimmed, reachable)
+        }));
+    }
+
+    let mut reachable_ips = Vec::new();
+    for h in handles {
+        if let Ok((ip, true)) = h.await {
+            reachable_ips.push(ip);
+        }
+    }
+
+    // Prefer LAN direct IP when both LAN and Tailscale are reachable for lowest latency
+    if let Some(lan) = reachable_ips
+        .iter()
+        .find(|ip| classify_ip_kind(ip) == "lan_direct")
+    {
+        return Some((lan.clone(), "lan_direct".to_string()));
+    }
+    reachable_ips
+        .into_iter()
+        .next()
+        .map(|ip| {
+            let kind = classify_ip_kind(&ip);
+            (ip, kind)
+        })
+}
+
+/// Decode a pasted `FD-INVITE:...` temporary invite token and concurrently probe all candidate IPs.
+pub async fn parse_and_probe_invite(raw_text: &str) -> Result<ParsedInvitePreview, String> {
+    let payload = decode_temp_invite_code(raw_text)?;
+    let now = unix_now_secs();
+    let is_expired = payload.expires_at_unix > 0 && now >= payload.expires_at_unix;
+
+    let (best, ts_status) = tokio::join!(
+        pick_best_reachable_candidate_ip(&payload.candidate_ips),
+        tokio::task::spawn_blocking(query_local_tailscale),
+    );
+    let ts = ts_status.unwrap_or_else(|_| finedesk_core::model::TailscaleStatus {
+        installed: false,
+        backend_state: "Unknown".into(),
+        self_ipv4: None,
+        self_hostname: None,
+        key_expiry: None,
+        peers: vec![],
+    });
+    let ts_running = ts.installed && ts.backend_state == "Running";
+    let has_tailscale_ip = payload
+        .candidate_ips
+        .iter()
+        .any(|ip| classify_ip_kind(ip) == "tailscale");
+    let needs_tailscale_join = best.is_none() && has_tailscale_ip && !ts_running;
+
+    Ok(ParsedInvitePreview {
+        invite_id: payload.invite_id,
+        host_name: payload.host_name,
+        candidate_ips: payload.candidate_ips,
+        best_ip: best.as_ref().map(|(ip, _)| ip.clone()),
+        best_connection_kind: best.map(|(_, kind)| kind),
+        expires_at_unix: payload.expires_at_unix,
+        is_expired,
+        host_max_refresh_hz: payload.host_max_refresh_hz.clamp(60, 240),
+        has_tailscale_auth_key: payload
+            .tailscale_auth_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty()),
+        tailscale_installed: ts.installed,
+        tailscale_running: ts_running,
+        needs_tailscale_join,
+    })
+}
+
+/// One-click ToDesk-style temporary assistance connect flow:
+/// - Automatically picks fastest reachable IP from candidate list (LAN or Tailscale)
+/// - Never saves the temporary host to `devices.json` and NEVER persists the temp password to DPAPI
+/// - If already paired permanently -> verifies invite via `POST /v1/invite-redeem` without wiping permanent pairing
+/// - If freshly paired for this invite -> tags Moonlight cleanup so BOTH Host and Helper leave zero residue on disconnect!
+pub async fn connect_via_temp_invite_flow(
+    app: &AppHandle,
+    raw_text: &str,
+    prefer_windowed: bool,
+) -> Result<StreamLaunchConfig, String> {
+    let payload = decode_temp_invite_code(raw_text)?;
+    let now = unix_now_secs();
+    if payload.expires_at_unix > 0 && now >= payload.expires_at_unix {
+        return Err("该临时邀请码已过期，请让对方重新生成新的邀请码。".to_string());
+    }
+
+    let Some((best_ip, _kind)) = pick_best_reachable_candidate_ip(&payload.candidate_ips).await
+    else {
+        return Err(format!(
+            "当前无法连通对方电脑（尝试地址：{}）。若不在同一局域网，请先完成跨网安全组网后再试。",
+            payload.candidate_ips.join(" / ")
+        ));
+    };
+
+    let runtime_dir = ensure_moonlight_silently(app).await?;
+    let my_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "FineDesk-Helper".to_string());
+
+    let card = DeviceCard {
+        id: format!("temp-invite-{}", payload.invite_id),
+        name: format!("{}（临时协助）", payload.host_name),
+        tailscale_ip: best_ip.clone(),
+        app_name: "Desktop".into(),
+        host_max_refresh_hz: payload.host_max_refresh_hz.clamp(60, 240),
+        preferred_width: 1920,
+        preferred_height: 1080,
+        target_fps: payload.host_max_refresh_hz.clamp(60, 240),
+        bitrate_kbps: 60_000,
+        yuv444: true,
+        rdp_fallback_enabled: false,
+        prefer_windowed,
+    };
+
+    let already_paired = is_host_paired_in_ini(&runtime_dir, &best_ip);
+    if already_paired {
+        // Validate the temporary invite on Host first so expired/revoked codes are rejected immediately
+        send_remote_invite_redeem(&best_ip, &my_name, &payload.temp_password).await?;
+        return start_managed_stream_with_options(
+            app,
+            card,
+            Some(payload.temp_password),
+            false,
+        )
+        .await;
+    }
+
+    // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
+    let pin = generate_four_digit_pin();
+    let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
+    let mut pair_child = Command::new(&pair_spec.executable)
+        .current_dir(&pair_spec.working_dir)
+        .args(&pair_spec.args)
+        .spawn()
+        .map_err(|e| format!("启动 Moonlight 临时配对失败: {e}"))?;
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let bridge_res = send_remote_pair_request(
+        &best_ip,
+        &PairRequestPayload {
+            client_name: my_name,
+            pin,
+            access_password: Some(payload.temp_password.clone()),
+        },
+    )
+    .await;
+
+    match bridge_res {
+        Ok(resp) if resp.status == "approved" => {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            loop {
+                if is_host_paired_in_ini(&runtime_dir, &best_ip) {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    if pair_child.try_wait().ok().flatten().is_none() {
+                        let _ = pair_child.kill();
+                        let _ = pair_child.wait();
+                    }
+                    break;
+                }
+                match pair_child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() && !is_host_paired_in_ini(&runtime_dir, &best_ip) {
+                            return Err("临时配对已通过，但本地保存证书失败，请重试一次。".to_string());
+                        }
+                        break;
+                    }
+                    Ok(None) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            let _ = pair_child.kill();
+                            return Err("等待本地临时配对完成超时，请重试。".to_string());
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(e) => return Err(format!("检测临时配对进程失败: {e}")),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            start_managed_stream_with_options(
+                app,
+                card,
+                Some(payload.temp_password),
+                true,
+            )
+            .await
+        }
+        Ok(resp) => {
+            let _ = pair_child.kill();
+            Err(resp.message)
+        }
+        Err(err) => {
+            let _ = pair_child.kill();
+            Err(err)
+        }
+    }
 }
 
 fn check_exited(app: &AppHandle, pid: u32) -> bool {

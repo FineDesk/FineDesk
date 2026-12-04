@@ -14,11 +14,183 @@ use crate::engines::chat::{
 use crate::engines::file_transfer::{
     IncomingFileReceived, default_received_files_dir, handle_streaming_file_upload,
 };
-use crate::engines::sunshine_api::{approve_pending_pairing_by_pin, close_active_sunshine_app};
+use crate::engines::sunshine_api::{
+    approve_pending_pairing_by_pin, close_active_sunshine_app, fetch_paired_clients,
+    unpair_sunshine_client,
+};
 
 pub const PAIRING_BRIDGE_PORT: u16 = 47995;
+pub const TEMP_INVITE_PREFIX: &str = "FD-INVITE:";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+
+pub fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Zero-dependency RFC 4648 base64url encoder (no padding) for compact single-line invite codes.
+pub fn encode_base64url(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+/// Zero-dependency RFC 4648 base64url / standard base64 decoder.
+pub fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    if clean.len() % 4 == 1 {
+        return Err("邀请码编码长度无效".to_string());
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut i = 0;
+    while i < clean.len() {
+        let remain = clean.len() - i;
+        let v0 = val(clean[i]).ok_or_else(|| "邀请码包含非法字符".to_string())?;
+        let v1 = val(clean[i + 1]).ok_or_else(|| "邀请码包含非法字符".to_string())?;
+        if remain == 2 {
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            break;
+        }
+        let v2 = val(clean[i + 2]).ok_or_else(|| "邀请码包含非法字符".to_string())?;
+        if remain == 3 {
+            out.push(((v0 << 2) | (v1 >> 4)) as u8);
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            break;
+        }
+        let v3 = val(clean[i + 3]).ok_or_else(|| "邀请码包含非法字符".to_string())?;
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+        out.push((((v2 & 0x03) << 6) | v3) as u8);
+        i += 4;
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempInviteSession {
+    pub invite_id: String,
+    pub temp_password: String,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub auto_revoke_on_disconnect: bool,
+    /// "waiting" | "paired" | "active"
+    pub status: String,
+    pub guest_name: Option<String>,
+    pub guest_ip: Option<String>,
+    /// Sunshine client UUID captured right after temporary pairing so revoking or disconnecting
+    /// permanently unpairs ONLY this temporary guest without touching permanent devices.
+    pub guest_sunshine_uuid: Option<String>,
+    pub redeemed_via_pairing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempInviteCodePayload {
+    pub v: u8,
+    pub invite_id: String,
+    pub host_name: String,
+    pub candidate_ips: Vec<String>,
+    pub temp_password: String,
+    pub expires_at_unix: u64,
+    pub host_max_refresh_hz: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_auth_key: Option<String>,
+}
+
+pub fn encode_temp_invite_code(payload: &TempInviteCodePayload) -> Result<String, String> {
+    let json = serde_json::to_vec(payload).map_err(|e| format!("编码临时邀请码失败: {e}"))?;
+    Ok(format!("{TEMP_INVITE_PREFIX}{}", encode_base64url(&json)))
+}
+
+/// Decode a `FD-INVITE:<base64url>` token (even if embedded inside a pasted WeChat/QQ message)
+/// or a raw JSON `TempInviteCodePayload`.
+pub fn decode_temp_invite_code(raw: &str) -> Result<TempInviteCodePayload, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请先粘贴对方发来的临时邀请码".to_string());
+    }
+    if let Some(pos) = trimmed.find(TEMP_INVITE_PREFIX) {
+        let rest = &trimmed[pos + TEMP_INVITE_PREFIX.len()..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '=' || *c == '+' || *c == '/')
+            .collect();
+        let bytes = decode_base64url(&token)?;
+        let payload: TempInviteCodePayload = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("解析临时邀请码内容失败: {e}"))?;
+        validate_invite_payload(&payload)?;
+        return Ok(payload);
+    }
+    if trimmed.starts_with('{') {
+        let payload: TempInviteCodePayload =
+            serde_json::from_str(trimmed).map_err(|e| format!("解析邀请 JSON 失败: {e}"))?;
+        validate_invite_payload(&payload)?;
+        return Ok(payload);
+    }
+    Err("未识别到有效的 FineDesk 临时邀请码（应包含 FD-INVITE:...）".to_string())
+}
+
+fn validate_invite_payload(p: &TempInviteCodePayload) -> Result<(), String> {
+    if p.candidate_ips.is_empty() {
+        return Err("邀请码缺少可用的主机连接地址".to_string());
+    }
+    if p.temp_password.trim().is_empty() {
+        return Err("邀请码缺少临时密码".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub enum PasswordAuthKind {
+    Permanent,
+    TempInvite(TempInviteSession),
+    Invalid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRedeemPayload {
+    pub client_name: String,
+    pub temp_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRedeemResponse {
+    pub status: String, // "ok" | "rejected" | "error"
+    pub host_name: Option<String>,
+    pub message: String,
+}
 
 fn default_true() -> bool {
     true
@@ -125,6 +297,10 @@ pub struct BridgePingInfo {
     pub folder_transfer_supported: bool,
     #[serde(default)]
     pub chat_supported: bool,
+    #[serde(default)]
+    pub temp_invite_supported: bool,
+    #[serde(default)]
+    pub has_active_temp_invite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,12 +317,16 @@ pub struct PairRequestResponse {
     pub message: String,
 }
 
+type InviteListener = Arc<dyn Fn(Option<TempInviteSession>) + Send + Sync>;
+
 pub struct PairingBridgeState {
     pub config: Mutex<HostPairingConfig>,
     pub host_name: String,
     pub pending_requests: Mutex<HashMap<String, IncomingPairApproval>>,
     pub fail_tracker: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     pub receive_dir: Mutex<PathBuf>,
+    pub temp_invite: Mutex<Option<TempInviteSession>>,
+    invite_listener: Mutex<Option<InviteListener>>,
 }
 
 impl PairingBridgeState {
@@ -157,7 +337,201 @@ impl PairingBridgeState {
             pending_requests: Mutex::new(HashMap::new()),
             fail_tracker: Mutex::new(HashMap::new()),
             receive_dir: Mutex::new(default_received_files_dir()),
+            temp_invite: Mutex::new(None),
+            invite_listener: Mutex::new(None),
         }
+    }
+
+    pub fn set_invite_change_listener<F>(&self, cb: F)
+    where
+        F: Fn(Option<TempInviteSession>) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.invite_listener.lock() {
+            *g = Some(Arc::new(cb));
+        }
+    }
+
+    fn notify_invite_changed(&self, current: Option<TempInviteSession>) {
+        let cb = self.invite_listener.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f(current);
+        }
+    }
+
+    /// Create (or replace) a single-use ToDesk-style temporary invite session strictly isolated
+    /// from the host's permanent access password.
+    pub fn create_temp_invite(
+        &self,
+        ttl_minutes: u64,
+        auto_revoke_on_disconnect: bool,
+    ) -> TempInviteSession {
+        let ttl = ttl_minutes.clamp(5, 240);
+        let perm_pwd = self.get_config().access_password;
+        let mut temp_pwd = generate_six_digit_password();
+        for _ in 0..8 {
+            if temp_pwd != perm_pwd {
+                break;
+            }
+            temp_pwd = generate_six_digit_password();
+        }
+        let now = unix_now_secs();
+        let invite_id = crate::platform::random_secret_alphanumeric(8).to_ascii_lowercase();
+        let session = TempInviteSession {
+            invite_id,
+            temp_password: temp_pwd,
+            created_at_unix: now,
+            expires_at_unix: now.saturating_add(ttl * 60),
+            auto_revoke_on_disconnect,
+            status: "waiting".into(),
+            guest_name: None,
+            guest_ip: None,
+            guest_sunshine_uuid: None,
+            redeemed_via_pairing: false,
+        };
+        if let Ok(mut g) = self.temp_invite.lock() {
+            *g = Some(session.clone());
+        }
+        self.notify_invite_changed(Some(session.clone()));
+        session
+    }
+
+    /// Return current active temporary invite (auto-purging expired waiting invites).
+    pub fn get_temp_invite(&self) -> Option<TempInviteSession> {
+        let now = unix_now_secs();
+        let mut expired = false;
+        let current = {
+            let Ok(mut g) = self.temp_invite.lock() else {
+                return None;
+            };
+            if let Some(inv) = g.as_ref() {
+                if inv.status == "waiting" && now >= inv.expires_at_unix {
+                    *g = None;
+                    expired = true;
+                    None
+                } else {
+                    Some(inv.clone())
+                }
+            } else {
+                None
+            }
+        };
+        if expired {
+            self.notify_invite_changed(None);
+        }
+        current
+    }
+
+    /// Authenticate a caller-supplied password against BOTH permanent host password AND active
+    /// non-expired temporary invite (enforcing single-guest IP binding once claimed).
+    pub fn authenticate_password(&self, candidate: &str, peer_ip: IpAddr) -> PasswordAuthKind {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return PasswordAuthKind::Invalid;
+        }
+        let cfg = self.get_config();
+        if !cfg.access_password.trim().is_empty() && trimmed == cfg.access_password.trim() {
+            return PasswordAuthKind::Permanent;
+        }
+        if let Some(inv) = self.get_temp_invite() {
+            if trimmed == inv.temp_password.trim() {
+                let peer_s = peer_ip.to_string();
+                let ip_allowed = match inv.guest_ip.as_deref() {
+                    None => true,
+                    Some(claimed) => claimed == peer_s,
+                };
+                if ip_allowed {
+                    return PasswordAuthKind::TempInvite(inv);
+                }
+            }
+        }
+        PasswordAuthKind::Invalid
+    }
+
+    pub fn mark_temp_invite_claimed(
+        &self,
+        guest_name: String,
+        guest_ip: String,
+        sunshine_uuid: Option<String>,
+        via_pairing: bool,
+        new_status: &str,
+    ) -> Option<TempInviteSession> {
+        let updated = {
+            let Ok(mut g) = self.temp_invite.lock() else {
+                return None;
+            };
+            let inv = g.as_mut()?;
+            inv.status = new_status.to_string();
+            if !guest_name.trim().is_empty() {
+                inv.guest_name = Some(guest_name);
+            }
+            inv.guest_ip = Some(guest_ip);
+            if sunshine_uuid.is_some() {
+                inv.guest_sunshine_uuid = sunshine_uuid;
+            }
+            if via_pairing {
+                inv.redeemed_via_pairing = true;
+            }
+            Some(inv.clone())
+        };
+        if updated.is_some() {
+            self.notify_invite_changed(updated.clone());
+        }
+        updated
+    }
+
+    pub fn promote_temp_invite_active(&self) -> Option<TempInviteSession> {
+        let updated = {
+            let Ok(mut g) = self.temp_invite.lock() else {
+                return None;
+            };
+            let inv = g.as_mut()?;
+            if inv.status == "paired" {
+                inv.status = "active".into();
+                Some(inv.clone())
+            } else {
+                None
+            }
+        };
+        if updated.is_some() {
+            self.notify_invite_changed(updated.clone());
+        }
+        updated
+    }
+
+    /// Immediately revoke the active temporary invite, close any active guest remote session,
+    /// and permanently unpair the temporary guest's Sunshine client certificate UUID (if paired
+    /// via this invite) so zero residual access remains.
+    pub async fn revoke_temp_invite_async(
+        &self,
+        close_session_if_active: bool,
+    ) -> Result<Option<TempInviteSession>, String> {
+        let taken = {
+            let Ok(mut g) = self.temp_invite.lock() else {
+                return Ok(None);
+            };
+            g.take()
+        };
+        let Some(inv) = taken else {
+            return Ok(None);
+        };
+        self.notify_invite_changed(None);
+
+        let cfg = self.get_config();
+        if let (Some(u), Some(p)) = (cfg.sunshine_username, cfg.sunshine_password) {
+            if !u.trim().is_empty() && !p.is_empty() {
+                if close_session_if_active && inv.status != "waiting" {
+                    let _ = close_active_sunshine_app(&u, &p).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if let Some(ref uuid) = inv.guest_sunshine_uuid {
+                    if unpair_sunshine_client(&u, &p, uuid).await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = unpair_sunshine_client(&u, &p, uuid).await;
+                    }
+                }
+            }
+        }
+        Ok(Some(inv))
     }
 
     pub fn with_receive_dir(mut self, dir: PathBuf) -> Self {
@@ -426,6 +800,7 @@ where
     let (status_line, resp_json) = match (method.as_str(), path_and_query.as_str()) {
         ("GET", "/v1/ping") => {
             let cfg = state.get_config();
+            let has_invite = state.get_temp_invite().is_some();
             let info = BridgePingInfo {
                 online: true,
                 host_name: state.host_name.clone(),
@@ -435,9 +810,12 @@ where
                 file_transfer_supported: true,
                 folder_transfer_supported: true,
                 chat_supported: true,
+                temp_invite_supported: true,
+                has_active_temp_invite: has_invite,
             };
             ("200 OK", serde_json::to_string(&info).unwrap_or_default())
         }
+        ("POST", "/v1/invite-redeem") => handle_invite_redeem_request(body, peer.ip(), &state),
         ("POST", "/v1/session-close") => handle_session_close_request(body, peer.ip(), &state).await,
         ("POST", "/v1/chat-message") => {
             handle_chat_message_request(body, peer.ip(), &state, on_chat_received.as_ref())
@@ -522,7 +900,7 @@ where
         );
     }
 
-    // Mode 1: Password-authenticated automatic approval (ToDesk style, unattended)
+    // Mode 1: Password-authenticated automatic approval (permanent password OR ephemeral temp invite)
     if let Some(pwd) = payload
         .access_password
         .as_deref()
@@ -541,41 +919,96 @@ where
             );
         }
 
-        if !cfg.allow_password_pairing || pwd != cfg.access_password.trim() {
-            state.record_auth_failure(peer_ip);
-            return (
-                "403 Forbidden",
-                serde_json::to_string(&PairRequestResponse {
-                    status: "rejected".into(),
-                    request_id: None,
-                    message: "连接密码不正确，请核对对方 FineDesk 底部显示的连接密码".into(),
-                })
-                .unwrap_or_default(),
-            );
-        }
+        let auth = state.authenticate_password(pwd, peer_ip);
+        let temp_invite_opt = match auth {
+            PasswordAuthKind::Permanent if cfg.allow_password_pairing => None,
+            PasswordAuthKind::TempInvite(inv) => Some(inv),
+            _ => {
+                state.record_auth_failure(peer_ip);
+                return (
+                    "403 Forbidden",
+                    serde_json::to_string(&PairRequestResponse {
+                        status: "rejected".into(),
+                        request_id: None,
+                        message: "连接密码或临时邀请码不正确（或邀请已失效）".into(),
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+        };
 
         state.clear_auth_failure(peer_ip);
         let u = cfg.sunshine_username.unwrap_or_default();
         let p = cfg.sunshine_password.unwrap_or_default();
+
+        let effective_client_name = if let Some(ref inv) = temp_invite_opt {
+            let short_id: String = inv.invite_id.chars().take(6).collect();
+            let base = if payload.client_name.trim().is_empty() {
+                "Helper"
+            } else {
+                payload.client_name.trim()
+            };
+            format!("FD-Temp-{short_id}-{base}")
+        } else {
+            payload.client_name.clone()
+        };
+
         return match approve_pending_pairing_by_pin(
             &u,
             &p,
             &payload.pin,
-            &payload.client_name,
+            &effective_client_name,
             Some(&peer_ip.to_string()),
             10,
         )
         .await
         {
-            Ok(()) => (
-                "200 OK",
-                serde_json::to_string(&PairRequestResponse {
-                    status: "approved".into(),
-                    request_id: None,
-                    message: "密码校验通过，已完成自动配对".into(),
-                })
-                .unwrap_or_default(),
-            ),
+            Ok(()) => {
+                if let Some(inv) = temp_invite_opt {
+                    let short_id: String = inv.invite_id.chars().take(6).collect();
+                    let tag_prefix = format!("FD-Temp-{short_id}-");
+                    let captured_uuid = fetch_paired_clients(&u, &p)
+                        .await
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .rev()
+                                .find(|c| c.name == effective_client_name || c.name.starts_with(&tag_prefix))
+                                .map(|c| c.uuid)
+                        });
+                    let display_guest = if payload.client_name.trim().is_empty() {
+                        peer_ip.to_string()
+                    } else {
+                        payload.client_name.trim().to_string()
+                    };
+                    state.mark_temp_invite_claimed(
+                        display_guest,
+                        peer_ip.to_string(),
+                        captured_uuid,
+                        true,
+                        "paired",
+                    );
+                    (
+                        "200 OK",
+                        serde_json::to_string(&PairRequestResponse {
+                            status: "approved".into(),
+                            request_id: None,
+                            message: "临时邀请校验通过，已完成本次临时配对".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::to_string(&PairRequestResponse {
+                            status: "approved".into(),
+                            request_id: None,
+                            message: "密码校验通过，已完成自动配对".into(),
+                        })
+                        .unwrap_or_default(),
+                    )
+                }
+            }
             Err(err) => (
                 "500 Internal Server Error",
                 serde_json::to_string(&PairRequestResponse {
@@ -632,6 +1065,78 @@ struct SimpleBridgeStatus {
     message: String,
 }
 
+fn handle_invite_redeem_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: InviteRedeemPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&InviteRedeemResponse {
+                    status: "error".into(),
+                    host_name: None,
+                    message: "无效的邀请校验格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&InviteRedeemResponse {
+                status: "rejected".into(),
+                host_name: None,
+                message: "验证错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    match state.authenticate_password(&payload.temp_password, peer_ip) {
+        PasswordAuthKind::TempInvite(_) => {
+            state.clear_auth_failure(peer_ip);
+            let display_guest = if payload.client_name.trim().is_empty() {
+                peer_ip.to_string()
+            } else {
+                payload.client_name.trim().to_string()
+            };
+            state.mark_temp_invite_claimed(
+                display_guest,
+                peer_ip.to_string(),
+                None,
+                false,
+                "active",
+            );
+            (
+                "200 OK",
+                serde_json::to_string(&InviteRedeemResponse {
+                    status: "ok".into(),
+                    host_name: Some(state.host_name.clone()),
+                    message: "临时协助邀请验证通过".into(),
+                })
+                .unwrap_or_default(),
+            )
+        }
+        _ => {
+            state.record_auth_failure(peer_ip);
+            (
+                "403 Forbidden",
+                serde_json::to_string(&InviteRedeemResponse {
+                    status: "rejected".into(),
+                    host_name: None,
+                    message: "该临时邀请码已失效、已过期或已被他人使用，请让对方重新生成".into(),
+                })
+                .unwrap_or_default(),
+            )
+        }
+    }
+}
+
 async fn handle_session_close_request(
     body: &str,
     peer_ip: IpAddr,
@@ -662,23 +1167,31 @@ async fn handle_session_close_request(
         );
     }
 
-    let cfg = state.get_config();
-    if payload.access_password.trim().is_empty()
-        || payload.access_password.trim() != cfg.access_password.trim()
-    {
-        state.record_auth_failure(peer_ip);
-        return (
-            "403 Forbidden",
-            serde_json::to_string(&SimpleBridgeStatus {
-                status: "rejected".into(),
-                message: "连接密码不正确".into(),
-            })
-            .unwrap_or_default(),
-        );
-    }
+    let auth = state.authenticate_password(&payload.access_password, peer_ip);
+    let temp_invite_opt = match auth {
+        PasswordAuthKind::Permanent => None,
+        PasswordAuthKind::TempInvite(inv) => Some(inv),
+        PasswordAuthKind::Invalid => {
+            state.record_auth_failure(peer_ip);
+            return (
+                "403 Forbidden",
+                serde_json::to_string(&SimpleBridgeStatus {
+                    status: "rejected".into(),
+                    message: "连接密码不正确".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
     state.clear_auth_failure(peer_ip);
 
+    let cfg = state.get_config();
     let (Some(u), Some(p)) = (cfg.sunshine_username, cfg.sunshine_password) else {
+        if let Some(inv) = temp_invite_opt {
+            if inv.auto_revoke_on_disconnect {
+                let _ = state.revoke_temp_invite_async(false).await;
+            }
+        }
         return (
             "503 Service Unavailable",
             serde_json::to_string(&SimpleBridgeStatus {
@@ -689,7 +1202,15 @@ async fn handle_session_close_request(
         );
     };
 
-    match close_active_sunshine_app(&u, &p).await {
+    let close_res = close_active_sunshine_app(&u, &p).await;
+    if let Some(inv) = temp_invite_opt {
+        if inv.auto_revoke_on_disconnect {
+            // Unpair guest certificate and destroy temporary invite immediately on disconnect
+            let _ = state.revoke_temp_invite_async(false).await;
+        }
+    }
+
+    match close_res {
         Ok(()) => (
             "200 OK",
             serde_json::to_string(&SimpleBridgeStatus {
@@ -745,10 +1266,10 @@ where
         );
     }
 
-    let cfg = state.get_config();
-    if payload.access_password.trim().is_empty()
-        || payload.access_password.trim() != cfg.access_password.trim()
-    {
+    if matches!(
+        state.authenticate_password(&payload.access_password, peer_ip),
+        PasswordAuthKind::Invalid
+    ) {
         state.record_auth_failure(peer_ip);
         return (
             "403 Forbidden",
@@ -919,6 +1440,53 @@ pub async fn send_remote_session_close(host_ip: &str, access_password: &str) -> 
         Ok(())
     } else {
         Err(format!("对端拒绝结束会话: HTTP {}", resp.status()))
+    }
+}
+
+pub async fn send_remote_invite_redeem(
+    host_ip: &str,
+    client_name: &str,
+    temp_password: &str,
+) -> Result<InviteRedeemResponse, String> {
+    send_remote_invite_redeem_on_port(host_ip, PAIRING_BRIDGE_PORT, client_name, temp_password)
+        .await
+}
+
+pub async fn send_remote_invite_redeem_on_port(
+    host_ip: &str,
+    port: u16,
+    client_name: &str,
+    temp_password: &str,
+) -> Result<InviteRedeemResponse, String> {
+    let client = build_bridge_client(5)?;
+    let url = format!("http://{}:{}/v1/invite-redeem", host_ip.trim(), port);
+    let body = serde_json::to_string(&InviteRedeemPayload {
+        client_name: client_name.trim().to_string(),
+        temp_password: temp_password.trim().to_string(),
+    })
+    .map_err(|e| format!("序列化邀请验证失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接对方 FineDesk 验证临时邀请码: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let parsed: InviteRedeemResponse = serde_json::from_str(&text).unwrap_or(InviteRedeemResponse {
+        status: if status.is_success() { "ok" } else { "rejected" }.into(),
+        host_name: None,
+        message: if text.trim().is_empty() {
+            format!("HTTP {status}")
+        } else {
+            text
+        },
+    });
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
     }
 }
 
@@ -1267,5 +1835,108 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn temp_invite_code_roundtrip_redeem_chat_and_revoke() {
+        let mut cfg = HostPairingConfig::default();
+        cfg.access_password = "999888".into();
+        let state = Arc::new(PairingBridgeState::new("host-alpha".into(), cfg));
+
+        let inv = state.create_temp_invite(30, true);
+        assert_ne!(inv.temp_password, "999888");
+        assert_eq!(inv.status, "waiting");
+
+        // Encode & decode embedded inside a realistic WeChat message
+        let payload = TempInviteCodePayload {
+            v: 1,
+            invite_id: inv.invite_id.clone(),
+            host_name: "host-alpha".into(),
+            candidate_ips: vec!["192.168.1.50".into(), "100.68.249.16".into()],
+            temp_password: inv.temp_password.clone(),
+            expires_at_unix: inv.expires_at_unix,
+            host_max_refresh_hz: 120,
+            tailscale_auth_key: None,
+        };
+        let code = encode_temp_invite_code(&payload).unwrap();
+        let pasted_wechat = format!("帮我远程看一下电脑，打开 FineDesk 点「协助他人」粘贴：\n{code}\n谢谢！");
+        let decoded = decode_temp_invite_code(&pasted_wechat).unwrap();
+        assert_eq!(decoded.invite_id, inv.invite_id);
+        assert_eq!(decoded.temp_password, inv.temp_password);
+        assert_eq!(decoded.candidate_ips.len(), 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st_clone = state.clone();
+        let server_task = tokio::spawn(async move {
+            let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
+            let cb_file = Arc::new(|_ev: IncomingFileReceived| {});
+            let cb_chat = Arc::new(|_msg: IncomingChatMessage| {});
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let st = st_clone.clone();
+                    let cp = cb_pair.clone();
+                    let cf = cb_file.clone();
+                    let cc = cb_chat.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http_connection(stream, peer, st, cp, cf, cc).await;
+                    });
+                }
+            }
+        });
+
+        // 1. Valid temp invite redeem succeeds & marks invite active
+        let redeem = send_remote_invite_redeem_on_port("127.0.0.1", port, "helper-pc", &inv.temp_password)
+            .await
+            .unwrap();
+        assert_eq!(redeem.status, "ok");
+        assert_eq!(state.get_temp_invite().unwrap().status, "active");
+
+        // 2. Chat using temp password works while invite is active
+        let chat_ok = send_chat_message_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            &inv.temp_password,
+            "helper-pc",
+            "正在协助排查中",
+            "tmp-msg-1",
+        )
+        .await;
+        assert!(chat_ok.is_ok());
+
+        // 3. Revoking temp invite immediately blocks temp password on both redeem & chat
+        let revoked = state.revoke_temp_invite_async(false).await.unwrap();
+        assert!(revoked.is_some());
+        assert!(state.get_temp_invite().is_none());
+
+        let redeem_after =
+            send_remote_invite_redeem_on_port("127.0.0.1", port, "helper-pc", &inv.temp_password)
+                .await;
+        assert!(redeem_after.is_err());
+
+        let chat_after = send_chat_message_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            &inv.temp_password,
+            "helper-pc",
+            "should fail",
+            "tmp-msg-2",
+        )
+        .await;
+        assert!(chat_after.is_err());
+
+        // 4. Permanent password remains completely unaffected
+        let perm_chat = send_chat_message_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "999888",
+            "owner-pc",
+            "permanent works",
+            "perm-msg-1",
+        )
+        .await;
+        assert!(perm_chat.is_ok());
+
+        server_task.abort();
     }
 }

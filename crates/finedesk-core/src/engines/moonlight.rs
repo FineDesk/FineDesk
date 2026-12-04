@@ -273,6 +273,130 @@ pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
     matched_indices.iter().any(|idx| cert_indices.contains(idx))
 }
 
+/// Remove a specific paired host entry matching `host` from `[hosts]` in `Moonlight.ini`,
+/// cleanly re-indexing remaining hosts and updating `size=<N>` while strictly preserving
+/// `[General]` client certificates/keys and all other paired hosts.
+/// Used after a temporary assistance session ends so zero residual pairing stays on disk.
+pub fn remove_host_from_moonlight_ini(moonlight_dir: &Path, host: &str) -> Result<bool, String> {
+    let needle = host.trim();
+    if needle.is_empty() {
+        return Ok(false);
+    }
+    let ini = portable_ini_path(moonlight_dir);
+    let Ok(existing) = fs::read_to_string(&ini) else {
+        return Ok(false);
+    };
+    let (updated, removed) = strip_host_from_ini_content(&existing, needle);
+    if removed {
+        fs::write(&ini, updated).map_err(|e| format!("清理临时协助配置失败: {e}"))?;
+    }
+    Ok(removed)
+}
+
+fn strip_host_from_ini_content(content: &str, needle: &str) -> (String, bool) {
+    let mut before_hosts: Vec<String> = Vec::new();
+    let mut hosts_lines: Vec<String> = Vec::new();
+    let mut after_hosts: Vec<String> = Vec::new();
+
+    #[derive(PartialEq, Eq)]
+    enum Phase {
+        Before,
+        InHosts,
+        After,
+    }
+    let mut phase = Phase::Before;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed.eq_ignore_ascii_case("[hosts]") {
+                phase = Phase::InHosts;
+                continue;
+            } else if phase == Phase::InHosts {
+                phase = Phase::After;
+            }
+        }
+        match phase {
+            Phase::Before => before_hosts.push(line.to_string()),
+            Phase::InHosts => hosts_lines.push(line.to_string()),
+            Phase::After => after_hosts.push(line.to_string()),
+        }
+    }
+
+    if hosts_lines.is_empty() {
+        return (content.to_string(), false);
+    }
+
+    // Group `1\...`, `2\...` lines by numeric index while tracking order of appearance.
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut matched_indices: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut other_host_lines: Vec<String> = Vec::new();
+
+    for line in &hosts_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("size=") {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            if let Some((idx, rest)) = lhs.split_once('\\') {
+                let idx_s = idx.trim().to_string();
+                if idx_s.chars().all(|c| c.is_ascii_digit()) && !idx_s.is_empty() {
+                    if !grouped.contains_key(&idx_s) {
+                        order.push(idx_s.clone());
+                    }
+                    let rest_field = rest.trim().to_ascii_lowercase();
+                    if matches!(
+                        rest_field.as_str(),
+                        "manualaddress" | "localaddress" | "remoteaddress" | "ipv6address"
+                    ) && rhs.trim().eq_ignore_ascii_case(needle)
+                    {
+                        matched_indices.insert(idx_s.clone());
+                    }
+                    grouped
+                        .entry(idx_s)
+                        .or_default()
+                        .push(format!("{}={}", rest, rhs));
+                    continue;
+                }
+            }
+        }
+        other_host_lines.push(line.clone());
+    }
+
+    if matched_indices.is_empty() {
+        return (content.to_string(), false);
+    }
+
+    let remaining_groups: Vec<Vec<String>> = order
+        .into_iter()
+        .filter(|idx| !matched_indices.contains(idx))
+        .filter_map(|idx| grouped.remove(&idx))
+        .collect();
+
+    let mut out_lines: Vec<String> = Vec::new();
+    out_lines.extend(before_hosts);
+    out_lines.push("[hosts]".to_string());
+    out_lines.push(format!("size={}", remaining_groups.len()));
+    for (new_idx, entries) in remaining_groups.iter().enumerate() {
+        let num = new_idx + 1;
+        for entry in entries {
+            out_lines.push(format!("{num}\\{entry}"));
+        }
+    }
+    out_lines.extend(other_host_lines);
+    if !after_hosts.is_empty() {
+        out_lines.push(String::new());
+        out_lines.extend(after_hosts);
+    }
+    let mut joined = out_lines.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, true)
+}
+
 /// Launch built-in Windows Remote Desktop (`mstsc.exe`) as emergency fallback over Tailscale IP.
 pub fn launch_emergency_rdp(host: &str) -> Result<(), String> {
     let clean = host.trim();
@@ -385,5 +509,45 @@ size=1
         assert!(spec.args.contains(&"--yuv444".to_string()));
         assert!(spec.args.contains(&"borderless".to_string()));
         assert!(spec.args.contains(&"HEVC".to_string()));
+    }
+
+    #[test]
+    fn removes_single_temp_host_while_preserving_other_hosts_and_certs() {
+        let existing = "\
+[General]
+certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)
+key=@ByteArray(-----BEGIN PRIVATE KEY-----CLIENT_KEY)
+width=1920
+
+[hosts]
+1\\hostname=TempHost
+1\\localaddress=192.168.1.88
+1\\manualaddress=192.168.1.88
+1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----TEMP_CERT)
+size=2
+1\\apps\\1\\name=Desktop
+1\\apps\\size=1
+2\\hostname=PermanentPC
+2\\localaddress=192.168.1.50
+2\\manualaddress=192.168.1.50
+2\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----PERM_CERT)
+
+[gcmapping]
+size=0
+";
+        let (updated, removed) = strip_host_from_ini_content(existing, "192.168.1.88");
+        assert!(removed);
+        assert!(updated.contains("certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)"));
+        assert!(updated.contains("size=1"));
+        assert!(!updated.contains("192.168.1.88"));
+        assert!(!updated.contains("TEMP_CERT"));
+        assert!(updated.contains("1\\hostname=PermanentPC"));
+        assert!(updated.contains("1\\manualaddress=192.168.1.50"));
+        assert!(updated.contains("1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----PERM_CERT)"));
+        assert!(updated.contains("[gcmapping]"));
+
+        // Removing a non-existent host returns false cleanly
+        let (_, removed_again) = strip_host_from_ini_content(&updated, "192.168.1.88");
+        assert!(!removed_again);
     }
 }

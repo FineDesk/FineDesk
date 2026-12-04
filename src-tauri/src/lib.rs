@@ -156,6 +156,15 @@ pub fn run() {
             });
 
             // 2. Start Tailscale-scoped pairing bridge listener (`<tailscale_ip>:47995`)
+            let h_inv = handle.clone();
+            {
+                let st = handle.state::<AppState>();
+                st.pairing_bridge.set_invite_change_listener(move |session| {
+                    let app_st = h_inv.state::<AppState>();
+                    let view = commands::host::build_temp_invite_view(&app_st, session);
+                    let _ = h_inv.emit("host://invite-updated", view);
+                });
+            }
             ensure_tailscale_bridge_started(handle.clone());
 
             // 3. Zero-perception background auto-init if local Sunshine is fresh (`302 /welcome`)
@@ -182,30 +191,34 @@ pub fn run() {
                 }
             });
 
-            // 4. Host-side automatic paused-session cleanup watcher:
-            //    When a remote controller disconnects without calling `/v1/session-close`, Sunshine
-            //    drops UDP 47998/47999 immediately but leaves Desktop in `SUNSHINE_SERVER_BUSY` (paused).
-            //    After 3 seconds with zero active stream, silently call `POST /api/apps/close` so the
-            //    Host returns cleanly to idle with zero manual click required.
+            // 4. Host-side automatic paused-session cleanup & temp-invite lifecycle watcher:
+            //    - Auto-cleans paused Sunshine sessions after 3s idle so Host returns to idle cleanly.
+            //    - Tracks temporary assistance invites: promotes paired -> active when UDP stream starts,
+            //      auto-revokes & unpairs temporary guest certificate 3s after stream disconnects,
+            //      and auto-expires timed-out waiting invites.
             let h_clean = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut paused_since: Option<Instant> = None;
                 let mut last_auto_close: Option<Instant> = None;
+                let mut invite_idle_since: Option<Instant> = None;
                 let mut ticker = tokio::time::interval(Duration::from_millis(1500));
                 loop {
                     ticker.tick().await;
-                    let creds = {
+                    let (creds, active_invite) = {
                         let st = h_clean.state::<AppState>();
                         let cfg = st.pairing_bridge.get_config();
-                        match (cfg.sunshine_username, cfg.sunshine_password) {
+                        let inv = st.pairing_bridge.get_temp_invite();
+                        let c = match (cfg.sunshine_username, cfg.sunshine_password) {
                             (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => {
                                 Some((u, p))
                             }
                             _ => None,
-                        }
+                        };
+                        (c, inv)
                     };
                     let Some((u, p)) = creds else {
                         paused_since = None;
+                        invite_idle_since = None;
                         continue;
                     };
 
@@ -216,6 +229,31 @@ pub fn run() {
                         probe_sunshine_serverinfo_busy(),
                     );
                     let active_streaming = udp_active.unwrap_or(false);
+
+                    // Temporary assistance lifecycle tracking
+                    if let Some(inv) = active_invite {
+                        let st = h_clean.state::<AppState>();
+                        if active_streaming {
+                            invite_idle_since = None;
+                            if inv.status == "paired" {
+                                let _ = st.pairing_bridge.promote_temp_invite_active();
+                            }
+                        } else if inv.status == "active" && inv.auto_revoke_on_disconnect {
+                            let since = *invite_idle_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(3) {
+                                let _ = st.pairing_bridge.revoke_temp_invite_async(true).await;
+                                if let Ok(mut g) = st.active_temp_invite_meta.lock() {
+                                    *g = None;
+                                }
+                                invite_idle_since = None;
+                            }
+                        } else {
+                            invite_idle_since = None;
+                        }
+                    } else {
+                        invite_idle_since = None;
+                    }
+
                     if active_streaming || !busy {
                         paused_since = None;
                         continue;
@@ -256,6 +294,15 @@ pub fn run() {
             commands::host::allow_pairing_bridge_firewall,
             commands::host::get_host_incoming_session_status,
             commands::host::disconnect_incoming_host_session,
+            commands::host::create_temp_invite,
+            commands::host::get_temp_invite_status,
+            commands::host::revoke_temp_invite,
+            commands::host::join_tailscale_with_auth_key,
+            commands::host::join_tailscale_from_invite,
+            commands::host::install_tailscale_only,
+            commands::host::open_external_url,
+            commands::host::encode_portable_share_code,
+            commands::host::decode_portable_share_code,
             commands::client::set_window_theme,
             commands::client::load_saved_devices,
             commands::client::save_devices,
@@ -263,6 +310,8 @@ pub fn run() {
             commands::client::install_moonlight_online,
             commands::client::install_moonlight_from_local_zip,
             commands::client::smart_connect_device,
+            commands::client::parse_invite_code,
+            commands::client::connect_with_temp_invite,
             commands::client::launch_managed_stream,
             commands::client::stop_active_stream,
             commands::client::pair_host_device,

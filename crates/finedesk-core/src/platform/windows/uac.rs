@@ -31,6 +31,8 @@ pub struct ElevatedApplyPlan {
     #[serde(default)]
     pub install_tailscale_msi_path: Option<String>,
     #[serde(default)]
+    pub tailscale_auth_key: Option<String>,
+    #[serde(default)]
     pub sunshine_config_path: Option<String>,
     #[serde(default)]
     pub apply_optimal_sunshine_config: bool,
@@ -175,6 +177,100 @@ fn secure_delete_temp_plan(plan_path: &Path) {
     let _ = fs::remove_file(plan_path);
 }
 
+fn find_tailscale_cli_exe() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Join Tailscale unattended using an AuthKey passed via `file:<ephemeral_path>` so the key never
+/// appears in Windows process command-line auditing logs, and securely wipe the temp file immediately.
+fn run_tailscale_authkey_join(auth_key: &str) -> Result<String, String> {
+    let clean = auth_key.trim();
+    if !clean.starts_with("tskey-") {
+        return Err("组网密钥格式无效（应以 tskey-auth- 开头）".to_string());
+    }
+
+    // Wait up to 15 seconds for freshly installed Tailscale CLI & service to initialize
+    let mut cli_exe = None;
+    for _ in 0..30 {
+        if let Some(p) = find_tailscale_cli_exe() {
+            cli_exe = Some(p);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let exe = cli_exe
+        .ok_or_else(|| "未找到 Tailscale CLI（C:\\Program Files\\Tailscale\\tailscale.exe）".to_string())?;
+
+    // Ensure Tailscale Windows service is running before invoking `tailscale up`
+    let _ = Command::new("net")
+        .args(["start", "Tailscale"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let key_file = std::env::temp_dir().join(format!(
+        "finedesk_tskey_{}_{}.tmp",
+        std::process::id(),
+        stamp
+    ));
+    fs::write(&key_file, clean.as_bytes()).map_err(|e| format!("写入临时组网密钥失败: {e}"))?;
+
+    let arg_auth = format!("--auth-key=file:{}", key_file.to_string_lossy());
+    let mut last_err = String::new();
+    let mut succeeded = false;
+
+    // Retry briefly if tailscaled daemon is still booting right after MSI installation
+    for attempt in 0..3 {
+        let out = Command::new(&exe)
+            .args(["up", &arg_auth, "--unattended", "--timeout=25s"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                succeeded = true;
+                break;
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                last_err = if !stderr.is_empty() { stderr } else { stdout };
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+            Err(e) => {
+                last_err = format!("调用 tailscale.exe 失败: {e}");
+                break;
+            }
+        }
+    }
+
+    // Zero-overwrite & delete ephemeral key file immediately regardless of outcome
+    secure_delete_temp_plan(&key_file);
+
+    if succeeded {
+        Ok("已通过组网密钥静默加入安全跨网私网（免浏览器登录，已启用无人值守模式）".into())
+    } else {
+        Err(if last_err.is_empty() {
+            "tailscale up 返回失败，请检查网络连接或密钥是否已过期/已使用".into()
+        } else {
+            last_err
+        })
+    }
+}
+
 fn run_msi_silent_install(msi_path: &str, extra_props: &[&str]) -> Result<i32, String> {
     if !Path::new(msi_path).is_file() {
         return Err(format!("安装包不存在: {msi_path}"));
@@ -295,6 +391,24 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 Err(e) => {
                     all_ok = false;
                     logs.push(format!("静默安装 Tailscale 失败: {e}"));
+                }
+            }
+        }
+    }
+
+    // 2b. Unattended cross-internet onboarding via official `tailscale up --auth-key=file:<tmp> --unattended`
+    if all_ok {
+        if let Some(auth_key) = plan
+            .tailscale_auth_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match run_tailscale_authkey_join(auth_key) {
+                Ok(msg) => logs.push(msg),
+                Err(e) => {
+                    all_ok = false;
+                    logs.push(format!("自动加入跨网组网失败: {e}"));
                 }
             }
         }
@@ -630,6 +744,7 @@ mod tests {
         let parsed: ElevatedApplyPlan = serde_json::from_str(legacy).unwrap();
         assert!(parsed.install_sunshine_msi_path.is_none());
         assert!(parsed.install_tailscale_msi_path.is_none());
+        assert!(parsed.tailscale_auth_key.is_none());
         assert!(parsed.reset_sunshine_creds.is_none());
         assert!(!parsed.apply_optimal_sunshine_config);
         assert!(parsed.enable_pairing_bridge_fw_100_64);

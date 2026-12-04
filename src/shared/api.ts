@@ -12,6 +12,7 @@ import type {
   MoonlightRuntimeStatus,
   OneClickHostResult,
   PairLaunchInfo,
+  ParsedInvitePreview,
   PickedFileInfo,
   PortableClientBundle,
   PreflightReport,
@@ -22,6 +23,7 @@ import type {
   SunshineDiffPreview,
   TailscalePingResult,
   TailscaleStatus,
+  TempInviteView,
 } from "./types";
 
 export function runPreflight(): Promise<PreflightReport> {
@@ -202,6 +204,64 @@ export function getHostIncomingSessionStatus(): Promise<HostIncomingSessionStatu
 
 export function disconnectIncomingHostSession(): Promise<HostIncomingSessionStatus> {
   return invoke<HostIncomingSessionStatus>("disconnect_incoming_host_session");
+}
+
+export function createTempInvite(options: {
+  ttlMinutes: number;
+  autoRevokeOnDisconnect: boolean;
+  tailscaleAuthKey?: string | null;
+}): Promise<TempInviteView> {
+  return invoke<TempInviteView>("create_temp_invite", {
+    ttlMinutes: options.ttlMinutes,
+    autoRevokeOnDisconnect: options.autoRevokeOnDisconnect,
+    tailscaleAuthKey: options.tailscaleAuthKey ?? null,
+  });
+}
+
+export function getTempInviteStatus(): Promise<TempInviteView | null> {
+  return invoke<TempInviteView | null>("get_temp_invite_status");
+}
+
+export function revokeTempInvite(): Promise<void> {
+  return invoke<void>("revoke_temp_invite");
+}
+
+export function parseInviteCode(rawText: string): Promise<ParsedInvitePreview> {
+  return invoke<ParsedInvitePreview>("parse_invite_code", { rawText });
+}
+
+export function connectWithTempInvite(
+  rawText: string,
+  preferWindowed: boolean,
+): Promise<StreamLaunchConfig> {
+  return invoke<StreamLaunchConfig>("connect_with_temp_invite", {
+    rawText,
+    preferWindowed,
+  });
+}
+
+export function joinTailscaleWithAuthKey(authKey: string): Promise<TailscaleStatus> {
+  return invoke<TailscaleStatus>("join_tailscale_with_auth_key", { authKey });
+}
+
+export function joinTailscaleFromInvite(rawText: string): Promise<TailscaleStatus> {
+  return invoke<TailscaleStatus>("join_tailscale_from_invite", { rawText });
+}
+
+export function installTailscaleOnly(): Promise<TailscaleStatus> {
+  return invoke<TailscaleStatus>("install_tailscale_only");
+}
+
+export function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>("open_external_url", { url });
+}
+
+export function encodePortableShareCode(bundle: PortableClientBundle): Promise<string> {
+  return invoke<string>("encode_portable_share_code", { bundle });
+}
+
+export function decodePortableShareCode(rawText: string): Promise<PortableClientBundle> {
+  return invoke<PortableClientBundle>("decode_portable_share_code", { rawText });
 }
 
 export function pickLocalFileToSend(): Promise<PickedFileInfo | null> {

@@ -38,6 +38,30 @@ pub struct PendingPairingEntry {
     pub address: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PairedSunshineClient {
+    pub uuid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_client_enabled")]
+    pub enabled: bool,
+}
+
+fn default_client_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct PairedClientsResponse {
+    #[serde(default)]
+    named_certs: Vec<PairedSunshineClient>,
+}
+
+#[derive(Debug, Serialize)]
+struct UnpairClientPayload<'a> {
+    uuid: &'a str,
+}
+
 #[derive(Debug, Deserialize)]
 struct PendingPairingsResponse {
     #[serde(default)]
@@ -466,6 +490,102 @@ pub async fn close_active_sunshine_app_at(
     Ok(())
 }
 
+/// Fetch paired Moonlight clients currently stored in local Sunshine via official
+/// `GET https://127.0.0.1:47990/api/clients/list`.
+pub async fn fetch_paired_clients(
+    username: &str,
+    password: &str,
+) -> Result<Vec<PairedSunshineClient>, String> {
+    fetch_paired_clients_at(SUNSHINE_LOCAL_BASE, username, password).await
+}
+
+pub async fn fetch_paired_clients_at(
+    base_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<PairedSunshineClient>, String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("本机尚未绑定托管凭据，无法查询已配对客户端列表。".to_string());
+    }
+    let client = build_local_client()?;
+    let resp = client
+        .get(format!("{base_url}/api/clients/list"))
+        .basic_auth(username.trim(), Some(password))
+        .send()
+        .await
+        .map_err(|e| format!("查询本机已配对客户端失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("查询已配对客户端失败（HTTP {}）", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取已配对客户端响应失败: {e}"))?;
+    let parsed: PairedClientsResponse =
+        serde_json::from_str(&text).map_err(|e| format!("解析已配对客户端失败: {e}"))?;
+    Ok(parsed.named_certs)
+}
+
+/// Revoke a single paired Moonlight client by UUID via official Sunshine
+/// `POST https://127.0.0.1:47990/api/clients/unpair` (verified against Sunshine v2026.914.233613).
+pub async fn unpair_sunshine_client(
+    username: &str,
+    password: &str,
+    uuid: &str,
+) -> Result<(), String> {
+    unpair_sunshine_client_at(SUNSHINE_LOCAL_BASE, username, password, uuid).await
+}
+
+pub async fn unpair_sunshine_client_at(
+    base_url: &str,
+    username: &str,
+    password: &str,
+    uuid: &str,
+) -> Result<(), String> {
+    let clean_uuid = uuid.trim();
+    if username.trim().is_empty() || password.is_empty() || clean_uuid.is_empty() {
+        return Err("缺少托管凭据或客户端 UUID，无法解绑。".to_string());
+    }
+    let client = build_local_client()?;
+
+    let csrf_token = match client
+        .get(format!("{base_url}/api/csrf-token"))
+        .basic_auth(username.trim(), Some(password))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str::<CsrfTokenResponse>(&t).ok())
+            .map(|c| c.csrf_token),
+        _ => None,
+    };
+
+    let body = serde_json::to_string(&UnpairClientPayload { uuid: clean_uuid })
+        .map_err(|e| format!("序列化解绑请求失败: {e}"))?;
+    let mut req = client
+        .post(format!("{base_url}/api/clients/unpair"))
+        .basic_auth(username.trim(), Some(password))
+        .header("Content-Type", "application/json")
+        .body(body);
+    if let Some(tok) = csrf_token {
+        req = req.header("X-CSRF-Token", tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求解绑临时协助客户端失败: {e}"))?;
+    let status = resp.status();
+    let resp_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("解绑临时客户端失败（HTTP {status}）: {resp_text}"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +736,87 @@ mod tests {
         close_active_sunshine_app_at(&base, "finedesk", "secret-pass")
             .await
             .expect("close_active_sunshine_app should succeed");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lists_and_unpairs_single_client_by_uuid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let server = tokio::spawn(async move {
+            let mut clients = vec![
+                PairedSunshineClient {
+                    uuid: "PERM-UUID-1".into(),
+                    name: "Office-PC".into(),
+                    enabled: true,
+                },
+                PairedSunshineClient {
+                    uuid: "TEMP-UUID-2".into(),
+                    name: "FD-Temp-abc123-HelperPC".into(),
+                    enabled: true,
+                },
+            ];
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = req.splitn(2, "\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                let resp = if first.starts_with("GET /api/clients/list") {
+                    let json = serde_json::json!({
+                        "named_certs": clients,
+                        "status": true,
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else if first.starts_with("GET /api/csrf-token") {
+                    let json = r#"{"csrf_token":"tok-unpair"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else if first.starts_with("POST /api/clients/unpair") {
+                    assert!(req.to_ascii_lowercase().contains("x-csrf-token: tok-unpair"));
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let target = v["uuid"].as_str().unwrap_or("");
+                    clients.retain(|c| c.uuid != target);
+                    let json = r#"{"status":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let before = fetch_paired_clients_at(&base, "finedesk", "secret")
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 2);
+
+        unpair_sunshine_client_at(&base, "finedesk", "secret", "TEMP-UUID-2")
+            .await
+            .unwrap();
+
+        let after = fetch_paired_clients_at(&base, "finedesk", "secret")
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, "PERM-UUID-1");
+
         server.abort();
     }
 }

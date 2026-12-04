@@ -24,8 +24,9 @@ use finedesk_core::platform;
 use crate::overlay_manager::{destroy_overlay_window, spawn_overlay_window};
 use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::{
-    PairLaunchInfo, SmartConnectResult, smart_connect_flow, start_managed_stream,
-    start_pairing_session, stop_managed_stream,
+    PairLaunchInfo, ParsedInvitePreview, SmartConnectResult, connect_via_temp_invite_flow,
+    parse_and_probe_invite, smart_connect_flow, start_managed_stream, start_pairing_session,
+    stop_managed_stream,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +139,20 @@ pub async fn smart_connect_device(
     ask_host_approval: bool,
 ) -> Result<SmartConnectResult, String> {
     smart_connect_flow(&app, card, access_password, ask_host_approval).await
+}
+
+#[tauri::command]
+pub async fn parse_invite_code(raw_text: String) -> Result<ParsedInvitePreview, String> {
+    parse_and_probe_invite(&raw_text).await
+}
+
+#[tauri::command]
+pub async fn connect_with_temp_invite(
+    app: AppHandle,
+    raw_text: String,
+    prefer_windowed: bool,
+) -> Result<StreamLaunchConfig, String> {
+    connect_via_temp_invite_flow(&app, &raw_text, prefer_windowed).await
 }
 
 #[tauri::command]

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ChatDrawer from "./ChatDrawer";
+import { AssistOtherModal, HostInviteModal } from "./TempInviteModals";
+import { WanOnboardingModal } from "./WanOnboardingModal";
 import {
   AlertTriangle,
   AppWindow,
@@ -20,6 +22,8 @@ import {
   FolderArchive,
   FolderOpen,
   FolderUp,
+  Globe,
+  Headphones,
   KeyRound,
   Laptop,
   Lock,
@@ -48,6 +52,7 @@ import {
   TerminalSquare,
   Trash2,
   UserCheck,
+  UserPlus,
   X,
   XCircle,
 } from "lucide-react";
@@ -57,7 +62,9 @@ import {
   clearSavedPeerPassword,
   closeOverlayPreview,
   decideIncomingPairRequest,
+  decodePortableShareCode,
   disconnectIncomingHostSession,
+  encodePortableShareCode,
   exportDiagnosticsZip,
   exportPortableBundle,
   getAllChatHistories,
@@ -67,15 +74,18 @@ import {
   getMoonlightRuntimeStatus,
   getReceivedFiles,
   getSavedPeerPasswordHosts,
+  getTempInviteStatus,
   inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
+  joinTailscaleWithAuthKey,
   launchRdpFallback,
   launchTailscaleLogin,
   loadSavedDevices,
   oneClickEnableHost,
   oneClickRestoreHost,
+  openExternalUrl,
   openOverlayPreview,
   openReceivedFilesDir,
   pairHostDevice,
@@ -84,6 +94,7 @@ import {
   pingDeviceLatency,
   previewSunshineConfDiff,
   revealFileInExplorer,
+  revokeTempInvite,
   runPreflight,
   saveDevices,
   sendFileToDevice,
@@ -118,6 +129,7 @@ import type {
   SunshineDiffPreview,
   TailscalePeerSummary,
   TailscalePingResult,
+  TempInviteView,
 } from "../shared/types";
 
 type PageView = "home" | "diagnostics";
@@ -206,6 +218,15 @@ export default function App() {
   const [editingCard, setEditingCard] = useState<DeviceCard | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+
+  // Step 3: Temporary Assistance Invite & Cross-Internet Foolproof Onboarding state
+  const [activeTempInvite, setActiveTempInvite] = useState<TempInviteView | null>(null);
+  const [showHostInviteModal, setShowHostInviteModal] = useState(false);
+  const [showAssistOtherModal, setShowAssistOtherModal] = useState(false);
+  const [showWanModal, setShowWanModal] = useState(false);
+  const [exportedShareCode, setExportedShareCode] = useState("");
+  const [pendingImportBundle, setPendingImportBundle] = useState<PortableClientBundle | null>(null);
+  const [importingWanJoin, setImportingWanJoin] = useState(false);
 
   // ToDesk-style first-time connect password modal
   const [passwordModal, setPasswordModal] = useState<{
@@ -351,6 +372,7 @@ export default function App() {
         pwdHosts,
         incomingSt,
         allChats,
+        tempInv,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -362,6 +384,7 @@ export default function App() {
         getSavedPeerPasswordHosts().catch(() => [] as string[]),
         getHostIncomingSessionStatus().catch(() => null),
         getAllChatHistories().catch(() => ({}) as Record<string, ChatMessage[]>),
+        getTempInviteStatus().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -372,6 +395,7 @@ export default function App() {
       setSavedPwdHosts(pwdHosts);
       setIncomingSession(incomingSt);
       setChatHistories(allChats);
+      setActiveTempInvite(tempInv);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -475,6 +499,9 @@ export default function App() {
     const unlistenPeerPwds = listen<string[]>("client://peer-passwords-updated", (ev) => {
       setSavedPwdHosts(ev.payload);
     });
+    const unlistenInviteUpdated = listen<TempInviteView | null>("host://invite-updated", (ev) => {
+      setActiveTempInvite(ev.payload);
+    });
     const unlistenDragDrop = getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "enter" || event.payload.type === "over") {
         setDragOverWindow(true);
@@ -528,6 +555,7 @@ export default function App() {
       void unlistenChatUpdated.then((fn) => fn());
       void unlistenFileProgress.then((fn) => fn());
       void unlistenPeerPwds.then((fn) => fn());
+      void unlistenInviteUpdated.then((fn) => fn());
       void unlistenDragDrop.then((fn) => fn());
     };
   }, []);
@@ -598,7 +626,7 @@ export default function App() {
     {
       text: string;
       actionLabel: string;
-      actionType: "diagnostics" | "enable_host" | "ts_login";
+      actionType: "diagnostics" | "wan_wizard";
       tone: "warn" | "info";
     } | null
   >(() => {
@@ -614,32 +642,32 @@ export default function App() {
     if (!report.profile.tailscale.installed) {
       if (primaryLanIp) {
         return {
-          text: `当前处于纯局域网直连模式（本机 IP：${primaryLanIp}），同局域网无需登录账号，直接点「添加电脑」输入对方 IP 即可秒连；如需跨外网远程可随时安装组网。`,
-          actionLabel: "安装跨网组网",
-          actionType: "enable_host",
+          text: `当前处于纯局域网直连模式（本机 IP：${primaryLanIp}），同局域网免账号秒连；如需跨外网远程，点右侧即可一键傻瓜化入网。`,
+          actionLabel: "跨外网设置",
+          actionType: "wan_wizard",
           tone: "info",
         };
       }
       return {
-        text: "本机尚未安装安全组网组件，点右侧按钮即可一键自动安装。",
-        actionLabel: "一键安装",
-        actionType: "enable_host",
+        text: "本机尚未配置跨外网安全组网，支持离线一键静默安装并免浏览器入网。",
+        actionLabel: "跨外网设置",
+        actionType: "wan_wizard",
         tone: "warn",
       };
     }
     if (report.profile.tailscale.backend_state !== "Running") {
       if (primaryLanIp) {
         return {
-          text: `纯局域网直连可用（本机 IP：${primaryLanIp}），同网段点「添加电脑」即可直连；如需跨外网远程，登录安全组网即可自动发现其他电脑。`,
-          actionLabel: "登录跨网组网",
-          actionType: "ts_login",
+          text: `纯局域网直连可用（本机 IP：${primaryLanIp}）；如需跨外网远程，一键入网后其他电脑将自动发现、免输 IP。`,
+          actionLabel: "跨外网组网",
+          actionType: "wan_wizard",
           tone: "info",
         };
       }
       return {
-        text: "安全组网尚未登录，登录同一账号后将自动发现你的其他电脑。",
-        actionLabel: "立即登录",
-        actionType: "ts_login",
+        text: "安全组网尚未登录，支持粘贴密钥免浏览器一键入网或浏览器直接登录。",
+        actionLabel: "立即入网",
+        actionType: "wan_wizard",
         tone: "warn",
       };
     }
@@ -747,18 +775,47 @@ export default function App() {
 
   const handleImportBundle = async () => {
     setImportError(null);
+    setPendingImportBundle(null);
     try {
-      const parsed = JSON.parse(importText) as PortableClientBundle;
+      const parsed = await decodePortableShareCode(importText);
       if (!parsed.device?.tailscale_ip) {
-        setImportError("配置内容缺少设备地址，请确认复制的是完整的 FineDesk 连接配置。");
+        setImportError("配置内容缺少设备地址，请确认复制的是完整的 FineDesk 分享码或 JSON 配置。");
         return;
       }
       await upsertCard(parsed.device);
+      if (parsed.tailscale_auth_key && !tailscaleOnline) {
+        setPendingImportBundle(parsed);
+        showToast(`已导入设备「${parsed.device.name}」，检测到跨网密钥，可直接一键自动入网`);
+        return;
+      }
       setImportText("");
       setShowImportModal(false);
       showToast(`已导入设备「${parsed.device.name}」`);
-    } catch {
-      setImportError("格式无法识别，请粘贴完整的 JSON 连接配置。");
+    } catch (err) {
+      setImportError(String(err));
+    }
+  };
+
+  const handleJoinFromImportedBundle = async () => {
+    const key = pendingImportBundle?.tailscale_auth_key?.trim();
+    if (!key) return;
+    setImportError(null);
+    setImportingWanJoin(true);
+    try {
+      const st = await joinTailscaleWithAuthKey(key);
+      setPendingImportBundle(null);
+      setImportText("");
+      setShowImportModal(false);
+      void refreshAll();
+      showToast(
+        st.self_ipv4
+          ? `已一键加入跨网私网（${st.self_ipv4}），设备已就绪！`
+          : "已自动加入跨网安全私网！",
+      );
+    } catch (err) {
+      setImportError(String(err));
+    } finally {
+      setImportingWanJoin(false);
     }
   };
 
@@ -789,6 +846,8 @@ export default function App() {
       authKeyVal.trim() ? authKeyVal.trim() : null,
     );
     setExportedBundle(bundle);
+    const code = await encodePortableShareCode(bundle).catch(() => "");
+    setExportedShareCode(code);
   };
 
   // Unified one-click smart connect (zero install popup, auto-detects pairing!)
@@ -1289,11 +1348,16 @@ export default function App() {
     }
   };
 
-  const handleCopyBundle = async () => {
+  const handleCopyBundle = async (asJson = false) => {
     if (!exportedBundle) return;
-    await navigator.clipboard.writeText(JSON.stringify(exportedBundle, null, 2));
+    const text =
+      asJson || !exportedShareCode
+        ? JSON.stringify(exportedBundle, null, 2)
+        : `FineDesk 一键配置（打开 FineDesk 点「导入配置」粘贴即可）：\n${exportedShareCode}`;
+    await navigator.clipboard.writeText(text);
     setCopiedBundle(true);
     setTimeout(() => setCopiedBundle(false), 1800);
+    showToast(asJson ? "已复制 JSON 配置" : "已复制单行分享码，可直接发微信/QQ");
   };
 
   const handleCopyRules = async () => {
@@ -1420,8 +1484,8 @@ export default function App() {
           )}
 
           <button
-            onClick={() => setView("diagnostics")}
-            title="点击查看组网与环境详情"
+            onClick={() => setShowWanModal(true)}
+            title="打开跨外网傻瓜化组网中心（局域网 / 跨外网一键入网）"
             className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
               tailscaleOnline
                 ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300"
@@ -1482,6 +1546,59 @@ export default function App() {
       <main className="relative flex-1 overflow-y-auto">
         {view === "home" ? (
           <div className="mx-auto max-w-[920px] px-6 py-7">
+            {/* Active Temporary Assistance Invite Strip (Calm Blue, Non-Alarming) */}
+            {activeTempInvite && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-indigo-50/85 px-4 py-3 text-xs shadow-2xs dark:border-indigo-500/35 dark:bg-indigo-500/15">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
+                    <UserPlus className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-slate-900 dark:text-white">
+                      {activeTempInvite.status === "waiting"
+                        ? `临时协助邀请生效中 · 临时密码 ${activeTempInvite.temp_password}`
+                        : `「${activeTempInvite.guest_name ?? activeTempInvite.guest_ip ?? "协助方"}」正在临时协助本机`}
+                    </div>
+                    <div className="mt-0.5 truncate text-slate-600 dark:text-slate-300">
+                      {activeTempInvite.auto_revoke_on_disconnect
+                        ? "对方断开连接后自动销毁并解绑访客证书，不泄露本机固定密码"
+                        : "临时邀请有效期内可随时点击右侧按钮立即撤销"}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(activeTempInvite.share_text);
+                      showToast("已复制临时协助邀请文案");
+                    }}
+                    className="rounded-xl border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/35 dark:bg-slate-900 dark:text-indigo-300"
+                  >
+                    复制邀请码
+                  </button>
+                  <button
+                    onClick={() => setShowHostInviteModal(true)}
+                    className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    详情
+                  </button>
+                  <button
+                    onClick={() =>
+                      void revokeTempInvite()
+                        .then(() => {
+                          setActiveTempInvite(null);
+                          showToast("已撤销临时协助邀请");
+                        })
+                        .catch((e) => showToast(String(e), true))
+                    }
+                    className="rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+                  >
+                    撤销邀请
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Incoming P2P Chat Quick-Reply Banner */}
             {incomingChatBanner && (
               <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 px-4 py-3 text-xs shadow-2xs dark:border-blue-500/35 dark:bg-blue-500/15">
@@ -1667,10 +1784,8 @@ export default function App() {
                   onClick={() => {
                     if (blockingAlert.actionType === "diagnostics") {
                       setView("diagnostics");
-                    } else if (blockingAlert.actionType === "enable_host") {
-                      void openHostEnableModal();
                     } else {
-                      void handleLaunchTailscaleLogin();
+                      setShowWanModal(true);
                     }
                   }}
                   className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium text-white ${
@@ -1695,7 +1810,19 @@ export default function App() {
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setShowImportModal(true)}
+                  onClick={() => setShowAssistOtherModal(true)}
+                  title="粘贴对方发来的临时邀请码，一键协助对方电脑（不保存密码与设备）"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-2xs transition hover:bg-indigo-100/80 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                >
+                  <Headphones className="h-3.5 w-3.5" />
+                  协助他人
+                </button>
+                <button
+                  onClick={() => {
+                    setImportError(null);
+                    setPendingImportBundle(null);
+                    setShowImportModal(true);
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -2406,6 +2533,23 @@ export default function App() {
               开启允许被控
             </button>
           )}
+
+          <button
+            onClick={() => setShowHostInviteModal(true)}
+            title="生成 ToDesk 式一次性临时协助邀请码，断开后自动失效解绑"
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium shadow-2xs transition ${
+              activeTempInvite
+                ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-200"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            }`}
+          >
+            {activeTempInvite ? (
+              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+            ) : (
+              <UserPlus className="h-3.5 w-3.5 text-indigo-500" />
+            )}
+            {activeTempInvite ? "协助码生效中" : "邀请协助"}
+          </button>
 
           <button
             onClick={handleOpenShareModal}
@@ -3298,44 +3442,100 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Import Bundle */}
+      {/* Modal: Import Bundle (Supports FD-SHARE single-line code, JSON, & 1-click WAN AuthKey join) */}
       {showImportModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex items-center justify-between">
               <h2 className="text-base font-semibold">导入连接配置</h2>
               <button
-                onClick={() => setShowImportModal(false)}
+                onClick={() => {
+                  setPendingImportBundle(null);
+                  setShowImportModal(false);
+                }}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <p className="mb-3 text-xs text-slate-500 dark:text-slate-400">
-              粘贴从被控电脑「分享」复制的配置内容，即可一键添加设备与最佳画质参数。
+              粘贴从另一台电脑「分享」复制的 <strong>FD-SHARE:...</strong> 分享码或 JSON 配置；若附带了跨网组网密钥，支持免浏览器一键自动入网。
             </p>
             <textarea
-              rows={6}
+              rows={5}
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
-              placeholder='{"schema_version": 1, ...}'
+              placeholder="粘贴 FD-SHARE:... 分享码 或 JSON 配置内容"
               className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
             />
+
+            {pendingImportBundle?.tailscale_auth_key && (
+              <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50/85 p-3 text-xs text-blue-900 dark:border-blue-500/35 dark:bg-blue-500/15 dark:text-blue-200">
+                <div className="font-semibold">
+                  设备「{pendingImportBundle.device.name}」已添加，且检测到跨外网组网密钥！
+                </div>
+                <p className="mt-1 text-[11px] opacity-90">
+                  点击下方按钮将自动静默安装并加入同一安全私网（免浏览器登录），完成后跨外网直接一键连接。
+                </p>
+                {importingWanJoin && hostSetupProgress && (
+                  <div className="mt-2 space-y-1">
+                    <div className="flex justify-between text-[11px]">
+                      <span>{hostSetupProgress.message}</span>
+                      <span>{hostSetupProgress.percent}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70">
+                      <div
+                        className="h-full rounded-full bg-blue-600 transition-all"
+                        style={{ width: `${hostSetupProgress.percent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="mt-2.5 flex justify-end gap-2">
+                  <button
+                    disabled={importingWanJoin}
+                    onClick={() => {
+                      setPendingImportBundle(null);
+                      setImportText("");
+                      setShowImportModal(false);
+                    }}
+                    className="rounded-lg px-3 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-white/70 dark:text-slate-300"
+                  >
+                    暂不入网
+                  </button>
+                  <button
+                    disabled={importingWanJoin}
+                    onClick={() => void handleJoinFromImportedBundle()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    {importingWanJoin ? (
+                      <RefreshCw className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Globe className="h-3 w-3" />
+                    )}
+                    {importingWanJoin ? "自动入网中..." : "一键安装并自动入网"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {importError && <p className="mt-2 text-xs text-rose-500">{importError}</p>}
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                onClick={() => setShowImportModal(false)}
-                className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                取消
-              </button>
-              <button
-                onClick={handleImportBundle}
-                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-              >
-                立即导入
-              </button>
-            </div>
+            {!pendingImportBundle && (
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  onClick={() => setShowImportModal(false)}
+                  className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  取消
+                </button>
+                <button
+                  onClick={() => void handleImportBundle()}
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                >
+                  立即导入
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -3696,14 +3896,26 @@ export default function App() {
               将下方配置复制到你的笔记本 FineDesk「导入配置」中，即可自动对齐本机 120Hz 与超清文字参数。
             </p>
             <div className="mb-3">
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                可选：附带 Tailscale AuthKey（免登录一键入网，仅限自己使用）
-              </label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  可选：附带 Tailscale AuthKey（新电脑导入后免浏览器一键跨网入网）
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl("https://login.tailscale.com/admin/settings/keys")
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  去生成密钥
+                </button>
+              </div>
               <input
                 type="password"
                 value={shareAuthKey}
-                onChange={(e) => handleRegenerateShare(e.target.value)}
-                placeholder="不填则仅导出设备与画质配置（推荐）"
+                onChange={(e) => void handleRegenerateShare(e.target.value)}
+                placeholder="不填则仅导出设备与画质配置（如附带 tskey-auth-... 仅限自己使用）"
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
               />
             </div>
@@ -3718,28 +3930,70 @@ export default function App() {
                 >
                   {exportedBundle.security_warning}
                 </div>
-                <pre className="max-h-44 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-emerald-300">
-                  {JSON.stringify(exportedBundle, null, 2)}
+                <pre className="max-h-36 overflow-auto break-all whitespace-pre-wrap rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-emerald-300">
+                  {exportedShareCode || JSON.stringify(exportedBundle, null, 2)}
                 </pre>
               </>
             )}
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex items-center justify-between gap-2">
               <button
-                onClick={() => setShowShareModal(false)}
-                className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                onClick={() => void handleCopyBundle(true)}
+                className="rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
-                关闭
+                复制 JSON
               </button>
-              <button
-                onClick={handleCopyBundle}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
-              >
-                {copiedBundle ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedBundle ? "已复制配置" : "复制连接配置"}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowShareModal(false)}
+                  className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  关闭
+                </button>
+                <button
+                  onClick={() => void handleCopyBundle(false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                >
+                  {copiedBundle ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedBundle ? "已复制分享码" : "复制单行分享码"}
+                </button>
+              </div>
             </div>
           </div>
         </div>
+      )}
+
+      {/* Step 3 Modals: Host Temp Invite, Assist Other PC, & Foolproof Cross-Internet Wizard */}
+      {showHostInviteModal && (
+        <HostInviteModal
+          activeInvite={activeTempInvite}
+          hostFullyReady={hostFullyReady}
+          tailscaleOnline={Boolean(tailscaleOnline)}
+          onInviteUpdated={setActiveTempInvite}
+          onOpenHostEnable={() => void openHostEnableModal()}
+          onShowToast={showToast}
+          onClose={() => setShowHostInviteModal(false)}
+        />
+      )}
+
+      {showAssistOtherModal && (
+        <AssistOtherModal
+          setupProgress={hostSetupProgress}
+          onOpenWanWizard={() => setShowWanModal(true)}
+          onConnected={() => void refreshAll()}
+          onShowToast={showToast}
+          onClose={() => setShowAssistOtherModal(false)}
+        />
+      )}
+
+      {showWanModal && (
+        <WanOnboardingModal
+          tailscale={report?.profile.tailscale ?? null}
+          primaryLanIp={primaryLanIp}
+          setupProgress={hostSetupProgress}
+          onCompleted={() => void refreshAll()}
+          onShowToast={showToast}
+          onClose={() => setShowWanModal(false)}
+        />
       )}
 
       {/* Drawer: WeChat/QQ-Style Direct P2P Chat + File/Folder Bubbles */}

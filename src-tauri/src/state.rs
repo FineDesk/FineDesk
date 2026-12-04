@@ -48,6 +48,17 @@ pub struct ManagedStreamProcess {
     pub pid: u32,
     pub host_name: String,
     pub host_ip: String,
+    pub ephemeral_close_password: Option<String>,
+    pub cleanup_ini_on_exit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TempInviteShareMeta {
+    pub invite_id: String,
+    pub invite_code: String,
+    pub share_text: String,
+    pub candidate_ips: Vec<String>,
+    pub includes_tailscale_auth_key: bool,
 }
 
 pub fn host_pairing_config_path() -> PathBuf {
@@ -331,6 +342,7 @@ pub struct AppState {
     pub pairing_bridge: Arc<PairingBridgeState>,
     pub bridge_listen_ip: Mutex<Option<String>>,
     pub recent_received_files: Mutex<Vec<IncomingFileReceived>>,
+    pub active_temp_invite_meta: Mutex<Option<TempInviteShareMeta>>,
 }
 
 impl AppState {
@@ -345,6 +357,7 @@ impl AppState {
             pairing_bridge: Arc::new(PairingBridgeState::new(host_name, cfg)),
             bridge_listen_ip: Mutex::new(None),
             recent_received_files: Mutex::new(Vec::new()),
+            active_temp_invite_meta: Mutex::new(None),
         }
     }
 }

@@ -9,7 +9,9 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::engines::pairing_bridge::{PAIRING_BRIDGE_PORT, PairingBridgeState};
+use crate::engines::pairing_bridge::{
+    PAIRING_BRIDGE_PORT, PairingBridgeState, PasswordAuthKind,
+};
 
 /// Maximum allowed single file or folder transfer size (4 GiB) to prevent disk exhaustion attacks.
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -463,12 +465,14 @@ pub async fn handle_streaming_file_upload<G>(
         return;
     }
 
-    let cfg = state.get_config();
     let provided_pwd = headers
         .get("x-finedesk-password")
         .map(|s| s.trim())
         .unwrap_or("");
-    if provided_pwd.is_empty() || provided_pwd != cfg.access_password.trim() {
+    if matches!(
+        state.authenticate_password(provided_pwd, peer.ip()),
+        PasswordAuthKind::Invalid
+    ) {
         state.record_auth_failure(peer.ip());
         write_json_response(
             &mut stream,

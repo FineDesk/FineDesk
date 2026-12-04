@@ -13,7 +13,9 @@ use finedesk_core::engines::installer::{
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
-    IncomingPairApproval, PAIRING_BRIDGE_PORT, generate_six_digit_password,
+    IncomingPairApproval, PAIRING_BRIDGE_PORT, TempInviteCodePayload, TempInviteSession,
+    decode_base64url, decode_temp_invite_code, encode_base64url, encode_temp_invite_code,
+    generate_six_digit_password,
 };
 use finedesk_core::engines::preflight::run_host_preflight;
 use finedesk_core::engines::sunshine::{
@@ -25,10 +27,10 @@ use finedesk_core::engines::sunshine_api::{
     probe_sunshine_serverinfo_busy, verify_sunshine_credentials,
 };
 use finedesk_core::engines::tailscale::query_local_tailscale;
-use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport};
+use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport, TailscaleStatus};
 
 use crate::state::{
-    AppState, host_pairing_config_path, is_host_credentials_encrypted_on_disk,
+    AppState, TempInviteShareMeta, host_pairing_config_path, is_host_credentials_encrypted_on_disk,
     save_host_pairing_config,
 };
 
@@ -92,6 +94,62 @@ pub struct OneClickHostResult {
     pub backup_path: Option<String>,
     pub pairing_status: HostPairingStatusView,
     pub needs_tailscale_login: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TempInviteView {
+    pub invite_id: String,
+    pub temp_password: String,
+    pub invite_code: String,
+    pub share_text: String,
+    pub candidate_ips: Vec<String>,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub auto_revoke_on_disconnect: bool,
+    pub status: String,
+    pub guest_name: Option<String>,
+    pub guest_ip: Option<String>,
+    pub includes_tailscale_auth_key: bool,
+}
+
+pub fn build_temp_invite_view(
+    state: &AppState,
+    session: Option<TempInviteSession>,
+) -> Option<TempInviteView> {
+    let inv = session?;
+    let meta = state
+        .active_temp_invite_meta
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|m| m.invite_id == inv.invite_id);
+
+    Some(TempInviteView {
+        invite_id: inv.invite_id,
+        temp_password: inv.temp_password,
+        invite_code: meta
+            .as_ref()
+            .map(|m| m.invite_code.clone())
+            .unwrap_or_default(),
+        share_text: meta
+            .as_ref()
+            .map(|m| m.share_text.clone())
+            .unwrap_or_default(),
+        candidate_ips: meta
+            .as_ref()
+            .map(|m| m.candidate_ips.clone())
+            .unwrap_or_default(),
+        created_at_unix: inv.created_at_unix,
+        expires_at_unix: inv.expires_at_unix,
+        auto_revoke_on_disconnect: inv.auto_revoke_on_disconnect,
+        status: inv.status,
+        guest_name: inv.guest_name,
+        guest_ip: inv.guest_ip,
+        includes_tailscale_auth_key: meta
+            .as_ref()
+            .map(|m| m.includes_tailscale_auth_key)
+            .unwrap_or(false),
+    })
 }
 
 fn emit_setup_progress(app: &AppHandle, stage: &str, message: impl Into<String>, percent: u8) {
@@ -423,6 +481,7 @@ pub async fn one_click_enable_host(
         let plan = ElevatedApplyPlan {
             install_sunshine_msi_path: sunshine_msi_path.clone(),
             install_tailscale_msi_path: tailscale_msi_path.clone(),
+            tailscale_auth_key: None,
             sunshine_config_path: if need_conf {
                 ss_probe.real_config_path
             } else {
@@ -830,6 +889,7 @@ pub async fn one_click_restore_host(
         let plan = ElevatedApplyPlan {
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: None,
+            tailscale_auth_key: None,
             sunshine_config_path: if restore_sunshine_conf {
                 ss_probe.real_config_path
             } else {
@@ -915,6 +975,7 @@ pub async fn allow_pairing_bridge_firewall(
         let plan = ElevatedApplyPlan {
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: None,
+            tailscale_auth_key: None,
             sunshine_config_path: None,
             apply_optimal_sunshine_config: false,
             sync_refresh_rate: true,
@@ -1001,4 +1062,457 @@ pub async fn disconnect_incoming_host_session(
     // and tear down UDP 47998/47999 cleanly before returning fresh status.
     tokio::time::sleep(Duration::from_millis(350)).await;
     get_host_incoming_session_status(app).await
+}
+
+/// Generate a ToDesk-style temporary assistance invite (isolated ephemeral 6-digit password +
+/// compact `FD-INVITE:...` single-line code containing LAN & Tailscale candidate IPs).
+#[tauri::command]
+pub async fn create_temp_invite(
+    app: AppHandle,
+    ttl_minutes: u64,
+    auto_revoke_on_disconnect: bool,
+    tailscale_auth_key: Option<String>,
+) -> Result<TempInviteView, String> {
+    let state = app.state::<AppState>();
+    let cfg = state.pairing_bridge.get_config();
+    if !cfg.sunshine_bound() {
+        return Err("请先点击底栏「开启允许被控」完成本机授权，再生成临时协助邀请码。".to_string());
+    }
+
+    let clean_auth_key = tailscale_auth_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref k) = clean_auth_key {
+        if !k.starts_with("tskey-") {
+            return Err("附带的跨网组网密钥格式不正确（应以 tskey-auth- 开头）".to_string());
+        }
+    }
+
+    let (ts, lan_ips, max_hz) = tokio::task::spawn_blocking(|| {
+        let ts = query_local_tailscale();
+        let lan = finedesk_core::platform::detect_local_lan_ipv4s();
+        let displays = finedesk_core::platform::probe_displays();
+        let hz = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map(|d| d.max_refresh_hz.max(60))
+            .unwrap_or(120);
+        (ts, lan, hz)
+    })
+    .await
+    .map_err(|e| format!("获取本机网络地址失败: {e}"))?;
+
+    let mut candidate_ips: Vec<String> = Vec::new();
+    for ip in lan_ips {
+        if !candidate_ips.contains(&ip) {
+            candidate_ips.push(ip);
+        }
+    }
+    if let Some(ts_ip) = ts.self_ipv4.filter(|s| !s.trim().is_empty()) {
+        if !candidate_ips.contains(&ts_ip) {
+            candidate_ips.push(ts_ip);
+        }
+    }
+    if candidate_ips.is_empty() {
+        return Err("未检测到本机可用的局域网或跨网 IP，请检查网络连接后重试。".to_string());
+    }
+
+    let host_name = ts
+        .self_hostname
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.pairing_bridge.host_name.clone());
+
+    let session = state
+        .pairing_bridge
+        .create_temp_invite(ttl_minutes, auto_revoke_on_disconnect);
+
+    let code_payload = TempInviteCodePayload {
+        v: 1,
+        invite_id: session.invite_id.clone(),
+        host_name: host_name.clone(),
+        candidate_ips: candidate_ips.clone(),
+        temp_password: session.temp_password.clone(),
+        expires_at_unix: session.expires_at_unix,
+        host_max_refresh_hz: max_hz,
+        tailscale_auth_key: clean_auth_key.clone(),
+    };
+    let invite_code = encode_temp_invite_code(&code_payload)?;
+    let ttl_clamped = ttl_minutes.clamp(5, 240);
+    let share_text = format!(
+        "邀请你临时远程协助「{}」（{} 分钟内有效，{}）：\n打开 FineDesk 点击「协助他人」并粘贴下方整段内容即可一键连接：\n{}",
+        host_name,
+        ttl_clamped,
+        if auto_revoke_on_disconnect {
+            "断开后自动失效"
+        } else {
+            "有效期内可手动撤销"
+        },
+        invite_code
+    );
+
+    let meta = TempInviteShareMeta {
+        invite_id: session.invite_id.clone(),
+        invite_code,
+        share_text,
+        candidate_ips,
+        includes_tailscale_auth_key: clean_auth_key.is_some(),
+    };
+    if let Ok(mut g) = state.active_temp_invite_meta.lock() {
+        *g = Some(meta);
+    }
+
+    let view = build_temp_invite_view(&state, Some(session))
+        .ok_or_else(|| "生成临时邀请状态失败".to_string())?;
+    let _ = app.emit("host://invite-updated", Some(view.clone()));
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn get_temp_invite_status(app: AppHandle) -> Result<Option<TempInviteView>, String> {
+    let state = app.state::<AppState>();
+    let current = state.pairing_bridge.get_temp_invite();
+    Ok(build_temp_invite_view(&state, current))
+}
+
+#[tauri::command]
+pub async fn revoke_temp_invite(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    state.pairing_bridge.revoke_temp_invite_async(true).await?;
+    if let Ok(mut g) = state.active_temp_invite_meta.lock() {
+        *g = None;
+    }
+    let _ = app.emit("host://invite-updated", Option::<TempInviteView>::None);
+    Ok(())
+}
+
+/// Foolproof cross-internet onboarding: silently installs Tailscale (using offline MSI if present)
+/// and joins the user's tailnet unattended via `tailscale up --auth-key=file:... --unattended`
+/// with ZERO browser login required!
+#[tauri::command]
+pub async fn join_tailscale_with_auth_key(
+    app: AppHandle,
+    auth_key: String,
+) -> Result<TailscaleStatus, String> {
+    let clean = auth_key.trim().to_string();
+    if !clean.starts_with("tskey-") {
+        return Err("无效的组网密钥，请粘贴以 tskey-auth- 开头的 Tailscale AuthKey。".to_string());
+    }
+
+    emit_setup_progress(&app, "checking", "正在检测本机跨网组网组件...", 10);
+    let current_ts = tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .map_err(|e| format!("检测组网状态失败: {e}"))?;
+
+    let mut ts_msi_path: Option<String> = None;
+    if !current_ts.installed {
+        let app_prog = app.clone();
+        emit_setup_progress(
+            &app,
+            "preparing",
+            "正在准备安全组网组件官方安装包（优先复用本地离线包）...",
+            20,
+        );
+        let path =
+            ensure_verified_component_file("tailscale_windows_amd64", move |dl, total, st| {
+                let pct = match st {
+                    "verifying" => 48,
+                    "ready" => 52,
+                    _ => {
+                        if let Some(t) = total.filter(|&v| v > 0) {
+                            20 + ((dl.min(t) * 26) / t) as u8
+                        } else {
+                            32
+                        }
+                    }
+                };
+                emit_setup_progress(
+                    &app_prog,
+                    "preparing",
+                    if st == "verifying" {
+                        "正在校验安全组网安装包 SHA256..."
+                    } else {
+                        "正在下载安全组网组件官方安装包..."
+                    },
+                    pct,
+                );
+            })
+            .await?;
+        ts_msi_path = Some(path.to_string_lossy().into_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        use finedesk_core::platform::windows::uac::{
+            ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+        };
+
+        let tmp = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let plan_path = tmp.join(format!("finedesk_tsjoin_plan_{stamp}.json"));
+        let out_path = tmp.join(format!("finedesk_tsjoin_out_{stamp}.json"));
+
+        let plan = ElevatedApplyPlan {
+            install_sunshine_msi_path: None,
+            install_tailscale_msi_path: ts_msi_path,
+            tailscale_auth_key: Some(clean),
+            sunshine_config_path: None,
+            apply_optimal_sunshine_config: false,
+            sync_refresh_rate: true,
+            use_nvenc: true,
+            reset_sunshine_creds: None,
+            restart_sunshine_service: false,
+            enable_scoped_rdp_100_64: false,
+            enable_pairing_bridge_fw_100_64: false,
+            allow_lan_in_pairing_bridge_fw: true,
+            restore_sunshine_conf_from_latest_bak: false,
+            remove_finedesk_firewall_rules: false,
+            stop_sunshine_service: false,
+            status_output_path: out_path.to_string_lossy().into_owned(),
+        };
+
+        let raw = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("序列化跨网入网计划失败: {e}"))?;
+        std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时入网计划失败: {e}"))?;
+
+        emit_setup_progress(
+            &app,
+            "uac",
+            "请在系统管理员弹窗点击「是」，随后将自动静默安装并加入安全跨网私网...",
+            60,
+        );
+        if let Err(err) = launch_self_elevated(&plan_path) {
+            let _ = std::fs::remove_file(&plan_path);
+            return Err(err);
+        }
+
+        emit_setup_progress(
+            &app,
+            "installing",
+            "正在静默部署并自动登录安全跨网私网（约 5–20 秒）...",
+            74,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let elevated_res: ElevatedApplyResult = loop {
+            if out_path.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&out_path) {
+                    if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                        let _ = std::fs::remove_file(&out_path);
+                        break parsed;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err("等待跨网一键入网执行超时（120 秒），请检查网络连接。".into());
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        };
+
+        if !elevated_res.success {
+            return Err(format!("自动跨网入网未成功：\n{}", elevated_res.logs.join("\n")));
+        }
+    }
+
+    emit_setup_progress(&app, "starting", "正在获取跨网加密 IP 与在线设备列表...", 92);
+    let mut final_ts = query_local_tailscale();
+    for _ in 0..8 {
+        if final_ts.installed && final_ts.backend_state == "Running" && final_ts.self_ipv4.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        final_ts = tokio::task::spawn_blocking(query_local_tailscale)
+            .await
+            .unwrap_or(final_ts);
+    }
+
+    crate::ensure_tailscale_bridge_started(app.clone());
+    emit_setup_progress(&app, "done", "跨外网安全私网已就绪！", 100);
+    Ok(final_ts)
+}
+
+/// Extract optional `tailscale_auth_key` from a pasted `FD-INVITE:...` code and join automatically.
+#[tauri::command]
+pub async fn join_tailscale_from_invite(
+    app: AppHandle,
+    raw_text: String,
+) -> Result<TailscaleStatus, String> {
+    let payload = decode_temp_invite_code(&raw_text)?;
+    let key = payload
+        .tailscale_auth_key
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| "该临时邀请码未附带跨网组网密钥，请直接打开「跨外网组网」登录同一账号。".to_string())?;
+    join_tailscale_with_auth_key(app, key).await
+}
+
+/// Standalone 1-click Tailscale installer (for users who prefer standard browser login without enabling Host mode).
+#[tauri::command]
+pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, String> {
+    let current_ts = tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .map_err(|e| format!("检测组网状态失败: {e}"))?;
+
+    if !current_ts.installed {
+        let app_prog = app.clone();
+        emit_setup_progress(
+            &app,
+            "preparing",
+            "正在准备安全组网组件官方安装包（优先复用本地离线包）...",
+            20,
+        );
+        let path =
+            ensure_verified_component_file("tailscale_windows_amd64", move |dl, total, st| {
+                let pct = match st {
+                    "verifying" => 52,
+                    "ready" => 56,
+                    _ => {
+                        if let Some(t) = total.filter(|&v| v > 0) {
+                            20 + ((dl.min(t) * 30) / t) as u8
+                        } else {
+                            35
+                        }
+                    }
+                };
+                emit_setup_progress(
+                    &app_prog,
+                    "preparing",
+                    if st == "verifying" {
+                        "正在校验安全组网安装包 SHA256..."
+                    } else {
+                        "正在下载安全组网官方安装包..."
+                    },
+                    pct,
+                );
+            })
+            .await?;
+
+        #[cfg(windows)]
+        {
+            use finedesk_core::platform::windows::uac::{
+                ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+            };
+
+            let tmp = std::env::temp_dir();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let plan_path = tmp.join(format!("finedesk_tsonly_plan_{stamp}.json"));
+            let out_path = tmp.join(format!("finedesk_tsonly_out_{stamp}.json"));
+
+            let plan = ElevatedApplyPlan {
+                install_sunshine_msi_path: None,
+                install_tailscale_msi_path: Some(path.to_string_lossy().into_owned()),
+                tailscale_auth_key: None,
+                sunshine_config_path: None,
+                apply_optimal_sunshine_config: false,
+                sync_refresh_rate: true,
+                use_nvenc: true,
+                reset_sunshine_creds: None,
+                restart_sunshine_service: false,
+                enable_scoped_rdp_100_64: false,
+                enable_pairing_bridge_fw_100_64: false,
+                allow_lan_in_pairing_bridge_fw: true,
+                restore_sunshine_conf_from_latest_bak: false,
+                remove_finedesk_firewall_rules: false,
+                stop_sunshine_service: false,
+                status_output_path: out_path.to_string_lossy().into_owned(),
+            };
+            let raw = serde_json::to_string_pretty(&plan)
+                .map_err(|e| format!("序列化安装计划失败: {e}"))?;
+            std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时计划失败: {e}"))?;
+
+            emit_setup_progress(&app, "uac", "请在系统管理员弹窗点击「是」完成静默安装...", 65);
+            if let Err(err) = launch_self_elevated(&plan_path) {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err(err);
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let elevated_res: ElevatedApplyResult = loop {
+                if out_path.is_file() {
+                    if let Ok(text) = std::fs::read_to_string(&out_path) {
+                        if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                            let _ = std::fs::remove_file(&out_path);
+                            break parsed;
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = std::fs::remove_file(&plan_path);
+                    return Err("等待安装安全组网组件超时（120 秒）".into());
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            };
+            if !elevated_res.success {
+                return Err(format!("安装安全组网组件失败：\n{}", elevated_res.logs.join("\n")));
+            }
+        }
+    }
+
+    let _ = launch_tailscale_login().await;
+    emit_setup_progress(&app, "done", "已安装并拉起安全组网登录页，登录完成后返回即可自动发现设备。", 100);
+    tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .map_err(|e| format!("查询组网状态失败: {e}"))
+}
+
+/// Safely open an allowlisted official URL (e.g., Tailscale Auth Keys console) in the default browser.
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed = trimmed.starts_with("https://login.tailscale.com/")
+        || trimmed.starts_with("https://tailscale.com/");
+    if !allowed {
+        return Err("仅允许打开受信任的官方组网控制台链接".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Encode a `PortableClientBundle` into a compact single-line `FD-SHARE:<base64url>` string
+/// that won't break formatting when pasted in WeChat/QQ.
+#[tauri::command]
+pub async fn encode_portable_share_code(bundle: PortableClientBundle) -> Result<String, String> {
+    let json = serde_json::to_vec(&bundle).map_err(|e| format!("编码分享配置失败: {e}"))?;
+    Ok(format!("FD-SHARE:{}", encode_base64url(&json)))
+}
+
+/// Decode either a compact `FD-SHARE:<base64url>` string (even embedded in chat text) or raw JSON
+/// into a `PortableClientBundle`.
+#[tauri::command]
+pub async fn decode_portable_share_code(raw_text: String) -> Result<PortableClientBundle, String> {
+    let trimmed = raw_text.trim();
+    if let Some(pos) = trimmed.find("FD-SHARE:") {
+        let rest = &trimmed[pos + "FD-SHARE:".len()..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_alphanumeric()
+                    || *c == '-'
+                    || *c == '_'
+                    || *c == '='
+                    || *c == '+'
+                    || *c == '/'
+            })
+            .collect();
+        let bytes = decode_base64url(&token)?;
+        return serde_json::from_slice::<PortableClientBundle>(&bytes)
+            .map_err(|e| format!("解析分享码失败: {e}"));
+    }
+    serde_json::from_str::<PortableClientBundle>(trimmed)
+        .map_err(|e| format!("格式无法识别，请粘贴完整的 FineDesk 分享码或 JSON 配置: {e}"))
 }
