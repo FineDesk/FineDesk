@@ -664,20 +664,114 @@ pub async fn auto_init_sunshine_now(app: AppHandle) -> Result<HostPairingStatusV
 pub async fn launch_tailscale_login() -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::io::{BufRead, BufReader};
         use std::os::windows::process::CommandExt;
         use std::path::Path;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let cli = Path::new(r"C:\Program Files\Tailscale\tailscale.exe");
-        if cli.is_file() {
-            let _ = Command::new(cli)
-                .args(["up", "--unattended"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-            return Ok(());
+        if !cli.is_file() {
+            return Err("未找到跨网安全私网组件，请先一键离线安装。".into());
         }
-        Err("未找到跨网安全私网组件，请先一键离线安装。".into())
+
+        // Run `tailscale up --unattended` silently without spawning `tailscale-ipn.exe`,
+        // capture its printed `https://login.tailscale.com/...` auth URL, and open the browser directly.
+        let mut child = Command::new(cli)
+            .args(["up", "--unattended"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动跨网登录流程失败: {e}"))?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let extract_auth_url = |line: &str| -> Option<String> {
+            for prefix in ["https://login.tailscale.com/", "https://controlplane.tailscale.com/"] {
+                if let Some(pos) = line.find(prefix) {
+                    let url: String = line[pos..]
+                        .chars()
+                        .take_while(|c| {
+                            !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '&' | '|' | ';')
+                        })
+                        .collect();
+                    if url.len() > prefix.len() {
+                        return Some(url);
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(stdout) = child.stdout.take() {
+            let tx1 = tx.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(url) = extract_auth_url(&line) {
+                        let _ = tx1.send(url);
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx2 = tx;
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(url) = extract_auth_url(&line) {
+                        let _ = tx2.send(url);
+                    }
+                }
+            });
+        }
+
+        // Wait up to 10s for the auth URL (or early clean exit if already authenticated)
+        let opened_url = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut opened = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok(url) = rx.recv_timeout(Duration::from_millis(200)) {
+                    let _ = Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                    opened = true;
+                    break;
+                }
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+            }
+            // Keep child waiting cleanly in background if auth is still in progress
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            opened
+        })
+        .await
+        .unwrap_or(false);
+
+        // Fallback: if `tailscale status --json` already exposes AuthURL (e.g. NeedsLogin), open it
+        if !opened_url {
+            if let Ok(out) = Command::new(cli)
+                .args(["status", "--json"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(url) = v.get("AuthURL").and_then(|u| u.as_str()) {
+                        if url.starts_with("https://login.tailscale.com/") {
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "", url])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
     #[cfg(not(windows))]
     {
