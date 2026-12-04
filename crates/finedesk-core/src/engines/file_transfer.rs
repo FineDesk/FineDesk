@@ -11,8 +11,9 @@ use tokio::net::TcpStream;
 
 use crate::engines::pairing_bridge::{PAIRING_BRIDGE_PORT, PairingBridgeState};
 
-/// Maximum allowed single file transfer size (4 GiB) to prevent disk exhaustion attacks.
+/// Maximum allowed single file or folder transfer size (4 GiB) to prevent disk exhaustion attacks.
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_FOLDER_FILES: u32 = 20_000;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,10 @@ pub struct IncomingFileReceived {
     pub sender_name: String,
     pub sender_ip: String,
     pub received_at: String,
+    #[serde(default)]
+    pub is_folder: bool,
+    #[serde(default)]
+    pub item_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +39,10 @@ pub struct FileUploadResponse {
     pub size_bytes: u64,
     pub sha256: Option<String>,
     pub message: String,
+    #[serde(default)]
+    pub is_folder: bool,
+    #[serde(default)]
+    pub item_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +51,7 @@ pub struct FileTransferProgress {
     pub sent_bytes: u64,
     pub total_bytes: u64,
     pub speed_mbps: f64,
-    pub stage: String, // "hashing" | "uploading" | "verifying" | "done"
+    pub stage: String, // "packing" | "hashing" | "uploading" | "verifying" | "done"
 }
 
 /// Default folder for received P2P files:
@@ -185,6 +194,227 @@ pub fn allocate_unique_dest_path(dir: &Path, clean_name: &str) -> PathBuf {
     dir.join(format!("{stamp}_{clean_name}"))
 }
 
+/// Pack a local folder into a zero-compression (`Stored`) temporary ZIP under `D:\FineDesk-Received\.staging\`
+/// (falling back to OS temp dir) so LAN transfer runs at full disk/wire speed without CPU bottleneck.
+/// Symlinks/junctions are skipped safely to avoid escaping the selected folder or infinite recursion.
+pub fn pack_folder_to_temp_zip(folder_path: &Path) -> Result<(PathBuf, String, u64, u32), String> {
+    if !folder_path.is_dir() {
+        return Err("所选路径不是有效文件夹".into());
+    }
+    let folder_name = folder_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法识别待发送文件夹名称（不支持直接发送整个磁盘根目录）".to_string())?
+        .to_string();
+
+    let staging_dir = default_received_files_dir().join(".finedesk-staging");
+    let staging_dir = if std::fs::create_dir_all(&staging_dir).is_ok() {
+        staging_dir
+    } else {
+        std::env::temp_dir()
+    };
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_zip = staging_dir.join(format!("folder_{}_{}.zip", std::process::id(), nonce));
+
+    let out_file = std::fs::File::create(&temp_zip)
+        .map_err(|e| format!("创建文件夹临时打包文件失败: {e}"))?;
+    let mut zip = zip::ZipWriter::new(out_file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+
+    let mut stack: Vec<(PathBuf, String)> = vec![(folder_path.to_path_buf(), String::new())];
+    let mut total_bytes: u64 = 0;
+    let mut file_count: u32 = 0;
+
+    let res: Result<(), String> = (|| {
+        while let Some((cur_dir, rel_prefix)) = stack.pop() {
+            let entries = std::fs::read_dir(&cur_dir)
+                .map_err(|e| format!("读取文件夹内容失败 ({}): {e}", cur_dir.display()))?;
+            let mut has_children = false;
+
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| format!("遍历目录项失败: {e}"))?;
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| format!("读取文件类型失败: {e}"))?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.is_empty() {
+                    continue;
+                }
+                has_children = true;
+                let rel_path = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                if ft.is_dir() {
+                    stack.push((entry.path(), rel_path));
+                } else if ft.is_file() {
+                    file_count += 1;
+                    if file_count > MAX_FOLDER_FILES {
+                        return Err(format!(
+                            "文件夹内文件数量超过安全上限（{MAX_FOLDER_FILES} 个），建议先分批或打包发送"
+                        ));
+                    }
+                    let meta = entry
+                        .metadata()
+                        .map_err(|e| format!("读取子文件信息失败: {e}"))?;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    if total_bytes > MAX_FILE_TRANSFER_BYTES {
+                        return Err("文件夹总大小超过 4 GB 传输上限".into());
+                    }
+
+                    zip.start_file(&rel_path, opts)
+                        .map_err(|e| format!("写入打包条目失败 ({rel_path}): {e}"))?;
+                    let mut src = std::fs::File::open(entry.path())
+                        .map_err(|e| format!("打开子文件失败 ({rel_path}): {e}"))?;
+                    std::io::copy(&mut src, &mut zip)
+                        .map_err(|e| format!("打包子文件数据失败 ({rel_path}): {e}"))?;
+                }
+            }
+
+            if !has_children && !rel_prefix.is_empty() {
+                zip.add_directory(format!("{rel_prefix}/"), opts)
+                    .map_err(|e| format!("写入空目录失败 ({rel_prefix}): {e}"))?;
+            }
+        }
+        zip.finish().map_err(|e| format!("封装文件夹数据失败: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&temp_zip);
+        return Err(err);
+    }
+
+    Ok((temp_zip, folder_name, total_bytes, file_count))
+}
+
+/// Safely extract a received folder ZIP archive into `dest_dir`, blocking Zip-Slip path traversal,
+/// drive prefixes, absolute paths, and Windows reserved filenames.
+pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32, String> {
+    let file =
+        std::fs::File::open(zip_path).map_err(|e| format!("打开已接收文件夹包失败: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("文件夹数据包格式校验失败: {e}"))?;
+
+    if archive.len() > (MAX_FOLDER_FILES as usize) * 2 {
+        return Err("文件夹包含条目过多，已拦截".into());
+    }
+
+    std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
+
+    let mut extracted_files: u32 = 0;
+    let mut total_unpacked: u64 = 0;
+
+    let res: Result<(), String> = (|| {
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("读取文件夹条目失败: {e}"))?;
+            let Some(enclosed) = entry.enclosed_name() else {
+                return Err("拦截到非法路径穿越条目".into());
+            };
+            let mut safe_rel = PathBuf::new();
+            for comp in enclosed.components() {
+                match comp {
+                    std::path::Component::Normal(os) => {
+                        let s = os.to_string_lossy();
+                        let clean = sanitize_incoming_filename(&s)?;
+                        safe_rel.push(clean);
+                    }
+                    _ => return Err("拦截到非法目录组件".into()),
+                }
+            }
+            if safe_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = dest_dir.join(&safe_rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("创建子目录失败: {e}"))?;
+            } else {
+                total_unpacked = total_unpacked.saturating_add(entry.size());
+                if total_unpacked > MAX_FILE_TRANSFER_BYTES {
+                    return Err("解压后文件夹体积超出 4 GB 安全上限，已中止".into());
+                }
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建父级目录失败: {e}"))?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)
+                    .map_err(|e| format!("写入子文件失败: {e}"))?;
+                std::io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("还原文件数据失败: {e}"))?;
+                extracted_files += 1;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        let _ = std::fs::remove_dir_all(dest_dir);
+        return Err(err);
+    }
+
+    Ok(extracted_files)
+}
+
+/// Inspect a local file or folder recursively (bounded by safety limit) for UI preview before transfer.
+pub fn summarize_local_transfer_item(path: &Path) -> Result<(String, u64, bool, u32), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取路径信息: {e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    if meta.is_file() {
+        return Ok((name, meta.len(), false, 1));
+    }
+    if !meta.is_dir() {
+        return Err("仅支持发送常规文件或文件夹".into());
+    }
+    let mut total_bytes: u64 = 0;
+    let mut file_count: u32 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                file_count = file_count.saturating_add(1);
+                if let Ok(m) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                }
+                if file_count >= MAX_FOLDER_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((name, total_bytes, true, file_count))
+}
+
 async fn write_json_response(
     stream: &mut TcpStream,
     status_line: &str,
@@ -218,6 +448,8 @@ pub async fn handle_streaming_file_upload<G>(
         size_bytes: 0,
         sha256: None,
         message: msg,
+        is_folder: false,
+        item_count: 0,
     };
 
     // 1. Rate limit & password check before touching filesystem or draining payload
@@ -487,18 +719,46 @@ pub async fn handle_streaming_file_upload<G>(
         return;
     }
 
-    // 6. Move `.part` to non-colliding final destination path (never overwrite existing files)
+    let is_folder = headers
+        .get("x-finedesk-transfer-kind")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("folder"));
+
+    // 6. Finalize: extract folder tree safely OR atomically move single file (never overwrite existing)
     let dest_path = allocate_unique_dest_path(&receive_dir, &clean_name);
-    if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+    let item_count: u32 = if is_folder {
+        let part_clone = part_path.clone();
+        let dest_clone = dest_path.clone();
+        let extract_res =
+            tokio::task::spawn_blocking(move || extract_folder_zip_safely(&part_clone, &dest_clone))
+                .await
+                .map_err(|e| format!("解包文件夹任务异常: {e}"))
+                .and_then(|r| r);
         let _ = tokio::fs::remove_file(&part_path).await;
-        write_json_response(
-            &mut stream,
-            "500 Internal Server Error",
-            &err_resp("error", format!("保存最终文件失败: {e}")),
-        )
-        .await;
-        return;
-    }
+        match extract_res {
+            Ok(cnt) => cnt,
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &err_resp("error", e),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            write_json_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &err_resp("error", format!("保存最终文件失败: {e}")),
+            )
+            .await;
+            return;
+        }
+        1
+    };
 
     let final_name = dest_path
         .file_name()
@@ -515,6 +775,8 @@ pub async fn handle_streaming_file_upload<G>(
         sender_name,
         sender_ip: peer.ip().to_string(),
         received_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+        is_folder,
+        item_count,
     });
 
     write_json_response(
@@ -526,13 +788,19 @@ pub async fn handle_streaming_file_upload<G>(
             file_name: Some(final_name),
             size_bytes: received,
             sha256: Some(actual_sha),
-            message: "文件传输完成且 SHA256 校验通过".into(),
+            message: if is_folder {
+                format!("文件夹已送达并原样还原（共 {item_count} 个文件，SHA256 校验通过）")
+            } else {
+                "文件传输完成且 SHA256 校验通过".into()
+            },
+            is_folder,
+            item_count,
         },
     )
     .await;
 }
 
-/// Stream a local file directly to a peer's FineDesk bridge (`http://<host_ip>:47995/v1/file-upload`)
+/// Stream a local file or folder directly to a peer's FineDesk bridge (`http://<host_ip>:47995/v1/file-upload`)
 /// with O(1) memory footprint, SHA256 verification, and real-time MB/s progress callbacks.
 pub async fn send_file_to_peer<F>(
     host_ip: &str,
@@ -559,7 +827,76 @@ pub async fn send_file_to_peer_on_port<F>(
     host_ip: &str,
     port: u16,
     access_password: &str,
+    local_path: &Path,
+    sender_name: &str,
+    on_progress: F,
+) -> Result<FileUploadResponse, String>
+where
+    F: Fn(FileTransferProgress) + Send + Sync,
+{
+    let meta = tokio::fs::metadata(local_path)
+        .await
+        .map_err(|e| format!("无法读取待发送路径: {e}"))?;
+
+    let mut temp_archive_to_cleanup: Option<PathBuf> = None;
+    let (source_file_path, display_name, is_folder) = if meta.is_dir() {
+        let dir_label = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("文件夹")
+            .to_string();
+        on_progress(FileTransferProgress {
+            file_name: dir_label,
+            sent_bytes: 0,
+            total_bytes: 0,
+            speed_mbps: 0.0,
+            stage: "packing".into(),
+        });
+        let path_owned = local_path.to_path_buf();
+        let (zip_path, folder_name, _raw_bytes, _count) =
+            tokio::task::spawn_blocking(move || pack_folder_to_temp_zip(&path_owned))
+                .await
+                .map_err(|e| format!("打包文件夹任务异常: {e}"))??;
+        temp_archive_to_cleanup = Some(zip_path.clone());
+        (zip_path, folder_name, true)
+    } else if meta.is_file() {
+        let name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "无法识别待发送文件名".to_string())?
+            .to_string();
+        (local_path.to_path_buf(), name, false)
+    } else {
+        return Err("仅支持发送常规文件或文件夹".into());
+    };
+
+    let res = send_prepared_payload_on_port(
+        host_ip,
+        port,
+        access_password,
+        &source_file_path,
+        &display_name,
+        is_folder,
+        sender_name,
+        on_progress,
+    )
+    .await;
+
+    if let Some(tmp_zip) = temp_archive_to_cleanup {
+        let _ = tokio::fs::remove_file(tmp_zip).await;
+    }
+
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_prepared_payload_on_port<F>(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
     local_file_path: &Path,
+    file_name: &str,
+    is_folder: bool,
     sender_name: &str,
     on_progress: F,
 ) -> Result<FileUploadResponse, String>
@@ -569,19 +906,11 @@ where
     let meta = tokio::fs::metadata(local_file_path)
         .await
         .map_err(|e| format!("无法读取待发送文件: {e}"))?;
-    if !meta.is_file() {
-        return Err("请选择单个文件（暂不支持直接发送文件夹，可先压缩为 ZIP）".into());
-    }
     let total_bytes = meta.len();
     if total_bytes > MAX_FILE_TRANSFER_BYTES {
-        return Err("单个文件超过 4 GB 传输上限".into());
+        return Err("待传输内容超过 4 GB 安全上限".into());
     }
-
-    let file_name = local_file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无法识别待发送文件名".to_string())?
-        .to_string();
+    let file_name = file_name.to_string();
 
     // Pass 1: Compute SHA256 incrementally
     on_progress(FileTransferProgress {
@@ -620,6 +949,7 @@ where
 
     let enc_name = percent_encode_utf8(&file_name);
     let enc_sender = percent_encode_utf8(sender_name);
+    let kind_hdr = if is_folder { "folder" } else { "file" };
     let req_headers = format!(
         "POST /v1/file-upload HTTP/1.1\r\n\
          Host: {clean_ip}:{port}\r\n\
@@ -628,6 +958,7 @@ where
          Expect: 100-continue\r\n\
          X-FineDesk-Password: {}\r\n\
          X-FineDesk-Filename: {enc_name}\r\n\
+         X-FineDesk-Transfer-Kind: {kind_hdr}\r\n\
          X-FineDesk-Sha256: {sha256_hex}\r\n\
          X-FineDesk-Sender: {enc_sender}\r\n\
          Connection: close\r\n\r\n",
@@ -749,10 +1080,11 @@ where
         });
     }
 
-    // Read HTTP response (max 64 KB)
+    // Read HTTP response (max 64 KB; allow extra time when receiver unpacks a large folder)
     let mut resp_bytes = Vec::new();
     let mut resp_chunk = [0u8; 4096];
-    let read_all = tokio::time::timeout(Duration::from_secs(15), async {
+    let resp_timeout_secs = if is_folder { 120 } else { 20 };
+    let read_all = tokio::time::timeout(Duration::from_secs(resp_timeout_secs), async {
         loop {
             match stream.read(&mut resp_chunk).await {
                 Ok(0) => break,

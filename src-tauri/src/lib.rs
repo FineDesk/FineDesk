@@ -5,9 +5,11 @@ mod stream_manager;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
+use finedesk_core::engines::chat::{ChatMessage, IncomingChatMessage};
 use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::installer::{
     default_moonlight_runtime_dir, extract_moonlight_zip, inspect_moonlight_runtime,
@@ -15,10 +17,11 @@ use finedesk_core::engines::installer::{
 };
 use finedesk_core::engines::pairing_bridge::{PAIRING_BRIDGE_PORT, run_pairing_bridge_listener};
 use finedesk_core::engines::sunshine_api::{
-    SunshineAuthState, auto_initialize_sunshine_credentials, probe_sunshine_auth_state,
+    SunshineAuthState, auto_initialize_sunshine_credentials, close_active_sunshine_app,
+    probe_sunshine_auth_state, probe_sunshine_serverinfo_busy,
 };
 
-use state::{AppState, save_host_pairing_config};
+use state::{AppState, append_chat_message, save_host_pairing_config};
 
 /// Start the unified FineDesk local bridge listener on `0.0.0.0:47995` once.
 /// Every accepted socket is strictly gated by `is_allowed_peer(peer_ip, cfg.allow_lan_pairing)`
@@ -60,13 +63,66 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
                 list.insert(0, file_ev.clone());
                 list.truncate(10);
             }
-            let _ = h_file.emit("host://file-received", file_ev);
+            let _ = h_file.emit("host://file-received", file_ev.clone());
+
+            // Mirror received file/folder directly into the P2P chat timeline with this sender
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let chat_msg = ChatMessage {
+                id: format!("file-in-{now_ms}-{}", file_ev.sha256.chars().take(8).collect::<String>()),
+                peer_ip: file_ev.sender_ip.clone(),
+                sender_name: file_ev.sender_name.clone(),
+                direction: "incoming".into(),
+                kind: if file_ev.is_folder { "folder" } else { "file" }.into(),
+                text: if file_ev.is_folder {
+                    format!("发来文件夹「{}」（共 {} 个文件）", file_ev.file_name, file_ev.item_count)
+                } else {
+                    format!("发来文件「{}」", file_ev.file_name)
+                },
+                file_name: Some(file_ev.file_name),
+                file_path: Some(file_ev.saved_path),
+                size_bytes: Some(file_ev.size_bytes),
+                item_count: Some(file_ev.item_count),
+                timestamp: file_ev.received_at,
+                created_at_ms: now_ms,
+            };
+            if let Ok(saved) = append_chat_message(chat_msg) {
+                let _ = h_file.emit("host://chat-received", saved);
+            }
+        });
+
+        let h_chat = app.clone();
+        let on_chat_received = Arc::new(move |msg: IncomingChatMessage| {
+            let chat_msg = ChatMessage {
+                id: msg.id,
+                peer_ip: msg.sender_ip,
+                sender_name: msg.sender_name,
+                direction: "incoming".into(),
+                kind: "text".into(),
+                text: msg.text,
+                file_name: None,
+                file_path: None,
+                size_bytes: None,
+                item_count: None,
+                timestamp: msg.timestamp,
+                created_at_ms: msg.created_at_ms,
+            };
+            if let Ok(saved) = append_chat_message(chat_msg) {
+                let _ = h_chat.emit("host://chat-received", saved);
+            }
         });
 
         let addr = SocketAddr::new(ip, PAIRING_BRIDGE_PORT);
-        let _ =
-            run_pairing_bridge_listener(addr, bridge_state, on_incoming_pair, on_file_received)
-                .await;
+        let _ = run_pairing_bridge_listener(
+            addr,
+            bridge_state,
+            on_incoming_pair,
+            on_file_received,
+            on_chat_received,
+        )
+        .await;
     });
 }
 
@@ -126,6 +182,57 @@ pub fn run() {
                 }
             });
 
+            // 4. Host-side automatic paused-session cleanup watcher:
+            //    When a remote controller disconnects without calling `/v1/session-close`, Sunshine
+            //    drops UDP 47998/47999 immediately but leaves Desktop in `SUNSHINE_SERVER_BUSY` (paused).
+            //    After 3 seconds with zero active stream, silently call `POST /api/apps/close` so the
+            //    Host returns cleanly to idle with zero manual click required.
+            let h_clean = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut paused_since: Option<Instant> = None;
+                let mut last_auto_close: Option<Instant> = None;
+                let mut ticker = tokio::time::interval(Duration::from_millis(1500));
+                loop {
+                    ticker.tick().await;
+                    let creds = {
+                        let st = h_clean.state::<AppState>();
+                        let cfg = st.pairing_bridge.get_config();
+                        match (cfg.sunshine_username, cfg.sunshine_password) {
+                            (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => {
+                                Some((u, p))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let Some((u, p)) = creds else {
+                        paused_since = None;
+                        continue;
+                    };
+
+                    let (udp_active, (busy, _)) = tokio::join!(
+                        tokio::task::spawn_blocking(
+                            finedesk_core::platform::is_sunshine_udp_stream_active
+                        ),
+                        probe_sunshine_serverinfo_busy(),
+                    );
+                    let active_streaming = udp_active.unwrap_or(false);
+                    if active_streaming || !busy {
+                        paused_since = None;
+                        continue;
+                    }
+
+                    let since = *paused_since.get_or_insert_with(Instant::now);
+                    let cooldown_ok = last_auto_close
+                        .map(|t| t.elapsed() >= Duration::from_secs(6))
+                        .unwrap_or(true);
+                    if since.elapsed() >= Duration::from_secs(3) && cooldown_ok {
+                        last_auto_close = Some(Instant::now());
+                        let _ = close_active_sunshine_app(&u, &p).await;
+                        paused_since = None;
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -162,9 +269,16 @@ pub fn run() {
             commands::client::launch_rdp_fallback,
             commands::client::ping_device_latency,
             commands::client::pick_local_file_to_send,
+            commands::client::pick_local_files_to_send,
+            commands::client::pick_local_folder_to_send,
+            commands::client::inspect_local_paths,
             commands::client::get_saved_peer_password_hosts,
             commands::client::clear_saved_peer_password,
             commands::client::send_file_to_device,
+            commands::client::send_chat_text,
+            commands::client::get_chat_history,
+            commands::client::get_all_chat_histories,
+            commands::client::clear_chat_history,
             commands::client::is_stream_active,
             commands::client::negotiate_card_launch,
             commands::client::get_tailscale_status,

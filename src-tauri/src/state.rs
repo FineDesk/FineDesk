@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use finedesk_core::engines::chat::ChatMessage;
 use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::pairing_bridge::{HostPairingConfig, PairingBridgeState};
 
@@ -47,7 +48,6 @@ pub struct ManagedStreamProcess {
     pub pid: u32,
     pub host_name: String,
     pub host_ip: String,
-    pub runtime_dir: PathBuf,
 }
 
 pub fn host_pairing_config_path() -> PathBuf {
@@ -234,6 +234,95 @@ pub fn list_saved_peer_password_hosts() -> Vec<String> {
 
 pub fn clear_peer_access_password(host_ip: &str) -> Result<(), String> {
     clear_peer_access_password_at(&peer_secrets_store_path(), host_ip)
+}
+
+static CHAT_HISTORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const MAX_CHAT_MESSAGES_PER_PEER: usize = 200;
+
+fn chat_history_lock() -> &'static Mutex<()> {
+    CHAT_HISTORY_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn chat_history_store_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("finedesk-data").join("chat-history.json")
+}
+
+fn read_chat_map(path: &Path) -> BTreeMap<String, Vec<ChatMessage>> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, Vec<ChatMessage>>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_chat_map(path: &Path, map: &BTreeMap<String, Vec<ChatMessage>>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建聊天记录目录失败: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(map).map_err(|e| format!("序列化聊天记录失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("保存聊天记录失败: {e}"))
+}
+
+pub fn append_chat_message(msg: ChatMessage) -> Result<ChatMessage, String> {
+    let key = normalize_peer_key(&msg.peer_ip);
+    if key.is_empty() {
+        return Ok(msg);
+    }
+    let path = chat_history_store_path();
+    let _guard = chat_history_lock()
+        .lock()
+        .map_err(|_| "聊天存储锁异常".to_string())?;
+    let mut map = read_chat_map(&path);
+    let list = map.entry(key).or_default();
+    if !list.iter().any(|existing| existing.id == msg.id) {
+        list.push(msg.clone());
+        if list.len() > MAX_CHAT_MESSAGES_PER_PEER {
+            let drain_count = list.len() - MAX_CHAT_MESSAGES_PER_PEER;
+            list.drain(0..drain_count);
+        }
+        write_chat_map(&path, &map)?;
+    }
+    Ok(msg)
+}
+
+pub fn load_chat_history(peer_ip: &str) -> Vec<ChatMessage> {
+    let key = normalize_peer_key(peer_ip);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let Ok(_guard) = chat_history_lock().lock() else {
+        return Vec::new();
+    };
+    read_chat_map(&chat_history_store_path())
+        .remove(&key)
+        .unwrap_or_default()
+}
+
+pub fn load_all_chat_histories() -> BTreeMap<String, Vec<ChatMessage>> {
+    let Ok(_guard) = chat_history_lock().lock() else {
+        return BTreeMap::new();
+    };
+    read_chat_map(&chat_history_store_path())
+}
+
+pub fn clear_chat_history_for_peer(peer_ip: &str) -> Result<(), String> {
+    let key = normalize_peer_key(peer_ip);
+    if key.is_empty() {
+        return Ok(());
+    }
+    let path = chat_history_store_path();
+    let _guard = chat_history_lock()
+        .lock()
+        .map_err(|_| "聊天存储锁异常".to_string())?;
+    let mut map = read_chat_map(&path);
+    if map.remove(&key).is_some() {
+        write_chat_map(&path, &map)?;
+    }
+    Ok(())
 }
 
 pub struct AppState {

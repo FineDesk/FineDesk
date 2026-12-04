@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
+  ChatMessage,
   DeviceCard,
   DiagnosticExportResult,
   FileUploadResponse,
@@ -207,6 +208,18 @@ export function pickLocalFileToSend(): Promise<PickedFileInfo | null> {
   return invoke<PickedFileInfo | null>("pick_local_file_to_send");
 }
 
+export function pickLocalFilesToSend(): Promise<PickedFileInfo[]> {
+  return invoke<PickedFileInfo[]>("pick_local_files_to_send");
+}
+
+export function pickLocalFolderToSend(): Promise<PickedFileInfo | null> {
+  return invoke<PickedFileInfo | null>("pick_local_folder_to_send");
+}
+
+export function inspectLocalPaths(paths: string[]): Promise<PickedFileInfo[]> {
+  return invoke<PickedFileInfo[]>("inspect_local_paths", { paths });
+}
+
 export function getSavedPeerPasswordHosts(): Promise<string[]> {
   return invoke<string[]>("get_saved_peer_password_hosts");
 }
@@ -225,6 +238,30 @@ export function sendFileToDevice(
     accessPassword,
     localFilePath,
   });
+}
+
+export function sendChatText(
+  hostIp: string,
+  accessPassword: string | null,
+  text: string,
+): Promise<ChatMessage> {
+  return invoke<ChatMessage>("send_chat_text", {
+    hostIp,
+    accessPassword,
+    text,
+  });
+}
+
+export function getChatHistory(hostIp: string): Promise<ChatMessage[]> {
+  return invoke<ChatMessage[]>("get_chat_history", { hostIp });
+}
+
+export function getAllChatHistories(): Promise<Record<string, ChatMessage[]>> {
+  return invoke<Record<string, ChatMessage[]>>("get_all_chat_histories");
+}
+
+export function clearChatHistory(hostIp: string): Promise<void> {
+  return invoke<void>("clear_chat_history", { hostIp });
 }
 
 export function stopActiveStream(): Promise<void> {

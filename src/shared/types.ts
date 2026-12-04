@@ -256,6 +256,8 @@ export interface IncomingFileReceived {
   sender_name: string;
   sender_ip: string;
   received_at: string;
+  is_folder?: boolean;
+  item_count?: number;
 }
 
 export interface FileUploadResponse {
@@ -265,6 +267,8 @@ export interface FileUploadResponse {
   size_bytes: number;
   sha256: string | null;
   message: string;
+  is_folder?: boolean;
+  item_count?: number;
 }
 
 export interface FileTransferProgress {
@@ -272,13 +276,30 @@ export interface FileTransferProgress {
   sent_bytes: number;
   total_bytes: number;
   speed_mbps: number;
-  stage: string; // "hashing" | "uploading" | "verifying" | "done"
+  stage: string; // "packing" | "hashing" | "uploading" | "verifying" | "done"
 }
 
 export interface PickedFileInfo {
   path: string;
   file_name: string;
   size_bytes: number;
+  is_folder: boolean;
+  item_count: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  peer_ip: string;
+  sender_name: string;
+  direction: "outgoing" | "incoming" | string;
+  kind: "text" | "file" | "folder" | string;
+  text: string;
+  file_name: string | null;
+  file_path: string | null;
+  size_bytes: number | null;
+  item_count: number | null;
+  timestamp: string;
+  created_at_ms: number;
 }
 
 export interface HostSetupProgressEvent {

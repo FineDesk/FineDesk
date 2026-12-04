@@ -164,6 +164,30 @@ pub fn pick_local_file_dialog(title: &str) -> Option<String> {
     }
 }
 
+pub fn pick_local_files_dialog(title: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::dialog::pick_local_files_dialog(title)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Vec::new()
+    }
+}
+
+pub fn pick_local_folder_dialog(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::dialog::pick_local_folder_dialog(title)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        None
+    }
+}
+
 pub fn configure_overlay_window_native(hwnd_raw: isize) -> Result<(), String> {
     #[cfg(windows)]
     {

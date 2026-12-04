@@ -15,10 +15,10 @@
         "label": "main",
         "title": "FineDesk",
         "url": "index.html",
-        "width": 920,
-        "height": 640,
-        "minWidth": 780,
-        "minHeight": 560,
+        "width": 980,
+        "height": 660,
+        "minWidth": 820,
+        "minHeight": 580,
         "center": true,
         "resizable": true
       }

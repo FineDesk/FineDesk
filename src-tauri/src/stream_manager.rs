@@ -10,12 +10,12 @@ use finedesk_core::engines::installer::{
     inspect_moonlight_runtime, load_moonlight_component,
 };
 use finedesk_core::engines::moonlight::{
-    build_pair_launch_spec, build_quit_launch_spec, build_stream_launch_spec,
-    ensure_portable_config, is_host_paired_in_ini,
+    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_config, is_host_paired_in_ini,
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
     PairRequestPayload, poll_remote_pair_status, probe_remote_bridge, send_remote_pair_request,
+    send_remote_session_close,
 };
 use finedesk_core::engines::tailscale::ping_tailscale_peer;
 use finedesk_core::model::{DeviceCard, StreamLaunchConfig};
@@ -415,7 +415,6 @@ pub async fn start_managed_stream(
             pid,
             host_name: card.name.clone(),
             host_ip: cfg.host.clone(),
-            runtime_dir: runtime_dir.clone(),
         });
     }
 
@@ -464,6 +463,10 @@ pub async fn start_managed_stream(
             };
 
             if !still_running {
+                let ip_to_close = host_ip.clone();
+                tauri::async_runtime::spawn(async move {
+                    notify_host_session_close_if_saved(&ip_to_close).await;
+                });
                 let _ = destroy_overlay_window(&app_handle);
                 let _ = app_handle.emit(
                     "stream://state-changed",
@@ -515,20 +518,27 @@ pub async fn start_managed_stream(
     Ok(cfg)
 }
 
-/// Gracefully terminate the active Moonlight stream so Sunshine triggers its 1.5s display revert.
+/// Best-effort headless notification to the remote FineDesk host (`:47995/v1/session-close`)
+/// so Sunshine closes its paused `Desktop` app immediately without popping up Moonlight's Qt GUI.
+async fn notify_host_session_close_if_saved(host_ip: &str) {
+    if let Some(pwd) = crate::state::load_peer_access_password(host_ip) {
+        let _ = send_remote_session_close(host_ip, &pwd).await;
+    }
+}
+
+/// Gracefully terminate the active Moonlight stream and immediately notify the remote FineDesk host
+/// to close its paused Desktop app so the Host never stays stuck in "后台挂起".
 pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
-    let target_info: Option<(u32, String, PathBuf)> = {
+    let target_info: Option<(u32, String)> = {
         let state = app.state::<AppState>();
         let guard = state
             .managed_stream
             .lock()
             .map_err(|_| "状态锁异常".to_string())?;
-        guard
-            .as_ref()
-            .map(|p| (p.pid, p.host_ip.clone(), p.runtime_dir.clone()))
+        guard.as_ref().map(|p| (p.pid, p.host_ip.clone()))
     };
 
-    if let Some((pid, host_ip, runtime_dir)) = target_info {
+    if let Some((pid, host_ip)) = target_info {
         let _ = tokio::task::spawn_blocking(move || {
             platform::send_stream_hotkey_to_pid(Some(pid), StreamHotkey::QuitStream)
         })
@@ -539,12 +549,7 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
 
         if !exited {
             let _ = platform::close_window_by_pid(pid);
-            let quit_spec = build_quit_launch_spec(&runtime_dir, &host_ip);
-            let _ = Command::new(&quit_spec.executable)
-                .current_dir(&quit_spec.working_dir)
-                .args(&quit_spec.args)
-                .spawn();
-            tokio::time::sleep(Duration::from_millis(550)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
             exited = check_exited(app, pid);
         }
 
@@ -557,6 +562,9 @@ pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
                 }
             }
         }
+
+        // Notify host headlessly over port 47995 to close Sunshine Desktop app right away
+        notify_host_session_close_if_saved(&host_ip).await;
     }
 
     let _ = destroy_overlay_window(app);

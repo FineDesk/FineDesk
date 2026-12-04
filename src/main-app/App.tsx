@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import ChatDrawer from "./ChatDrawer";
 import {
   AlertTriangle,
   AppWindow,
@@ -14,12 +16,15 @@ import {
   EyeOff,
   FileCheck2,
   FileUp,
+  Folder,
   FolderArchive,
   FolderOpen,
+  FolderUp,
   KeyRound,
   Laptop,
   Lock,
   Maximize2,
+  MessageSquare,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -56,12 +61,14 @@ import {
   disconnectIncomingHostSession,
   exportDiagnosticsZip,
   exportPortableBundle,
+  getAllChatHistories,
   getHostIncomingSessionStatus,
   getHostPairingStatus,
   getHostSetupOverview,
   getMoonlightRuntimeStatus,
   getReceivedFiles,
   getSavedPeerPasswordHosts,
+  inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
@@ -73,7 +80,8 @@ import {
   openOverlayPreview,
   openReceivedFilesDir,
   pairHostDevice,
-  pickLocalFileToSend,
+  pickLocalFilesToSend,
+  pickLocalFolderToSend,
   pingDeviceLatency,
   previewSunshineConfDiff,
   revealFileInExplorer,
@@ -87,6 +95,7 @@ import {
   updateHostAccessPassword,
 } from "../shared/api";
 import type {
+  ChatMessage,
   CheckSeverity,
   DeviceCard,
   DiagnosticExportResult,
@@ -233,20 +242,45 @@ export default function App() {
   const [copiedHostPwd, setCopiedHostPwd] = useState(false);
   const [copiedIpKey, setCopiedIpKey] = useState<string | null>(null);
 
-  // P1-2 & Step 1: Fast P2P file transfer + DPAPI remembered peer passwords + host active incoming session
+  // P1-2, Step 1 & Step 2: Fast P2P file/folder batch transfer + DPAPI passwords + P2P Chat + Host incoming session
   const [receivedFiles, setReceivedFiles] = useState<IncomingFileReceived[]>([]);
   const [savedPwdHosts, setSavedPwdHosts] = useState<string[]>([]);
   const [incomingSession, setIncomingSession] = useState<HostIncomingSessionStatus | null>(null);
   const [disconnectingIncoming, setDisconnectingIncoming] = useState(false);
   const [fileModalCard, setFileModalCard] = useState<DeviceCard | null>(null);
-  const [pickedFile, setPickedFile] = useState<PickedFileInfo | null>(null);
+  const [queuedFiles, setQueuedFiles] = useState<PickedFileInfo[]>([]);
   const [filePathInput, setFilePathInput] = useState("");
   const [filePwdInput, setFilePwdInput] = useState("");
   const [overrideFilePwd, setOverrideFilePwd] = useState(false);
   const [sendingFile, setSendingFile] = useState(false);
+  const [fileBatchIndex, setFileBatchIndex] = useState<{ current: number; total: number } | null>(
+    null,
+  );
   const [fileProgress, setFileProgress] = useState<FileTransferProgress | null>(null);
-  const [fileResult, setFileResult] = useState<FileUploadResponse | null>(null);
+  const [fileBatchResults, setFileBatchResults] = useState<FileUploadResponse[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  // Step 2: WeChat/QQ-style P2P Chat Drawer state
+  const [chatHistories, setChatHistories] = useState<Record<string, ChatMessage[]>>({});
+  const [unreadChatMap, setUnreadChatMap] = useState<Record<string, number>>({});
+  const [activeChatPeer, setActiveChatPeer] = useState<{ ip: string; name: string } | null>(null);
+  const [incomingChatBanner, setIncomingChatBanner] = useState<{
+    ip: string;
+    name: string;
+    preview: string;
+  } | null>(null);
+  const [dragOverWindow, setDragOverWindow] = useState(false);
+  const [chatDroppedItems, setChatDroppedItems] = useState<PickedFileInfo[]>([]);
+  const activeChatPeerRef = useRef<{ ip: string; name: string } | null>(null);
+  const fileModalCardRef = useRef<DeviceCard | null>(null);
+
+  useEffect(() => {
+    activeChatPeerRef.current = activeChatPeer;
+  }, [activeChatPeer]);
+
+  useEffect(() => {
+    fileModalCardRef.current = fileModalCard;
+  }, [fileModalCard]);
 
   // Moonlight fallback setup modal (only if auto-download fails or opened from Diagnostics)
   const [showRuntimeModal, setShowRuntimeModal] = useState(false);
@@ -317,6 +351,7 @@ export default function App() {
         recFiles,
         pwdHosts,
         incomingSt,
+        allChats,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -327,6 +362,7 @@ export default function App() {
         getReceivedFiles().catch(() => [] as IncomingFileReceived[]),
         getSavedPeerPasswordHosts().catch(() => [] as string[]),
         getHostIncomingSessionStatus().catch(() => null),
+        getAllChatHistories().catch(() => ({}) as Record<string, ChatMessage[]>),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -336,6 +372,7 @@ export default function App() {
       setReceivedFiles(recFiles);
       setSavedPwdHosts(pwdHosts);
       setIncomingSession(incomingSt);
+      setChatHistories(allChats);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -399,7 +436,36 @@ export default function App() {
     });
     const unlistenFileReceived = listen<IncomingFileReceived>("host://file-received", (ev) => {
       setReceivedFiles((prev) => [ev.payload, ...prev].slice(0, 5));
-      showToast(`已收到来自 ${ev.payload.sender_name} 的文件：${ev.payload.file_name}`);
+      showToast(
+        ev.payload.is_folder
+          ? `已收到来自 ${ev.payload.sender_name} 的文件夹：${ev.payload.file_name}（共 ${ev.payload.item_count ?? 0} 个文件）`
+          : `已收到来自 ${ev.payload.sender_name} 的文件：${ev.payload.file_name}`,
+      );
+    });
+    const appendChatToState = (msg: ChatMessage, isIncoming: boolean) => {
+      const key = msg.peer_ip.trim().toLowerCase();
+      setChatHistories((prev) => {
+        const cur = prev[key] ?? [];
+        if (cur.some((m) => m.id === msg.id)) return prev;
+        return { ...prev, [key]: [...cur, msg].slice(-200) };
+      });
+      if (isIncoming) {
+        const openedIp = activeChatPeerRef.current?.ip.trim().toLowerCase();
+        if (openedIp !== key) {
+          setUnreadChatMap((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+          if (msg.kind === "text") {
+            const shortPreview = msg.text.length > 36 ? `${msg.text.slice(0, 36)}…` : msg.text;
+            showToast(`「${msg.sender_name}」发来消息：${shortPreview}`);
+            setIncomingChatBanner({ ip: msg.peer_ip, name: msg.sender_name, preview: shortPreview });
+          }
+        }
+      }
+    };
+    const unlistenChatReceived = listen<ChatMessage>("host://chat-received", (ev) => {
+      appendChatToState(ev.payload, true);
+    });
+    const unlistenChatUpdated = listen<ChatMessage>("client://chat-updated", (ev) => {
+      appendChatToState(ev.payload, false);
     });
     const unlistenFileProgress = listen<FileTransferProgress>(
       "client://file-transfer-progress",
@@ -409,6 +475,34 @@ export default function App() {
     );
     const unlistenPeerPwds = listen<string[]>("client://peer-passwords-updated", (ev) => {
       setSavedPwdHosts(ev.payload);
+    });
+    const unlistenDragDrop = getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "enter" || event.payload.type === "over") {
+        setDragOverWindow(true);
+      } else if (event.payload.type === "leave") {
+        setDragOverWindow(false);
+      } else if (event.payload.type === "drop") {
+        setDragOverWindow(false);
+        const paths = event.payload.paths;
+        if (paths && paths.length > 0) {
+          void inspectLocalPaths(paths)
+            .then((items) => {
+              if (items.length === 0) return;
+              if (activeChatPeerRef.current) {
+                setChatDroppedItems(items);
+              } else if (fileModalCardRef.current) {
+                setQueuedFiles((prev) => {
+                  const seen = new Set(prev.map((x) => x.path));
+                  return [...prev, ...items.filter((x) => !seen.has(x.path))];
+                });
+                setFileBatchResults([]);
+              } else {
+                showToast("提示：请先点开目标电脑的「对话」或「传文件」窗口，再把文件/文件夹拖进来");
+              }
+            })
+            .catch(() => {});
+        }
+      }
     });
     const closeMenus = () => setOpenMenuIp(null);
     window.addEventListener("click", closeMenus);
@@ -431,8 +525,11 @@ export default function App() {
       void unlistenPairingUpdated.then((fn) => fn());
       void unlistenSetupProgress.then((fn) => fn());
       void unlistenFileReceived.then((fn) => fn());
+      void unlistenChatReceived.then((fn) => fn());
+      void unlistenChatUpdated.then((fn) => fn());
       void unlistenFileProgress.then((fn) => fn());
       void unlistenPeerPwds.then((fn) => fn());
+      void unlistenDragDrop.then((fn) => fn());
     };
   }, []);
 
@@ -915,14 +1012,29 @@ export default function App() {
   const hasSavedPeerPwd = (ip: string) =>
     savedPwdHosts.includes(ip.trim().toLowerCase());
 
+  const openChatDrawer = (ip: string, name: string) => {
+    const key = ip.trim().toLowerCase();
+    setActiveChatPeer({ ip: ip.trim(), name });
+    setUnreadChatMap((prev) => {
+      if (!prev[key]) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    setIncomingChatBanner((cur) =>
+      cur && cur.ip.trim().toLowerCase() === key ? null : cur,
+    );
+  };
+
   const openFileTransferModal = (card: DeviceCard) => {
     setFileModalCard(card);
-    setPickedFile(null);
+    setQueuedFiles([]);
     setFilePathInput("");
     setFilePwdInput("");
     setOverrideFilePwd(!hasSavedPeerPwd(card.tailscale_ip));
+    setFileBatchIndex(null);
     setFileProgress(null);
-    setFileResult(null);
+    setFileBatchResults([]);
     setFileError(null);
   };
 
@@ -949,15 +1061,48 @@ export default function App() {
     }
   };
 
-  const handlePickLocalFile = async () => {
+  const appendPickedItemsToQueue = (items: PickedFileInfo[]) => {
+    if (items.length === 0) return;
+    setQueuedFiles((prev) => {
+      const seen = new Set(prev.map((x) => x.path));
+      return [...prev, ...items.filter((x) => !seen.has(x.path))];
+    });
+    setFileBatchResults([]);
+    setFileError(null);
+  };
+
+  const handlePickLocalFiles = async () => {
     setFileError(null);
     try {
-      const picked = await pickLocalFileToSend();
-      if (picked) {
-        setPickedFile(picked);
-        setFilePathInput(picked.path);
-        setFileResult(null);
+      const picked = await pickLocalFilesToSend();
+      appendPickedItemsToQueue(picked);
+    } catch (err) {
+      setFileError(String(err));
+    }
+  };
+
+  const handlePickLocalFolder = async () => {
+    setFileError(null);
+    try {
+      const folder = await pickLocalFolderToSend();
+      if (folder) appendPickedItemsToQueue([folder]);
+    } catch (err) {
+      setFileError(String(err));
+    }
+  };
+
+  const handleAddManualPath = async () => {
+    const raw = filePathInput.trim();
+    if (!raw) return;
+    setFileError(null);
+    try {
+      const inspected = await inspectLocalPaths([raw]);
+      if (inspected.length === 0) {
+        setFileError("路径不存在或无法访问，请检查文件或文件夹路径");
+        return;
       }
+      appendPickedItemsToQueue(inspected);
+      setFilePathInput("");
     } catch (err) {
       setFileError(String(err));
     }
@@ -965,38 +1110,74 @@ export default function App() {
 
   const handleSendFile = async () => {
     if (!fileModalCard) return;
-    const cleanPath = filePathInput.trim();
-    const useSaved = hasSavedPeerPwd(fileModalCard.tailscale_ip) && !overrideFilePwd;
-    const pwd = useSaved ? null : filePwdInput.trim();
-    if (!cleanPath) {
-      setFileError("请先点击「选择本地文件」或粘贴本地文件路径");
+    let itemsToSend = [...queuedFiles];
+    const manualPath = filePathInput.trim();
+    if (manualPath) {
+      const inspected = await inspectLocalPaths([manualPath]).catch(() => []);
+      if (inspected.length === 0 && itemsToSend.length === 0) {
+        setFileError("路径不存在或无法访问，请先选择文件/文件夹");
+        return;
+      }
+      for (const it of inspected) {
+        if (!itemsToSend.some((x) => x.path === it.path)) {
+          itemsToSend.push(it);
+        }
+      }
+    }
+
+    if (itemsToSend.length === 0) {
+      setFileError("请先点击「选择文件（多选）」「选择文件夹」，或直接拖入本窗口");
       return;
     }
-    if (!useSaved && !pwd) {
+
+    const useSaved = hasSavedPeerPwd(fileModalCard.tailscale_ip) && !overrideFilePwd;
+    let currentPwd: string | null = useSaved ? null : filePwdInput.trim();
+    if (!useSaved && !currentPwd) {
       setFileError("请输入对方 FineDesk 底部的 6 位连接密码（验证一次后将自动加密记住）");
       return;
     }
 
     setFileError(null);
-    setFileResult(null);
+    setFileBatchResults([]);
     setSendingFile(true);
-    setFileProgress({
-      file_name: pickedFile?.file_name || cleanPath.split(/[\\/]/).pop() || "文件",
-      sent_bytes: 0,
-      total_bytes: pickedFile?.size_bytes ?? 0,
-      speed_mbps: 0,
-      stage: "hashing",
-    });
+    const results: FileUploadResponse[] = [];
+
     try {
-      const res = await sendFileToDevice(fileModalCard.tailscale_ip, pwd, cleanPath);
-      setFileResult(res);
-      setOverrideFilePwd(false);
-      setFilePwdInput("");
-      void getSavedPeerPasswordHosts()
-        .then(setSavedPwdHosts)
-        .catch(() => {});
-      showToast(`文件已极速送达 ${fileModalCard.name}（SHA256 校验通过）`);
+      for (let i = 0; i < itemsToSend.length; i++) {
+        const item = itemsToSend[i];
+        setFileBatchIndex({ current: i + 1, total: itemsToSend.length });
+        setFileProgress({
+          file_name: item.file_name,
+          sent_bytes: 0,
+          total_bytes: item.size_bytes,
+          speed_mbps: 0,
+          stage: item.is_folder ? "packing" : "hashing",
+        });
+
+        const res = await sendFileToDevice(fileModalCard.tailscale_ip, currentPwd, item.path);
+        results.push(res);
+        if (currentPwd) {
+          currentPwd = null; // saved to DPAPI on first success
+          setOverrideFilePwd(false);
+          setFilePwdInput("");
+          void getSavedPeerPasswordHosts()
+            .then(setSavedPwdHosts)
+            .catch(() => {});
+        }
+      }
+
+      setFileBatchResults(results);
+      setQueuedFiles([]);
+      setFilePathInput("");
+      showToast(
+        results.length === 1
+          ? `${results[0].is_folder ? "文件夹" : "文件"}已极速送达 ${fileModalCard.name}（SHA256 校验通过）`
+          : `全部 ${results.length} 项文件/文件夹已极速送达 ${fileModalCard.name}`,
+      );
     } catch (err) {
+      if (results.length > 0) {
+        setFileBatchResults(results);
+      }
       const msg = String(err);
       if (msg.includes("SAVED_PASSWORD_REJECTED") || msg.includes("NEEDS_PASSWORD")) {
         setOverrideFilePwd(true);
@@ -1007,6 +1188,7 @@ export default function App() {
       }
     } finally {
       setSendingFile(false);
+      setFileBatchIndex(null);
     }
   };
 
@@ -1300,7 +1482,40 @@ export default function App() {
       {/* Main Scrollable Content */}
       <main className="relative flex-1 overflow-y-auto">
         {view === "home" ? (
-          <div className="mx-auto max-w-[860px] px-6 py-7">
+          <div className="mx-auto max-w-[920px] px-6 py-7">
+            {/* Incoming P2P Chat Quick-Reply Banner */}
+            {incomingChatBanner && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-blue-50/90 px-4 py-3 text-xs shadow-2xs dark:border-blue-500/35 dark:bg-blue-500/15">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-600 text-white">
+                    <MessageSquare className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-slate-900 dark:text-white">
+                      来自「{incomingChatBanner.name}」（{incomingChatBanner.ip}）的新消息
+                    </div>
+                    <div className="mt-0.5 truncate text-slate-600 dark:text-slate-300">
+                      {incomingChatBanner.preview}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    onClick={() => openChatDrawer(incomingChatBanner.ip, incomingChatBanner.name)}
+                    className="rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+                  >
+                    打开对话
+                  </button>
+                  <button
+                    onClick={() => setIncomingChatBanner(null)}
+                    className="rounded-lg p-1 text-slate-400 hover:bg-blue-100 dark:hover:bg-blue-500/20"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Host Active Incoming Control Alert Banner (Red One-Click Disconnect for Controlled PC) */}
             {incomingSession?.active_streaming && (
               <div className="mb-5 flex items-center justify-between gap-4 rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3.5 shadow-sm dark:border-rose-500/45 dark:bg-rose-500/15">
@@ -1422,12 +1637,17 @@ export default function App() {
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
-                    <FileCheck2 className="h-4 w-4" />
+                    {file.is_folder ? (
+                      <Folder className="h-4 w-4" />
+                    ) : (
+                      <FileCheck2 className="h-4 w-4" />
+                    )}
                   </div>
                   <div className="min-w-0">
                     <div className="truncate text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                      已收到来自「{file.sender_name}」的文件：{file.file_name}（
-                      {formatBytes(file.size_bytes)}）
+                      {file.is_folder
+                        ? `已收到来自「${file.sender_name}」的文件夹：${file.file_name}（共 ${file.item_count ?? 0} 个文件，${formatBytes(file.size_bytes)}）`
+                        : `已收到来自「${file.sender_name}」的文件：${file.file_name}（${formatBytes(file.size_bytes)}）`}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
                       {file.saved_path} · SHA256 已校验
@@ -1546,6 +1766,7 @@ export default function App() {
                     streamingState.host_ip === item.card.tailscale_ip;
                   const isWindowed = Boolean(item.card.prefer_windowed);
                   const isPwdSaved = hasSavedPeerPwd(item.card.tailscale_ip);
+                  const unreadCount = unreadChatMap[item.card.tailscale_ip.trim().toLowerCase()] ?? 0;
 
                   const statusLabel =
                     ping && ping.reachable
@@ -1672,11 +1893,25 @@ export default function App() {
                         </div>
 
                         <button
+                          onClick={() => openChatDrawer(item.card.tailscale_ip, item.card.name)}
+                          title="打开微信式点对点对话框（直接发文字、多选文件与整个文件夹）"
+                          className="relative inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          对话
+                          {unreadCount > 0 && (
+                            <span className="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white shadow-xs">
+                              {unreadCount > 99 ? "99+" : unreadCount}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
                           onClick={() => openFileTransferModal(item.card)}
                           title={
                             isPwdSaved
-                              ? "已记住配对密码，点此免密极速直传文件"
-                              : "通过端口 47995 局域网/P2P 极速直传文件"
+                              ? "已记住配对密码，点此免密极速直传多文件或文件夹"
+                              : "通过端口 47995 局域网/P2P 极速直传文件或文件夹"
                           }
                           className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
                         >
@@ -3122,10 +3357,22 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Fast P2P File Transfer Over Port 47995 */}
+      {/* Modal: Fast P2P File & Folder Batch Transfer Over Port 47995 */}
       {fileModalCard && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+          <div className="relative w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            {dragOverWindow && !sendingFile && (
+              <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-blue-500 bg-blue-50/92 text-center backdrop-blur-xs dark:bg-slate-900/92">
+                <FolderUp className="mb-2 h-8 w-8 text-blue-600" />
+                <div className="text-sm font-semibold text-blue-800 dark:text-sky-300">
+                  松开添加到待发送队列
+                </div>
+                <div className="mt-0.5 text-xs text-blue-600/80 dark:text-slate-400">
+                  支持一次拖入多个文件及整个文件夹
+                </div>
+              </div>
+            )}
+
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
@@ -3133,10 +3380,10 @@ export default function App() {
                 </div>
                 <div>
                   <h2 className="text-base font-semibold leading-tight">
-                    极速传文件给 {fileModalCard.name}
+                    极速传文件 / 文件夹给 {fileModalCard.name}
                   </h2>
                   <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    {fileModalCard.tailscale_ip}:47995 · 点对点直传 · SHA256 校验
+                    {fileModalCard.tailscale_ip}:47995 · 多文件队列 · 整目录原样还原 · SHA256 校验
                   </p>
                 </div>
               </div>
@@ -3150,34 +3397,51 @@ export default function App() {
               )}
             </div>
 
-            {fileResult?.status === "ok" ? (
+            {fileBatchResults.length > 0 && !sendingFile ? (
               <div className="mt-3 space-y-3">
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/85 p-3.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                <div className="max-h-56 space-y-2 overflow-y-auto rounded-xl border border-emerald-200 bg-emerald-50/85 p-3.5 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
                   <div className="flex items-center gap-1.5 font-semibold text-emerald-800 dark:text-emerald-300">
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    文件已极速送达且 SHA256 完整校验通过！
+                    已成功极速送达 {fileBatchResults.length} 项（SHA256 完整校验通过）！
                   </div>
-                  <div className="mt-1.5 text-emerald-700/90 dark:text-emerald-300/85">
-                    文件名：<strong>{fileResult.file_name}</strong>（
-                    {formatBytes(fileResult.size_bytes)}）
-                  </div>
-                  {fileResult.saved_path && (
-                    <div className="mt-1 truncate font-mono text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
-                      对方保存位置：{fileResult.saved_path}
+                  {fileBatchResults.map((res, idx) => (
+                    <div
+                      key={`${res.saved_path ?? idx}-${idx}`}
+                      className="rounded-lg bg-white/80 px-2.5 py-2 text-[11px] dark:bg-slate-900/60"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-medium text-emerald-900 dark:text-emerald-200">
+                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                          {res.is_folder ? (
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                          ) : (
+                            <FileCheck2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                          )}
+                          <span className="truncate">{res.file_name}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-emerald-700/80 dark:text-emerald-300/80">
+                          {res.is_folder ? `共 ${res.item_count ?? 0} 个文件 · ` : ""}
+                          {formatBytes(res.size_bytes)}
+                        </span>
+                      </div>
+                      {res.saved_path && (
+                        <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          对方保存：{res.saved_path}
+                        </div>
+                      )}
                     </div>
-                  )}
+                  ))}
                 </div>
                 <div className="flex justify-end gap-2">
                   <button
                     onClick={() => {
-                      setFileResult(null);
-                      setPickedFile(null);
+                      setFileBatchResults([]);
+                      setQueuedFiles([]);
                       setFilePathInput("");
                       setFileProgress(null);
                     }}
                     className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
-                    继续传下一个文件
+                    继续发送更多
                   </button>
                   <button
                     onClick={() => setFileModalCard(null)}
@@ -3190,36 +3454,102 @@ export default function App() {
             ) : (
               <div className="mt-3 space-y-3 text-xs">
                 <div>
-                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
-                    1. 选择要发送的文件（不经过第三方服务器，单文件上限 4 GB）
+                  <label className="mb-1.5 block font-medium text-slate-600 dark:text-slate-300">
+                    1. 选择要发送的文件或文件夹（支持多选、整文件夹及直接拖入本窗口，单项上限 4 GB）
                   </label>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={sendingFile}
-                      onClick={handlePickLocalFile}
+                      onClick={() => void handlePickLocalFiles()}
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-slate-700 dark:hover:bg-slate-600"
                     >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      选择本地文件
+                      <FileUp className="h-3.5 w-3.5" />
+                      选择文件（可多选）
                     </button>
-                    <input
+                    <button
+                      type="button"
                       disabled={sendingFile}
-                      value={filePathInput}
-                      onChange={(e) => {
-                        setFilePathInput(e.target.value);
-                        setPickedFile(null);
-                      }}
-                      placeholder="点击左侧选择文件，或粘贴完整文件路径"
-                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
-                    />
+                      onClick={() => void handlePickLocalFolder()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+                    >
+                      <FolderUp className="h-3.5 w-3.5" />
+                      选择文件夹
+                    </button>
+                    <div className="flex min-w-[200px] flex-1 gap-1.5">
+                      <input
+                        disabled={sendingFile}
+                        value={filePathInput}
+                        onChange={(e) => setFilePathInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !sendingFile) {
+                            void handleAddManualPath();
+                          }
+                        }}
+                        placeholder="或粘贴文件/文件夹路径后回车加入"
+                        className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                      />
+                      {filePathInput.trim() && (
+                        <button
+                          type="button"
+                          disabled={sendingFile}
+                          onClick={() => void handleAddManualPath()}
+                          className="shrink-0 rounded-xl border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                        >
+                          加入
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  {pickedFile && (
-                    <div className="mt-1.5 flex items-center justify-between rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600 dark:bg-slate-800/70 dark:text-slate-300">
-                      <span className="truncate font-medium">{pickedFile.file_name}</span>
-                      <span className="shrink-0 font-mono text-slate-500">
-                        {formatBytes(pickedFile.size_bytes)}
-                      </span>
+
+                  {queuedFiles.length > 0 && (
+                    <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50/75 p-2 dark:border-slate-800 dark:bg-slate-800/50">
+                      <div className="flex items-center justify-between px-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span>待发送队列（共 {queuedFiles.length} 项）</span>
+                        {!sendingFile && (
+                          <button
+                            type="button"
+                            onClick={() => setQueuedFiles([])}
+                            className="text-rose-500 hover:underline"
+                          >
+                            清空队列
+                          </button>
+                        )}
+                      </div>
+                      {queuedFiles.map((item) => (
+                        <div
+                          key={item.path}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px] shadow-2xs dark:bg-slate-900"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {item.is_folder ? (
+                              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                            ) : (
+                              <FileCheck2 className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                            )}
+                            <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                              {item.file_name}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono text-slate-500 dark:text-slate-400">
+                              {item.is_folder ? `${item.item_count} 个文件 · ` : ""}
+                              {formatBytes(item.size_bytes)}
+                            </span>
+                            {!sendingFile && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setQueuedFiles((prev) => prev.filter((x) => x.path !== item.path))
+                                }
+                                className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -3281,14 +3611,19 @@ export default function App() {
                 {sendingFile && fileProgress && (
                   <div className="space-y-1.5 rounded-xl bg-slate-50 p-3 dark:bg-slate-800/60">
                     <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
-                      <span>
-                        {fileProgress.stage === "hashing"
-                          ? "正在计算文件 SHA256 校验码..."
-                          : fileProgress.stage === "verifying"
-                            ? "传输完成，等待对方校验完整性..."
-                            : `极速传输中 · ${fileProgress.speed_mbps.toFixed(1)} MB/s`}
+                      <span className="truncate pr-2">
+                        {fileBatchIndex && fileBatchIndex.total > 1
+                          ? `第 ${fileBatchIndex.current}/${fileBatchIndex.total} 项 · `
+                          : ""}
+                        {fileProgress.stage === "packing"
+                          ? `正在零压缩打包文件夹「${fileProgress.file_name}」...`
+                          : fileProgress.stage === "hashing"
+                            ? `正在计算「${fileProgress.file_name}」SHA256 校验码...`
+                            : fileProgress.stage === "verifying"
+                              ? "传输完成，等待对方校验并原样还原..."
+                              : `极速传输「${fileProgress.file_name}」· ${fileProgress.speed_mbps.toFixed(1)} MB/s`}
                       </span>
-                      <span className="font-mono">
+                      <span className="shrink-0 font-mono">
                         {fileProgress.total_bytes > 0
                           ? `${Math.min(100, Math.round((fileProgress.sent_bytes / fileProgress.total_bytes) * 100))}%`
                           : "..."}
@@ -3348,7 +3683,9 @@ export default function App() {
                     ) : (
                       <>
                         <Send className="h-3.5 w-3.5" />
-                        立即发送文件
+                        {queuedFiles.length > 1
+                          ? `立即发送全部 ${queuedFiles.length} 项`
+                          : "立即发送"}
                       </>
                     )}
                   </button>
@@ -3420,6 +3757,35 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Drawer: WeChat/QQ-Style Direct P2P Chat + File/Folder Bubbles */}
+      {activeChatPeer && (
+        <ChatDrawer
+          peerIp={activeChatPeer.ip}
+          peerName={activeChatPeer.name}
+          isOnline={
+            Boolean(pingMap[activeChatPeer.ip]?.reachable) ||
+            devices.some((d) => d.card.tailscale_ip === activeChatPeer.ip && d.online === true)
+          }
+          hasSavedPwd={hasSavedPeerPwd(activeChatPeer.ip)}
+          messages={chatHistories[activeChatPeer.ip.trim().toLowerCase()] ?? []}
+          dragOver={dragOverWindow}
+          pendingDropItems={chatDroppedItems}
+          onConsumeDropItems={() => setChatDroppedItems([])}
+          fileProgress={fileProgress}
+          onMessagesCleared={(ip) => {
+            const key = ip.trim().toLowerCase();
+            setChatHistories((prev) => ({ ...prev, [key]: [] }));
+          }}
+          onPasswordSaved={() => {
+            void getSavedPeerPasswordHosts()
+              .then(setSavedPwdHosts)
+              .catch(() => {});
+          }}
+          onShowToast={showToast}
+          onClose={() => setActiveChatPeer(null)}
+        />
       )}
     </div>
   );

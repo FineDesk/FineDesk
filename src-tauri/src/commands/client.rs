@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Theme};
 
+use finedesk_core::engines::chat::{ChatMessage, local_hms_now, send_chat_message_to_peer};
 use finedesk_core::engines::file_transfer::{
-    FileTransferProgress, FileUploadResponse, send_file_to_peer,
+    FileTransferProgress, FileUploadResponse, send_file_to_peer, summarize_local_transfer_item,
 };
 use finedesk_core::engines::installer::{
     MoonlightRuntimeStatus, default_moonlight_runtime_dir, download_and_install_moonlight,
@@ -166,6 +168,20 @@ pub struct PickedFileInfo {
     pub path: String,
     pub file_name: String,
     pub size_bytes: u64,
+    pub is_folder: bool,
+    pub item_count: u32,
+}
+
+fn build_picked_info(path_str: String) -> Result<PickedFileInfo, String> {
+    let path_buf = PathBuf::from(&path_str);
+    let (file_name, size_bytes, is_folder, item_count) = summarize_local_transfer_item(&path_buf)?;
+    Ok(PickedFileInfo {
+        path: path_str,
+        file_name,
+        size_bytes,
+        is_folder,
+        item_count,
+    })
 }
 
 #[tauri::command]
@@ -186,19 +202,70 @@ pub async fn pick_local_file_to_send() -> Result<Option<PickedFileInfo>, String>
     let Some(path_str) = selected else {
         return Ok(None);
     };
-    let path_buf = PathBuf::from(&path_str);
-    let meta = fs::metadata(&path_buf).map_err(|e| format!("读取所选文件信息失败: {e}"))?;
-    let file_name = path_buf
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string();
+    tokio::task::spawn_blocking(move || build_picked_info(path_str))
+        .await
+        .map_err(|e| format!("读取文件信息失败: {e}"))?
+        .map(Some)
+}
 
-    Ok(Some(PickedFileInfo {
-        path: path_str,
-        file_name,
-        size_bytes: meta.len(),
-    }))
+#[tauri::command]
+pub async fn pick_local_files_to_send() -> Result<Vec<PickedFileInfo>, String> {
+    let paths = tokio::task::spawn_blocking(|| {
+        platform::pick_local_files_dialog("选择要发送的一个或多个文件（支持按住 Ctrl / Shift 多选）- FineDesk")
+    })
+    .await
+    .map_err(|e| format!("打开多文件选择器失败: {e}"))?;
+
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for p in paths {
+            if let Ok(info) = build_picked_info(p) {
+                out.push(info);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("解析所选文件失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn pick_local_folder_to_send() -> Result<Option<PickedFileInfo>, String> {
+    let selected = tokio::task::spawn_blocking(|| {
+        platform::pick_local_folder_dialog("选择要整目录极速直传的文件夹 - FineDesk")
+    })
+    .await
+    .map_err(|e| format!("打开系统文件夹选择器失败: {e}"))?;
+
+    let Some(path_str) = selected else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || build_picked_info(path_str))
+        .await
+        .map_err(|e| format!("统计文件夹信息失败: {e}"))?
+        .map(Some)
+}
+
+#[tauri::command]
+pub async fn inspect_local_paths(paths: Vec<String>) -> Result<Vec<PickedFileInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for raw in paths {
+            let cleaned = raw.trim().trim_matches('"').to_string();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Ok(info) = build_picked_info(cleaned) {
+                out.push(info);
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("解析拖入路径失败: {e}"))
 }
 
 #[tauri::command]
@@ -237,7 +304,7 @@ pub async fn send_file_to_device(
             Some(saved) => (saved, true),
             None => {
                 return Err(
-                    "NEEDS_PASSWORD: 首次向该设备传文件请输入对方 6 位连接密码（验证通过后本机将自动加密记住，后续免密直传）"
+                    "NEEDS_PASSWORD: 首次向该设备发送内容请输入对方 6 位连接密码（验证通过后本机将自动加密记住，后续免密直传）"
                         .to_string(),
                 );
             }
@@ -262,12 +329,51 @@ pub async fn send_file_to_device(
     .await
     {
         Ok(res) => {
-            if res.status == "ok" && !used_saved_pwd {
-                if crate::state::save_peer_access_password(&clean_ip, &effective_pwd).is_ok() {
+            if res.status == "ok" {
+                if !used_saved_pwd
+                    && crate::state::save_peer_access_password(&clean_ip, &effective_pwd).is_ok()
+                {
                     let _ = app.emit(
                         "client://peer-passwords-updated",
                         crate::state::list_saved_peer_password_hosts(),
                     );
+                }
+
+                // Also append an outgoing file/folder bubble to the P2P chat timeline with this peer
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let display_name = res
+                    .file_name
+                    .clone()
+                    .or_else(|| {
+                        clean_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "已发送文件".into());
+                let chat_msg = ChatMessage {
+                    id: format!("file-out-{now_ms}"),
+                    peer_ip: clean_ip.clone(),
+                    sender_name: sender_name.clone(),
+                    direction: "outgoing".into(),
+                    kind: if res.is_folder { "folder" } else { "file" }.into(),
+                    text: if res.is_folder {
+                        format!("发送了文件夹「{display_name}」（共 {} 个文件）", res.item_count)
+                    } else {
+                        format!("发送了文件「{display_name}」")
+                    },
+                    file_name: Some(display_name),
+                    file_path: Some(clean_path.to_string_lossy().into_owned()),
+                    size_bytes: Some(res.size_bytes),
+                    item_count: Some(res.item_count),
+                    timestamp: local_hms_now(),
+                    created_at_ms: now_ms,
+                };
+                if let Ok(saved_msg) = crate::state::append_chat_message(chat_msg) {
+                    let _ = app.emit("client://chat-updated", saved_msg);
                 }
             }
             Ok(res)
@@ -286,6 +392,108 @@ pub async fn send_file_to_device(
             Err(err)
         }
     }
+}
+
+#[tauri::command]
+pub async fn send_chat_text(
+    app: AppHandle,
+    host_ip: String,
+    access_password: Option<String>,
+    text: String,
+) -> Result<ChatMessage, String> {
+    let clean_ip = host_ip.trim().to_string();
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Err("消息内容不能为空".into());
+    }
+
+    let explicit_pwd = access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (effective_pwd, used_saved_pwd) = match explicit_pwd {
+        Some(p) => (p, false),
+        None => match crate::state::load_peer_access_password(&clean_ip) {
+            Some(saved) => (saved, true),
+            None => {
+                return Err(
+                    "NEEDS_PASSWORD: 首次向该设备发消息请输入对方 6 位连接密码（验证一次后将自动加密记住，聊天与传文件永久免密）"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    let sender_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "FineDesk-Client".to_string());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let msg_id = format!("chat-out-{now_ms}");
+
+    match send_chat_message_to_peer(&clean_ip, &effective_pwd, &sender_name, &clean_text, &msg_id)
+        .await
+    {
+        Ok(_) => {
+            if !used_saved_pwd
+                && crate::state::save_peer_access_password(&clean_ip, &effective_pwd).is_ok()
+            {
+                let _ = app.emit(
+                    "client://peer-passwords-updated",
+                    crate::state::list_saved_peer_password_hosts(),
+                );
+            }
+            let chat_msg = ChatMessage {
+                id: msg_id,
+                peer_ip: clean_ip,
+                sender_name,
+                direction: "outgoing".into(),
+                kind: "text".into(),
+                text: clean_text,
+                file_name: None,
+                file_path: None,
+                size_bytes: None,
+                item_count: None,
+                timestamp: local_hms_now(),
+                created_at_ms: now_ms,
+            };
+            let saved = crate::state::append_chat_message(chat_msg)?;
+            let _ = app.emit("client://chat-updated", saved.clone());
+            Ok(saved)
+        }
+        Err(err) => {
+            if used_saved_pwd && err.contains("密码不正确") {
+                let _ = crate::state::clear_peer_access_password(&clean_ip);
+                let _ = app.emit(
+                    "client://peer-passwords-updated",
+                    crate::state::list_saved_peer_password_hosts(),
+                );
+                return Err(format!(
+                    "SAVED_PASSWORD_REJECTED: 对方连接密码可能已更换，请重新输入最新密码（{err}）"
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_chat_history(host_ip: String) -> Result<Vec<ChatMessage>, String> {
+    Ok(crate::state::load_chat_history(&host_ip))
+}
+
+#[tauri::command]
+pub async fn get_all_chat_histories() -> Result<BTreeMap<String, Vec<ChatMessage>>, String> {
+    Ok(crate::state::load_all_chat_histories())
+}
+
+#[tauri::command]
+pub async fn clear_chat_history(host_ip: String) -> Result<(), String> {
+    crate::state::clear_chat_history_for_peer(&host_ip)
 }
 
 #[tauri::command]

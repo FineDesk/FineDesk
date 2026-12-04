@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::engines::chat::{
+    ChatSendPayload, ChatSendResponse, IncomingChatMessage, MAX_CHAT_TEXT_CHARS,
+};
 use crate::engines::file_transfer::{
     IncomingFileReceived, default_received_files_dir, handle_streaming_file_upload,
 };
-use crate::engines::sunshine_api::approve_pending_pairing_by_pin;
+use crate::engines::sunshine_api::{approve_pending_pairing_by_pin, close_active_sunshine_app};
 
 pub const PAIRING_BRIDGE_PORT: u16 = 47995;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -118,6 +121,10 @@ pub struct BridgePingInfo {
     pub allow_lan_pairing: bool,
     #[serde(default)]
     pub file_transfer_supported: bool,
+    #[serde(default)]
+    pub folder_transfer_supported: bool,
+    #[serde(default)]
+    pub chat_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,17 +294,19 @@ impl PairingBridgeState {
     }
 }
 
-/// Start lightweight Tailscale + optional-LAN HTTP pairing & file-transfer bridge on `bind_addr`.
+/// Start lightweight Tailscale + optional-LAN HTTP pairing, file/folder transfer & chat bridge on `bind_addr`.
 /// Peer IP CIDR enforcement is checked dynamically on every incoming socket based on `allow_lan_pairing`.
-pub async fn run_pairing_bridge_listener<F, G>(
+pub async fn run_pairing_bridge_listener<F, G, H>(
     bind_addr: SocketAddr,
     state: Arc<PairingBridgeState>,
     on_incoming_approval: Arc<F>,
     on_file_received: Arc<G>,
+    on_chat_received: Arc<H>,
 ) -> Result<(), String>
 where
     F: Fn(IncomingPairApproval) + Send + Sync + 'static,
     G: Fn(IncomingFileReceived) + Send + Sync + 'static,
+    H: Fn(IncomingChatMessage) + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -318,8 +327,9 @@ where
         let st = state.clone();
         let cb_pair = on_incoming_approval.clone();
         let cb_file = on_file_received.clone();
+        let cb_chat = on_chat_received.clone();
         tokio::spawn(async move {
-            let _ = handle_http_connection(stream, peer, st, cb_pair, cb_file).await;
+            let _ = handle_http_connection(stream, peer, st, cb_pair, cb_file, cb_chat).await;
         });
     }
 }
@@ -328,16 +338,18 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn handle_http_connection<F, G>(
+async fn handle_http_connection<F, G, H>(
     mut stream: TcpStream,
     peer: SocketAddr,
     state: Arc<PairingBridgeState>,
     on_incoming_approval: Arc<F>,
     on_file_received: Arc<G>,
+    on_chat_received: Arc<H>,
 ) -> Result<(), ()>
 where
     F: Fn(IncomingPairApproval) + Send + Sync + 'static,
     G: Fn(IncomingFileReceived) + Send + Sync + 'static,
+    H: Fn(IncomingChatMessage) + Send + Sync + 'static,
 {
     // 1. Read HTTP header block cleanly until `\r\n\r\n` (handles split packets & preserves body bytes)
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
@@ -421,8 +433,14 @@ where
                 allow_password_pairing: cfg.allow_password_pairing,
                 allow_lan_pairing: cfg.allow_lan_pairing,
                 file_transfer_supported: true,
+                folder_transfer_supported: true,
+                chat_supported: true,
             };
             ("200 OK", serde_json::to_string(&info).unwrap_or_default())
+        }
+        ("POST", "/v1/session-close") => handle_session_close_request(body, peer.ip(), &state).await,
+        ("POST", "/v1/chat-message") => {
+            handle_chat_message_request(body, peer.ip(), &state, on_chat_received.as_ref())
         }
         ("GET", p) if p.starts_with("/v1/pair-status?id=") => {
             let req_id = p.trim_start_matches("/v1/pair-status?id=");
@@ -603,6 +621,206 @@ where
     )
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionClosePayload {
+    access_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SimpleBridgeStatus {
+    status: String,
+    message: String,
+}
+
+async fn handle_session_close_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: SessionClosePayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&SimpleBridgeStatus {
+                    status: "error".into(),
+                    message: "无效的断开请求格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&SimpleBridgeStatus {
+                status: "rejected".into(),
+                message: "密码错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let cfg = state.get_config();
+    if payload.access_password.trim().is_empty()
+        || payload.access_password.trim() != cfg.access_password.trim()
+    {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&SimpleBridgeStatus {
+                status: "rejected".into(),
+                message: "连接密码不正确".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    let (Some(u), Some(p)) = (cfg.sunshine_username, cfg.sunshine_password) else {
+        return (
+            "503 Service Unavailable",
+            serde_json::to_string(&SimpleBridgeStatus {
+                status: "error".into(),
+                message: "本机未绑定 Sunshine 托管凭据".into(),
+            })
+            .unwrap_or_default(),
+        );
+    };
+
+    match close_active_sunshine_app(&u, &p).await {
+        Ok(()) => (
+            "200 OK",
+            serde_json::to_string(&SimpleBridgeStatus {
+                status: "ok".into(),
+                message: "已安全结束本机远控会话".into(),
+            })
+            .unwrap_or_default(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            serde_json::to_string(&SimpleBridgeStatus {
+                status: "error".into(),
+                message: err,
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+fn handle_chat_message_request<H>(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+    on_chat_received: &H,
+) -> (&'static str, String)
+where
+    H: Fn(IncomingChatMessage) + Send + Sync,
+{
+    let payload: ChatSendPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&ChatSendResponse {
+                    status: "error".into(),
+                    message_id: None,
+                    message: "无效的聊天消息格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&ChatSendResponse {
+                status: "rejected".into(),
+                message_id: None,
+                message: "密码错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let cfg = state.get_config();
+    if payload.access_password.trim().is_empty()
+        || payload.access_password.trim() != cfg.access_password.trim()
+    {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&ChatSendResponse {
+                status: "rejected".into(),
+                message_id: None,
+                message: "连接密码不正确，请核对对方 FineDesk 底部的 6 位连接密码".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    let clean_text = payload.text.trim();
+    if clean_text.is_empty() {
+        return (
+            "400 Bad Request",
+            serde_json::to_string(&ChatSendResponse {
+                status: "error".into(),
+                message_id: None,
+                message: "消息内容不能为空".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    if clean_text.chars().count() > MAX_CHAT_TEXT_CHARS {
+        return (
+            "413 Payload Too Large",
+            serde_json::to_string(&ChatSendResponse {
+                status: "error".into(),
+                message_id: None,
+                message: format!("单条消息超过 {MAX_CHAT_TEXT_CHARS} 字上限"),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let msg_id = if payload.message_id.trim().is_empty() {
+        format!("chat-{now_ms}")
+    } else {
+        payload.message_id.trim().to_string()
+    };
+    let sender_name = if payload.sender_name.trim().is_empty() {
+        peer_ip.to_string()
+    } else {
+        payload.sender_name.trim().to_string()
+    };
+
+    on_chat_received(IncomingChatMessage {
+        id: msg_id.clone(),
+        sender_ip: peer_ip.to_string(),
+        sender_name,
+        text: clean_text.to_string(),
+        timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+        created_at_ms: now_ms,
+    });
+
+    (
+        "200 OK",
+        serde_json::to_string(&ChatSendResponse {
+            status: "ok".into(),
+            message_id: Some(msg_id),
+            message: "已送达".into(),
+        })
+        .unwrap_or_default(),
+    )
+}
+
 // --- Client-side helpers calling the remote host's bridge over Tailscale or LAN ---
 
 fn build_bridge_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -677,9 +895,37 @@ pub async fn poll_remote_pair_status(
         .map_err(|e| format!("解析审批状态失败: {e}"))
 }
 
+/// Ask a remote FineDesk host to cleanly close its paused/active Sunshine Desktop app via `:47995`
+/// (zero GUI window flash, unlike `Moonlight.exe quit`).
+pub async fn send_remote_session_close(host_ip: &str, access_password: &str) -> Result<(), String> {
+    let client = build_bridge_client(3)?;
+    let url = format!(
+        "http://{}:{}/v1/session-close",
+        host_ip.trim(),
+        PAIRING_BRIDGE_PORT
+    );
+    let body = serde_json::to_string(&SessionClosePayload {
+        access_password: access_password.trim().to_string(),
+    })
+    .map_err(|e| format!("序列化断开通知失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("发送远控结束通知失败: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("对端拒绝结束会话: HTTP {}", resp.status()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engines::chat::send_chat_message_to_peer_on_port;
     use crate::engines::file_transfer::{percent_encode_utf8, send_file_to_peer_on_port};
 
     #[test]
@@ -729,13 +975,15 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
             let cb_file = Arc::new(|_f: IncomingFileReceived| {});
+            let cb_chat = Arc::new(|_c: IncomingChatMessage| {});
             loop {
                 if let Ok((stream, peer)) = listener.accept().await {
                     let st = st_clone.clone();
                     let cp = cb_pair.clone();
                     let cf = cb_file.clone();
+                    let cc = cb_chat.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, peer, st, cp, cf).await;
+                        let _ = handle_http_connection(stream, peer, st, cp, cf, cc).await;
                     });
                 }
             }
@@ -756,6 +1004,8 @@ mod tests {
         assert!(ping.online);
         assert!(ping.sunshine_bound);
         assert!(ping.file_transfer_supported);
+        assert!(ping.folder_transfer_supported);
+        assert!(ping.chat_supported);
 
         // 5 wrong attempts -> 6th attempt must be rate-limited (429)
         for attempt in 1..=6 {
@@ -810,13 +1060,15 @@ mod tests {
                     g.push(ev);
                 }
             });
+            let cb_chat = Arc::new(|_c: IncomingChatMessage| {});
             loop {
                 if let Ok((stream, peer)) = listener.accept().await {
                     let st = st_clone.clone();
                     let cp = cb_pair.clone();
                     let cf = cb_file.clone();
+                    let cc = cb_chat.clone();
                     tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, peer, st, cp, cf).await;
+                        let _ = handle_http_connection(stream, peer, st, cp, cf, cc).await;
                     });
                 }
             }
@@ -896,6 +1148,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(traversal_resp.status().as_u16(), 400);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn folder_transfer_and_p2p_chat_work_end_to_end() {
+        let base_tmp =
+            std::env::temp_dir().join(format!("finedesk_folder_chat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let recv_dir = base_tmp.join("recv");
+        let send_folder = base_tmp.join("项目资料 2026");
+        std::fs::create_dir_all(send_folder.join("子目录/空目录")).unwrap();
+        std::fs::write(send_folder.join("readme.txt"), "你好 FineDesk!").unwrap();
+        std::fs::write(send_folder.join("子目录/数据.bin"), vec![42u8; 90_000]).unwrap();
+
+        let mut cfg = HostPairingConfig::default();
+        cfg.access_password = "357911".into();
+        let state = Arc::new(
+            PairingBridgeState::new("office-host".into(), cfg).with_receive_dir(recv_dir.clone()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let chat_events: Arc<Mutex<Vec<IncomingChatMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let chat_ev_clone = chat_events.clone();
+        let st_clone = state.clone();
+
+        let server_task = tokio::spawn(async move {
+            let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
+            let cb_file = Arc::new(|_ev: IncomingFileReceived| {});
+            let cb_chat = Arc::new(move |msg: IncomingChatMessage| {
+                if let Ok(mut g) = chat_ev_clone.lock() {
+                    g.push(msg);
+                }
+            });
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let st = st_clone.clone();
+                    let cp = cb_pair.clone();
+                    let cf = cb_file.clone();
+                    let cc = cb_chat.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http_connection(stream, peer, st, cp, cf, cc).await;
+                    });
+                }
+            }
+        });
+
+        // 1. Folder transfer preserves nested tree, Chinese names, and empty subdir
+        let folder_res = send_file_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "357911",
+            &send_folder,
+            "office-pc-2",
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(folder_res.status, "ok");
+        assert!(folder_res.is_folder);
+        assert_eq!(folder_res.item_count, 2);
+        let restored_root = PathBuf::from(folder_res.saved_path.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(restored_root.join("readme.txt")).unwrap(),
+            "你好 FineDesk!"
+        );
+        assert_eq!(
+            std::fs::read(restored_root.join("子目录/数据.bin")).unwrap().len(),
+            90_000
+        );
+        assert!(restored_root.join("子目录/空目录").is_dir());
+
+        // Second send of same folder auto-dedups without overwriting
+        let folder_res2 = send_file_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "357911",
+            &send_folder,
+            "office-pc-2",
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(folder_res2.file_name.as_deref(), Some("项目资料 2026 (1)"));
+
+        // 2. Authenticated P2P chat message delivery + wrong-password rejection
+        let chat_ok = send_chat_message_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "357911",
+            "office-pc-2",
+            "报表已经发过去了，请查收！",
+            "msg-001",
+        )
+        .await
+        .unwrap();
+        assert_eq!(chat_ok.status, "ok");
+        assert_eq!(chat_events.lock().unwrap().len(), 1);
+        assert_eq!(
+            chat_events.lock().unwrap()[0].text,
+            "报表已经发过去了，请查收！"
+        );
+
+        let chat_bad = send_chat_message_to_peer_on_port(
+            "127.0.0.1",
+            port,
+            "000000",
+            "office-pc-2",
+            "hi",
+            "msg-002",
+        )
+        .await;
+        assert!(chat_bad.is_err());
+        assert!(chat_bad.unwrap_err().contains("密码不正确"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&base_tmp);
