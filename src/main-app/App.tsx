@@ -2806,7 +2806,7 @@ export default function App() {
                   <div className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-800 dark:text-slate-100">
-                        1. 超清被控引擎（120Hz · 4:4:4）
+                        1. 超清被控引擎（{report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "自适应高刷"} · 4:4:4）
                       </span>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
@@ -3871,7 +3871,7 @@ export default function App() {
               </button>
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              已自动打包<strong>本机地址 + 120Hz 超清参数 + 6 位连接密码</strong>。复制到笔记本「粘贴专属码」即可一键自动完成配对与免密直连。
+              已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。复制到笔记本「粘贴专属码」即可一键自动完成配对与免密直连。
             </p>
             <div className="mb-3">
               <div className="mb-1 flex items-center justify-between">

@@ -67,6 +67,7 @@ pub enum SmartConnectResult {
         bridge_sunshine_bound: bool,
         allow_password_pairing: bool,
     },
+    #[allow(dead_code)]
     ManualPinFallback {
         pin: String,
         reason: String,
@@ -363,13 +364,20 @@ pub async fn start_managed_stream_with_options(
 
     let local_gpus = platform::probe_gpus();
     let local_displays = platform::probe_displays();
-    let native_res = local_displays
+    let primary_disp = local_displays
         .iter()
         .find(|d| d.is_primary)
-        .or_else(|| local_displays.first())
-        .map(|d| (d.current_width, d.current_height));
+        .or_else(|| local_displays.first());
+    let native_res = primary_disp.map(|d| (d.current_width, d.current_height));
+    let client_hz = primary_disp.map(|d| {
+        if d.current_refresh_hz >= 30 {
+            d.current_refresh_hz
+        } else {
+            d.max_refresh_hz
+        }
+    });
 
-    let cfg = negotiate_stream_config(&card, &local_gpus, native_res);
+    let cfg = negotiate_stream_config(&card, &local_gpus, native_res, client_hz);
     ensure_portable_config(&runtime_dir, &cfg)
         .map_err(|e| format!("写入超清画面引擎配置失败: {e}"))?;
 

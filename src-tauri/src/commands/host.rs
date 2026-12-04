@@ -231,6 +231,7 @@ pub async fn export_portable_bundle(
         &device,
         &[],
         Some((device.preferred_width, device.preferred_height)),
+        None,
     );
     Ok(PortableClientBundle::new(
         device,

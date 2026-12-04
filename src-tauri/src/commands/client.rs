@@ -561,13 +561,25 @@ pub async fn is_stream_active(app: AppHandle) -> Result<bool, String> {
 pub async fn negotiate_card_launch(card: DeviceCard) -> Result<StreamLaunchConfig, String> {
     let local_gpus = platform::probe_gpus();
     let local_displays = platform::probe_displays();
-    let native_res = local_displays
+    let primary_disp = local_displays
         .iter()
         .find(|d| d.is_primary)
-        .or_else(|| local_displays.first())
-        .map(|d| (d.current_width, d.current_height));
+        .or_else(|| local_displays.first());
+    let native_res = primary_disp.map(|d| (d.current_width, d.current_height));
+    let client_hz = primary_disp.map(|d| {
+        if d.current_refresh_hz >= 30 {
+            d.current_refresh_hz
+        } else {
+            d.max_refresh_hz
+        }
+    });
 
-    Ok(negotiate_stream_config(&card, &local_gpus, native_res))
+    Ok(negotiate_stream_config(
+        &card,
+        &local_gpus,
+        native_res,
+        client_hz,
+    ))
 }
 
 #[tauri::command]

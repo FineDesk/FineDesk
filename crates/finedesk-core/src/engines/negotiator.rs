@@ -9,6 +9,7 @@ pub fn negotiate_stream_config(
     card: &DeviceCard,
     client_gpus: &[GpuAdapterInfo],
     client_native_resolution: Option<(u32, u32)>,
+    client_refresh_hz: Option<u32>,
 ) -> StreamLaunchConfig {
     let mut notes = Vec::new();
 
@@ -25,21 +26,31 @@ pub fn negotiate_stream_config(
         _ => (card.preferred_width.max(1280), card.preferred_height.max(720)),
     };
 
-    // 2. Refresh rate ceiling guard (prevents Error 1610 / DisplayModePrepFailed)
+    // 2. Bidirectional refresh rate guard: clamp to min(host_max_hz, client_screen_hz)
+    //    - Never exceed host display max Hz (prevents Sunshine Error 1610)
+    //    - Never exceed client screen actual Hz (saves ~50% WAN upload bandwidth on 60Hz laptops)
     let host_cap = if card.host_max_refresh_hz >= 30 {
         card.host_max_refresh_hz
     } else {
         60
     };
+    let client_cap = client_refresh_hz.filter(|&hz| hz >= 30);
     let requested_fps = card.target_fps.max(30);
-    let fps = if requested_fps > host_cap {
+    let mut fps = requested_fps;
+    if fps > host_cap {
         notes.push(format!(
-            "防爆钳制：请求帧率 {requested_fps}Hz 超出被控端显示器上限 {host_cap}Hz，已自动降档至 {host_cap}Hz（规避 Sunshine Error 1610 切屏失败）。"
+            "防爆钳制：请求帧率 {fps}Hz 超出被控端显示器上限 {host_cap}Hz，已自动降档至 {host_cap}Hz（规避切屏失败）。"
         ));
-        host_cap
-    } else {
-        requested_fps
-    };
+        fps = host_cap;
+    }
+    if let Some(c_hz) = client_cap {
+        if fps > c_hz {
+            notes.push(format!(
+                "主控屏自适应：本机屏幕当前刷新率为 {c_hz}Hz，已自动对齐至 {c_hz}Hz 以节省跨网带宽。"
+            ));
+            fps = c_hz;
+        }
+    }
 
     // 3. Codec selection: default HEVC + YUV 4:4:4 + ForceHardware; never allow AV1 on non-AV1 GPUs
     let has_hevc_444_hw = client_gpus.iter().any(|g| g.supports_hevc_444_decode);
@@ -130,14 +141,14 @@ mod tests {
             capability_note: "Turing: HEVC 4:4:4 HW decode, no AV1 HW decode".into(),
         };
 
-        let cfg = negotiate_stream_config(&card, &[rtx2070], Some((1920, 1080)));
+        let cfg = negotiate_stream_config(&card, &[rtx2070], Some((1920, 1080)), Some(144));
         assert_eq!(cfg.fps, 120);
         assert_eq!(cfg.video_codec, VideoCodec::Hevc);
         assert!(cfg.yuv444);
         assert!(cfg.force_hardware_decode);
         assert!(cfg.game_opts);
         assert_eq!(cfg.window_mode, WindowMode::BorderlessFullscreen);
-        assert!(cfg.adjustments_notes.iter().any(|n| n.contains("Error 1610")));
+        assert!(cfg.adjustments_notes.iter().any(|n| n.contains("防爆钳制") && n.contains("120Hz")));
         assert!(cfg.adjustments_notes.iter().any(|n| n.contains("AV1")));
     }
 
@@ -157,10 +168,33 @@ mod tests {
             rdp_fallback_enabled: true,
             prefer_windowed: true,
         };
-        let cfg = negotiate_stream_config(&card, &[], Some((2560, 1440)));
+        let cfg = negotiate_stream_config(&card, &[], Some((2560, 1440)), Some(120));
         assert_eq!(cfg.window_mode, WindowMode::Windowed);
         assert_eq!(cfg.window_mode.moonlight_cli_arg(), "windowed");
         assert!(cfg.capture_sys_keys_fullscreen);
         assert!(cfg.adjustments_notes.iter().any(|n| n.contains("窗口模式")));
+    }
+
+    #[test]
+    fn clamps_120hz_host_to_60hz_client_laptop_screen() {
+        let card = DeviceCard {
+            id: "dev-3".into(),
+            name: "Office 120Hz Host".into(),
+            tailscale_ip: "100.64.1.12".into(),
+            app_name: "Desktop".into(),
+            host_max_refresh_hz: 120,
+            preferred_width: 2560,
+            preferred_height: 1440,
+            target_fps: 120,
+            bitrate_kbps: 60_000,
+            yuv444: true,
+            rdp_fallback_enabled: false,
+            prefer_windowed: false,
+        };
+        let cfg = negotiate_stream_config(&card, &[], Some((1920, 1080)), Some(60));
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert!(cfg.adjustments_notes.iter().any(|n| n.contains("60Hz")));
     }
 }
