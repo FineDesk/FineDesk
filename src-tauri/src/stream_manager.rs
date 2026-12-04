@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -126,6 +130,96 @@ pub async fn ensure_moonlight_silently(app: &AppHandle) -> Result<PathBuf, Strin
     Ok(runtime_dir)
 }
 
+fn is_tailscale_cgnat_v4(host_ip: &str) -> bool {
+    host_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .is_some_and(|v4| {
+            let o = v4.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        })
+}
+
+async fn tcp_port_reachable(host_ip: &str, port: u16, timeout_ms: u64) -> bool {
+    let target = format!("{}:{port}", host_ip.trim());
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            tokio::net::TcpStream::connect(&target),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// Pre-flight network & service reachability guard executed BEFORE spawning any headless
+/// `Moonlight.exe pair` or `Moonlight.exe stream` process so third-party error popups
+/// (e.g. "无法连接到 100.x.x.x") NEVER appear when the target is offline or unjoined.
+async fn verify_host_reachable_before_launch(
+    host_ip: &str,
+    require_bridge: bool,
+) -> Result<(), String> {
+    let clean_ip = host_ip.trim();
+    if is_tailscale_cgnat_v4(clean_ip) {
+        let ts = tokio::task::spawn_blocking(query_local_tailscale)
+            .await
+            .ok();
+        let ts_online = ts
+            .as_ref()
+            .is_some_and(|s| s.installed && s.backend_state == "Running");
+        if !ts_online {
+            return Err(format!(
+                "无法连接跨外网主机（{clean_ip}）：本机尚未加入跨外网私网（当前仅处局域网模式）。请在办公室主机「专属连接码」里填一次跨外网密钥后重新复制粘贴，或先点击顶栏「跨外网设置」入网。"
+            ));
+        }
+    }
+
+    if require_bridge {
+        if probe_remote_bridge(clean_ip).await.is_none() {
+            return Err(format!(
+                "暂无法连通对方主机（{clean_ip}），请确认对方已开机、保持 FineDesk 运行且双方网络畅通。"
+            ));
+        }
+        if !tcp_port_reachable(clean_ip, 47989, 3000).await {
+            return Err(format!(
+                "已连通对方主机（{clean_ip}），但超清画面被控引擎尚未就绪，请在对方电脑确认已「开启允许被控」。"
+            ));
+        }
+    } else if !tcp_port_reachable(clean_ip, 47989, 3500).await {
+        return Err(format!(
+            "暂无法连通主机（{clean_ip}），请确认办公室主机已开机、被控引擎正常运行且双方跨外网在线。"
+        ));
+    }
+
+    Ok(())
+}
+
+struct PairWindowSuppressor {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for PairWindowSuppressor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Continuously hides any Qt GUI dialog that `Moonlight.exe pair` might try to flash on Windows
+/// (`CREATE_NO_WINDOW` alone only hides console windows, not Qt GUI windows).
+fn suppress_pair_child_windows(pid: u32) -> PairWindowSuppressor {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        while !stop_bg.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+            let _ = tokio::task::spawn_blocking(move || platform::hide_windows_by_pid(pid)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    });
+    PairWindowSuppressor { stop }
+}
+
 /// Unified one-click "Connect Desktop" orchestrator:
 /// 1) Silently prepares Moonlight Portable (zero modal if local zip present)
 /// 2) Automatically checks if this host is already paired
@@ -171,6 +265,9 @@ pub async fn smart_connect_flow(
 
     // First click on an unpaired host: probe remote FineDesk bridge and ask user for ToDesk password / one-click allow
     if !has_pwd && !ask_host_approval {
+        if is_tailscale_cgnat_v4(&host_ip) {
+            verify_host_reachable_before_launch(&host_ip, false).await?;
+        }
         let bridge = probe_remote_bridge(&host_ip).await;
         return Ok(SmartConnectResult::NeedsPairing {
             bridge_online: bridge.is_some(),
@@ -178,6 +275,9 @@ pub async fn smart_connect_flow(
             allow_password_pairing: bridge.as_ref().is_some_and(|b| b.allow_password_pairing),
         });
     }
+
+    // Never spawn headless `Moonlight.exe pair` if host/mesh is unreachable (prevents native Moonlight error dialog!)
+    verify_host_reachable_before_launch(&host_ip, true).await?;
 
     // Start pairing process with a fresh 4-digit PIN (hidden window so no external UI flashes)
     let pin = generate_four_digit_pin();
@@ -194,6 +294,7 @@ pub async fn smart_connect_flow(
     let mut pair_child = pair_cmd
         .spawn()
         .map_err(|e| format!("启动画面引擎配对进程失败: {e}"))?;
+    let _pair_window_guard = suppress_pair_child_windows(pair_child.id());
 
     // Give remote handshake slightly more time over cross-internet WAN so Sunshine registers the pending challenge first
     let handshake_wait_ms = if classify_ip_kind(&host_ip) == "lan_direct" { 500 } else { 1100 };
@@ -361,6 +462,9 @@ pub async fn start_managed_stream_with_options(
             *guard = None;
         }
     }
+
+    // Pre-flight network check BEFORE spawning Moonlight stream so unreachable hosts never flash native Moonlight dialogs
+    verify_host_reachable_before_launch(&card.tailscale_ip, false).await?;
 
     let local_gpus = platform::probe_gpus();
     let local_displays = platform::probe_displays();
@@ -834,6 +938,7 @@ pub async fn connect_via_temp_invite_flow(
     }
 
     // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
+    verify_host_reachable_before_launch(&best_ip, true).await?;
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -848,6 +953,7 @@ pub async fn connect_via_temp_invite_flow(
     let mut pair_child = pair_cmd
         .spawn()
         .map_err(|e| format!("启动临时免密配对失败: {e}"))?;
+    let _pair_window_guard = suppress_pair_child_windows(pair_child.id());
 
     let wait_ms = if classify_ip_kind(&best_ip) == "lan_direct" { 550 } else { 1200 };
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -984,6 +1090,8 @@ pub async fn silent_pair_with_password(
         return Ok(());
     }
 
+    verify_host_reachable_before_launch(&clean_ip, true).await?;
+
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &clean_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -998,6 +1106,7 @@ pub async fn silent_pair_with_password(
     let mut pair_child = pair_cmd
         .spawn()
         .map_err(|e| format!("启动静默配对进程失败: {e}"))?;
+    let _pair_window_guard = suppress_pair_child_windows(pair_child.id());
 
     let wait_ms = if classify_ip_kind(&clean_ip) == "lan_direct" { 550 } else { 1200 };
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
@@ -1072,6 +1181,23 @@ pub async fn import_and_pair_share_code_flow(
     let mut joined_wan = false;
     let mut wan_ip: Option<String> = None;
 
+    // Inspect local Tailscale state up front so we accurately know whether cross-internet is ready
+    let initial_ts = tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .ok();
+    let mut local_wan_online = initial_ts
+        .as_ref()
+        .is_some_and(|s| s.installed && s.backend_state == "Running");
+    if local_wan_online {
+        wan_ip = initial_ts.and_then(|s| s.self_ipv4);
+    }
+
+    let has_embedded_auth_key = bundle
+        .tailscale_auth_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     // Step 1: Silent zero-browser cross-internet join if auth key is bundled & local mesh is not yet running
     if let Some(auth_key) = bundle
         .tailscale_auth_key
@@ -1079,15 +1205,7 @@ pub async fn import_and_pair_share_code_flow(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let ts = tokio::task::spawn_blocking(query_local_tailscale)
-            .await
-            .ok();
-        let already_online = ts
-            .as_ref()
-            .is_some_and(|s| s.installed && s.backend_state == "Running");
-        if already_online {
-            wan_ip = ts.and_then(|s| s.self_ipv4);
-        } else {
+        if !local_wan_online {
             emit_import_progress(
                 app,
                 "wan",
@@ -1100,6 +1218,7 @@ pub async fn import_and_pair_share_code_flow(
             )
             .await?;
             joined_wan = true;
+            local_wan_online = st.installed && st.backend_state == "Running";
             wan_ip = st.self_ipv4;
         }
     }
@@ -1186,6 +1305,15 @@ pub async fn import_and_pair_share_code_flow(
 
     let message = if paired {
         format!("已成功添加「{}」并自动完成配对！现在直接点「连接桌面」即可一键免密直连。", card.name)
+    } else if reachable_ip.is_none()
+        && is_tailscale_cgnat_v4(&card.tailscale_ip)
+        && !local_wan_online
+        && !has_embedded_auth_key
+    {
+        format!(
+            "已添加「{}」并记住免密凭据，但该专属码未含跨外网密钥且本机尚未加入跨外网私网——同局域网可直接连；若跨外网（如手机热点）连接，请在办公室主机「专属连接码」填一次跨外网密钥后重新复制粘贴。",
+            card.name
+        )
     } else if password_saved {
         if let Some(note) = pair_note {
             format!("已添加「{}」并记住免密凭据（后台自动配对暂未连通：{note}），确认主机开着 FineDesk 后点「连接桌面」将自动完成配对。", card.name)
@@ -1204,4 +1332,31 @@ pub async fn import_and_pair_share_code_flow(
         password_saved,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_tailscale_cgnat_range_only() {
+        assert!(is_tailscale_cgnat_v4("100.68.249.16"));
+        assert!(is_tailscale_cgnat_v4("100.64.0.1"));
+        assert!(is_tailscale_cgnat_v4("100.127.255.254"));
+        assert!(!is_tailscale_cgnat_v4("100.63.255.255"));
+        assert!(!is_tailscale_cgnat_v4("100.128.0.1"));
+        assert!(!is_tailscale_cgnat_v4("192.168.1.50"));
+        assert!(!is_tailscale_cgnat_v4("10.193.1.148"));
+    }
+
+    #[tokio::test]
+    async fn tcp_port_probe_detects_open_and_closed_ports() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral tcp listener");
+        let port = listener.local_addr().expect("local addr").port();
+        assert!(tcp_port_reachable("127.0.0.1", port, 500).await);
+        drop(listener);
+        assert!(!tcp_port_reachable("127.0.0.1", port, 300).await);
+    }
 }

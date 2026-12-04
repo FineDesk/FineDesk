@@ -328,6 +328,7 @@ export default function App() {
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [shareAuthKey, setShareAuthKey] = useState("");
+  const [editingShareKey, setEditingShareKey] = useState(false);
   const [exportedBundle, setExportedBundle] = useState<PortableClientBundle | null>(null);
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [copiedRules, setCopiedRules] = useState(false);
@@ -810,6 +811,7 @@ export default function App() {
       const saved = await getSavedHostWanAuthKey().catch(() => null);
       if (saved) keyToUse = saved;
     }
+    setEditingShareKey(!keyToUse.trim());
     await handleRegenerateShare(keyToUse);
   };
 
@@ -3873,30 +3875,59 @@ export default function App() {
             <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。复制到笔记本「粘贴专属码」即可一键自动完成配对与免密直连。
             </p>
-            <div className="mb-3">
-              <div className="mb-1 flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                  跨外网密钥（主机只需填一次，系统加密记住，笔记本永久免登录）
-                </label>
+            {shareAuthKey.trim() && !editingShareKey ? (
+              <div className="mb-3 flex items-center justify-between rounded-xl border border-emerald-200/90 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+                <span>✓ 已加密记住跨外网密钥（笔记本粘贴即自动入网，全程免登录）</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    void openExternalUrl("https://login.tailscale.com/admin/settings/keys")
-                  }
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                  onClick={() => setEditingShareKey(true)}
+                  className="ml-2 shrink-0 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
                 >
-                  <ExternalLink className="h-3 w-3" />
-                  获取密钥
+                  更换密钥
                 </button>
               </div>
-              <input
-                type="password"
-                value={shareAuthKey}
-                onChange={(e) => void handleRegenerateShare(e.target.value)}
-                placeholder="填一次 tskey-auth-... 即可跨城市免登录自动入网（仅限自己设备）"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
-              />
-            </div>
+            ) : (
+              <div className="mb-3 rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                    跨外网免登录密钥（仅跨外网需填一次，填后自动隐藏）
+                  </label>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openExternalUrl("https://login.tailscale.com/admin/settings/keys")
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      去生成 Reusable 密钥
+                    </button>
+                    {shareAuthKey.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setEditingShareKey(false)}
+                        className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                      >
+                        收起
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="password"
+                  value={shareAuthKey}
+                  onChange={(e) => void handleRegenerateShare(e.target.value)}
+                  placeholder="粘贴 tskey-auth-...（同局域网可留空；跨外网/手机热点连本机请填一次）"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+                />
+                {!shareAuthKey.trim() && (
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                    提示：当前未填跨外网密钥——仅支持同局域网直连。若需手机热点/异地跨网免登录直连，请在上方点「去生成 Reusable 密钥」（勾选 Reusable）粘贴一次即可。
+                  </p>
+                )}
+              </div>
+            )}
             {exportedBundle && (
               <>
                 <div className="mb-2.5 flex flex-wrap gap-1.5 text-[11px]">

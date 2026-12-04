@@ -15,9 +15,10 @@ use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, WM_CLOSE, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_SETICON,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -287,6 +288,45 @@ pub fn rebrand_window_by_pid(pid: u32, title: &str) -> bool {
         );
     }
     ctx.matched > 0
+}
+
+struct HideCtx {
+    target_pid: u32,
+    hidden: usize,
+}
+
+unsafe extern "system" fn enum_hide_pid_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut HideCtx) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != ctx.target_pid {
+        return BOOL(1);
+    }
+    if unsafe { IsWindowVisible(hwnd).as_bool() } {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        ctx.hidden += 1;
+    }
+    BOOL(1)
+}
+
+/// Immediately hide any visible Qt/GUI window spawned by a headless background helper process
+/// (e.g. `Moonlight.exe pair`) so third-party branding or error dialogs never flash to the user.
+pub fn hide_windows_by_pid(pid: u32) -> usize {
+    let mut ctx = HideCtx {
+        target_pid: pid,
+        hidden: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_hide_pid_windows),
+            LPARAM(&mut ctx as *mut HideCtx as isize),
+        );
+    }
+    ctx.hidden
 }
 
 fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {

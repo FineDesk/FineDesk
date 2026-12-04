@@ -276,6 +276,18 @@ pub fn rebrand_window_by_pid(pid: u32, title: &str) -> bool {
     }
 }
 
+pub fn hide_windows_by_pid(pid: u32) -> usize {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::hide_windows_by_pid(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
 pub fn encrypt_local_secret(plaintext: &str) -> Result<String, String> {
     #[cfg(windows)]
     {
