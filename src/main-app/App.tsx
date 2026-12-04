@@ -42,7 +42,6 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
-  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -1410,13 +1409,13 @@ export default function App() {
 
           {incomingSession?.active_streaming && (
             <button
-              disabled={disconnectingIncoming}
+              disabled={disconnectingIncoming || !incomingSession.can_disconnect}
               onClick={() => void handleDisconnectIncoming()}
-              title="强制断开对方对本机的远程控制"
+              title="断开当前远程连接"
               className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500 disabled:opacity-60"
             >
-              <ShieldOff className="h-3.5 w-3.5" />
-              {disconnectingIncoming ? "断开中..." : "断开被控"}
+              <Power className="h-3.5 w-3.5" />
+              {disconnectingIncoming ? "断开中..." : "断开连接"}
             </button>
           )}
 
@@ -1516,39 +1515,11 @@ export default function App() {
               </div>
             )}
 
-            {/* Host Active Incoming Control Alert Banner (Red One-Click Disconnect for Controlled PC) */}
-            {incomingSession?.active_streaming && (
-              <div className="mb-5 flex items-center justify-between gap-4 rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3.5 shadow-sm dark:border-rose-500/45 dark:bg-rose-500/15">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-600 text-white shadow-xs">
-                    <ShieldOff className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 text-sm font-semibold text-rose-900 dark:text-rose-100">
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
-                      本机当前正在被远程控制中
-                    </div>
-                    <div className="text-xs text-rose-700/90 dark:text-rose-200/85">
-                      被控方随时拥有最高控制权，点击右侧红色按钮可立即切断对方画面并恢复本机显示
-                    </div>
-                  </div>
-                </div>
-                <button
-                  disabled={disconnectingIncoming || !incomingSession.can_disconnect}
-                  onClick={() => void handleDisconnectIncoming()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500 disabled:opacity-60"
-                >
-                  <Power className="h-3.5 w-3.5" />
-                  {disconnectingIncoming ? "正在断开..." : "一键断开控制"}
-                </button>
-              </div>
-            )}
-
             {/* Host Paused Session Strip (Client closed Moonlight without closing host app) */}
             {!incomingSession?.active_streaming &&
               incomingSession?.app_running_or_paused &&
               incomingSession.can_disconnect && (
-                <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-rose-200/80 bg-white px-4 py-2.5 text-xs text-slate-700 shadow-2xs dark:border-rose-500/25 dark:bg-slate-900/80 dark:text-slate-200">
+                <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-4 py-2.5 text-xs text-slate-700 shadow-2xs dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200">
                   <div className="flex items-center gap-2">
                     <span className="h-2 w-2 rounded-full bg-amber-500" />
                     <span>本机检测到上次远程桌面会话仍在后台挂起（当前无实时画面连接）</span>
@@ -2365,7 +2336,7 @@ export default function App() {
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
               incomingSession?.active_streaming
-                ? "animate-pulse bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.65)]"
+                ? "animate-pulse bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.55)]"
                 : hostFullyReady
                   ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
                   : hostReady
@@ -2376,7 +2347,7 @@ export default function App() {
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
               {incomingSession?.active_streaming
-                ? "正在被远程控制中"
+                ? "本机正在远程连接中"
                 : hostFullyReady
                   ? "本机可被远程连接"
                   : hostReady
@@ -2400,6 +2371,18 @@ export default function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {incomingSession?.active_streaming && (
+            <button
+              disabled={disconnectingIncoming || !incomingSession.can_disconnect}
+              onClick={() => void handleDisconnectIncoming()}
+              title="断开当前远程连接"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-rose-500 disabled:opacity-60"
+            >
+              <Power className="h-3.5 w-3.5" />
+              {disconnectingIncoming ? "断开中..." : "断开连接"}
+            </button>
+          )}
+
           {hostFullyReady ? (
             <button
               onClick={() => {
