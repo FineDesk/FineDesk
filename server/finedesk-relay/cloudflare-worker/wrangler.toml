@@ -1,6 +1,12 @@
 name = "finedesk-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
+workers_dev = false
+
+# Optional: uncomment to bind your custom HTTPS domain automatically on deploy
+# routes = [
+#   { pattern = "relay.example.com", custom_domain = true }
+# ]
 
 # 1. Create a KV namespace: `npx wrangler kv namespace create MAILBOX_KV`
 # 2. Replace `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` below with the returned id.

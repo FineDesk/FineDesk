@@ -32,3 +32,4 @@ obj/
 sunshine_state.json
 credentials/
 installers/
+wrangler.local.toml
