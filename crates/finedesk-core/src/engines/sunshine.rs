@@ -132,6 +132,82 @@ pub fn merge_optimal_sunshine_conf(
     (result, diff_summary)
 }
 
+/// Read a single key's trimmed non-empty value from `sunshine.conf` (case-insensitive key match).
+pub fn read_sunshine_conf_value(conf_content: &str, target_key: &str) -> Option<String> {
+    let mut found = None;
+    for raw_line in conf_content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(target_key) {
+                let val = v.trim();
+                found = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
+            }
+        }
+    }
+    found
+}
+
+/// Surgically set or remove a single key in `sunshine.conf` without altering unrelated settings or comments.
+pub fn set_sunshine_conf_key_only(
+    existing_content: &str,
+    target_key: &str,
+    value: Option<&str>,
+) -> (String, bool) {
+    let clean_val = value.map(str::trim).filter(|s| !s.is_empty());
+    let mut found = false;
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for raw_line in existing_content.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(target_key) {
+                    found = true;
+                    let old_val = v.trim();
+                    match clean_val {
+                        Some(new_val) => {
+                            if old_val != new_val {
+                                changed = true;
+                            }
+                            out_lines.push(format!("{target_key} = {new_val}"));
+                        }
+                        None => {
+                            changed = true;
+                            // Drop line cleanly when clearing key
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    if !found {
+        if let Some(new_val) = clean_val {
+            changed = true;
+            if !out_lines.is_empty() && !out_lines.last().unwrap().is_empty() {
+                out_lines.push(String::new());
+            }
+            out_lines.push(format!("{target_key} = {new_val}"));
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    (result, changed)
+}
+
 /// Probe which Sunshine local ports are currently accepting TCP connections.
 pub async fn probe_sunshine_ports() -> Vec<u16> {
     let mut open = Vec::new();
@@ -189,5 +265,28 @@ mod tests {
         assert!(merged.contains("dd_configuration_option = verify_only"));
         assert!(merged.contains("nvenc_twopass = full_res"));
         assert!(diff.iter().any(|d| d == "hevc_mode: 3 -> 0"));
+    }
+
+    #[test]
+    fn reads_sets_and_clears_virtual_sink_key_only() {
+        let base = "encoder = nvenc\nsystem_tray = disabled\n";
+        assert_eq!(read_sunshine_conf_value(base, "virtual_sink"), None);
+
+        let sink_id = "{0.0.0.00000000}.{cb7cb309-07dc-4cea-89e1-991e4b026524}";
+        let (added, changed) = set_sunshine_conf_key_only(base, "virtual_sink", Some(sink_id));
+        assert!(changed);
+        assert_eq!(
+            read_sunshine_conf_value(&added, "virtual_sink").as_deref(),
+            Some(sink_id)
+        );
+        assert!(added.contains("encoder = nvenc"));
+
+        let (_, changed_again) = set_sunshine_conf_key_only(&added, "virtual_sink", Some(sink_id));
+        assert!(!changed_again);
+
+        let (cleared, changed_clear) = set_sunshine_conf_key_only(&added, "virtual_sink", None);
+        assert!(changed_clear);
+        assert_eq!(read_sunshine_conf_value(&cleared, "virtual_sink"), None);
+        assert!(cleared.contains("system_tray = disabled"));
     }
 }

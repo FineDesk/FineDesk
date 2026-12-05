@@ -1,4 +1,5 @@
 pub mod audio_mic;
+pub mod autostart;
 pub mod clipboard;
 pub mod dialog;
 pub mod display;

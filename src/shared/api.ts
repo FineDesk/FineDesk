@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
   AudioEnvironmentStatus,
+  AutoStartStatus,
   ChatMessage,
   ClientPreferences,
   DeviceCard,
@@ -10,6 +11,7 @@ import type {
   FileUploadResponse,
   FsListResponse,
   HostIncomingSessionStatus,
+  HostMuteStatusView,
   HostPairingStatusView,
   HostSetupOverview,
   ImportShareCodeResult,
@@ -519,6 +521,36 @@ export function getClientPreferences(): Promise<ClientPreferences> {
 
 export function setAutoEnableMicOnConnect(enabled: boolean): Promise<ClientPreferences> {
   return invoke<ClientPreferences>("set_auto_enable_mic_on_connect", { enabled });
+}
+
+export function setMinimizeToTrayOnClose(enabled: boolean): Promise<ClientPreferences> {
+  return invoke<ClientPreferences>("set_minimize_to_tray_on_close", { enabled });
+}
+
+export function getWindowsAutostartStatus(): Promise<AutoStartStatus> {
+  return invoke<AutoStartStatus>("get_windows_autostart_status");
+}
+
+export function setWindowsAutostart(
+  enabled: boolean,
+  startMinimized = true,
+): Promise<AutoStartStatus> {
+  return invoke<AutoStartStatus>("set_windows_autostart", { enabled, startMinimized });
+}
+
+export function quitFineDeskApp(): Promise<void> {
+  return invoke<void>("quit_finedesk_app");
+}
+
+export function getHostMuteStatus(): Promise<HostMuteStatusView> {
+  return invoke<HostMuteStatusView>("get_host_mute_status");
+}
+
+export function setHostAutoMute(
+  enabled: boolean,
+  sinkDeviceId: string | null = null,
+): Promise<HostMuteStatusView> {
+  return invoke<HostMuteStatusView>("set_host_auto_mute", { enabled, sinkDeviceId });
 }
 
 export function openWindowsSoundSettings(): Promise<void> {

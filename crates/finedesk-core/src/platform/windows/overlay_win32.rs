@@ -7,7 +7,10 @@ use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, WPARAM,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
@@ -17,13 +20,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_SETICON,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetWindow,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WM_CLOSE, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -549,7 +551,7 @@ unsafe extern "system" fn enum_finedesk_main_window(hwnd: HWND, lparam: LPARAM) 
     BOOL(1)
 }
 
-fn focus_existing_finedesk_window() -> bool {
+fn focus_existing_finedesk_window(activate_window: bool) -> bool {
     let mut ctx = FindFineDeskWinCtx {
         self_pid: std::process::id(),
         found_hwnd: None,
@@ -563,23 +565,83 @@ fn focus_existing_finedesk_window() -> bool {
     let Some(hwnd) = ctx.found_hwnd else {
         return false;
     };
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+    if activate_window {
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
         }
-        let _ = SetForegroundWindow(hwnd);
     }
     true
 }
 
+const SHOW_EVENT_NAME: &str = "Local\\FineDesk_ShowMainWindow_v1\0";
+
+fn signal_existing_show_event(activate_window: bool) -> bool {
+    let wide: Vec<u16> = SHOW_EVENT_NAME.encode_utf16().collect();
+    let Ok(ev) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }) else {
+        return false;
+    };
+    if ev.0.is_null() {
+        return false;
+    }
+    if activate_window {
+        unsafe {
+            let _ = SetEvent(ev);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(ev);
+    }
+    true
+}
+
+/// Start a zero-CPU background listener for `Local\FineDesk_ShowMainWindow_v1` so a second
+/// FineDesk launch wakes up the running instance's own Tauri `win.show() / set_focus()` path
+/// (guaranteeing WebView2 `SetIsVisible(TRUE)` even after `--minimized` boot or hide-to-tray).
+pub fn spawn_single_instance_wakeup_listener<F>(on_wake: F)
+where
+    F: Fn() + Send + 'static,
+{
+    let wide: Vec<u16> = SHOW_EVENT_NAME.encode_utf16().collect();
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }) else {
+        return;
+    };
+    if ev.0.is_null() {
+        return;
+    }
+    let raw_handle = ev.0 as isize;
+    let _ = thread::Builder::new()
+        .name("finedesk-tray-wake".to_string())
+        .spawn(move || {
+            let handle = HANDLE(raw_handle as *mut c_void);
+            loop {
+                let res = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if res.0 != 0 {
+                    break;
+                }
+                on_wake();
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        });
+}
+
 /// Ensure only one interactive FineDesk GUI instance holds the WebView2 `EBWebView` data directory:
 /// - If no other instance exists -> acquires named mutex and returns `Some(guard)`.
-/// - If another instance has a live window -> restores & focuses it, returns `None` (caller exits 0).
-/// - If a headless zombie process is stuck holding the mutex/WebView2 lock with 0 windows ->
+/// - If another instance is alive (wakeup event OR live/tray-hidden `FineDesk` window) ->
+///   signals its native Tauri wakeup event + focuses its window when `activate_if_existing` is true,
+///   and returns `None` (caller exits 0).
+/// - If a headless zombie process is stuck holding the mutex/WebView2 lock before setup ->
 ///   cleans up the zombie after a short startup grace period so the new launch succeeds cleanly.
-pub fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance_or_focus_existing(
+    activate_if_existing: bool,
+) -> Option<SingleInstanceGuard> {
     let mutex_name: Vec<u16> = "Local\\FineDesk_SingleInstance_v1\0"
         .encode_utf16()
         .collect();
@@ -601,9 +663,12 @@ pub fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard
         });
     }
 
-    // Another instance holds the mutex. Try focusing its live window (allow brief startup grace).
+    // Another instance holds the mutex. Prefer native wakeup event (works reliably even when
+    // hidden in tray / booted with `--minimized`), supplemented by direct Win32 window focus.
     for attempt in 0..3 {
-        if focus_existing_finedesk_window() {
+        let woke_event = signal_existing_show_event(activate_if_existing);
+        let focused_win = focus_existing_finedesk_window(activate_if_existing);
+        if woke_event || focused_win {
             unsafe {
                 let _ = CloseHandle(handle);
             }

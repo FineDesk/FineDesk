@@ -19,7 +19,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 finedesk-core = { path = "../crates/finedesk-core" }
-tauri = { version = "2.13.0", features = [] }
+tauri = { version = "2.13.0", features = ["tray-icon"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

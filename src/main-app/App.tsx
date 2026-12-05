@@ -56,6 +56,7 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
+  VolumeX,
   X,
   XCircle,
 } from "lucide-react";
@@ -75,6 +76,7 @@ import {
   getClientPreferences,
   getEngineTrayStatus,
   getHostIncomingSessionStatus,
+  getHostMuteStatus,
   getHostPairingStatus,
   getHostSetupOverview,
   getLocalAudioStatus,
@@ -84,6 +86,7 @@ import {
   getSavedHostWanAuthKey,
   getSavedPeerPasswordHosts,
   getTempInviteStatus,
+  getWindowsAutostartStatus,
   inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
@@ -104,6 +107,7 @@ import {
   pingDeviceLatency,
   previewSunshineConfDiff,
   publishShareShortCode,
+  quitFineDeskApp,
   revealFileInExplorer,
   revokeRelayShortCode,
   revokeTempInvite,
@@ -113,7 +117,10 @@ import {
   sendFileToDevice,
   setAllowLanPairing,
   setAutoEnableMicOnConnect,
+  setHostAutoMute,
+  setMinimizeToTrayOnClose,
   setWindowTheme,
+  setWindowsAutostart,
   smartConnectDevice,
   startAuthKeyClipboardWatch,
   stopActiveStream,
@@ -123,6 +130,7 @@ import {
 } from "../shared/api";
 import type {
   AudioEnvironmentStatus,
+  AutoStartStatus,
   CapturedAuthKeyEvent,
   ChatMessage,
   CheckSeverity,
@@ -133,6 +141,7 @@ import type {
   FileTransferProgress,
   FileUploadResponse,
   HostIncomingSessionStatus,
+  HostMuteStatusView,
   HostPairingStatusView,
   HostSetupOverview,
   HostSetupProgressEvent,
@@ -244,6 +253,12 @@ export default function App() {
   const [installingVbCable, setInstallingVbCable] = useState(false);
   const [fixingAudioRouting, setFixingAudioRouting] = useState(false);
   const [autoEnableMicOnConnect, setAutoEnableMicOnConnectState] = useState(true);
+  const [minimizeToTrayOnClose, setMinimizeToTrayOnCloseState] = useState(true);
+  const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatus | null>(null);
+  const [togglingAutoStart, setTogglingAutoStart] = useState(false);
+  const [hostMuteStatus, setHostMuteStatus] = useState<HostMuteStatusView | null>(null);
+  const [selectedMuteSinkId, setSelectedMuteSinkId] = useState("");
+  const [updatingHostMute, setUpdatingHostMute] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [connectingIp, setConnectingIp] = useState<string | null>(null);
@@ -451,6 +466,8 @@ export default function App() {
         relayCfg,
         audioSt,
         clientPrefs,
+        autoStartSt,
+        hostMuteSt,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -466,7 +483,12 @@ export default function App() {
         getEngineTrayStatus().catch(() => null),
         getRelaySettings().catch(() => ({ relay_url: "", ttl_secs: 300 })),
         getLocalAudioStatus().catch(() => null),
-        getClientPreferences().catch(() => ({ auto_enable_mic_on_connect: true })),
+        getClientPreferences().catch(() => ({
+          auto_enable_mic_on_connect: true,
+          minimize_to_tray_on_close: true,
+        })),
+        getWindowsAutostartStatus().catch(() => null),
+        getHostMuteStatus().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -475,6 +497,24 @@ export default function App() {
       setHostOverview(overview);
       setAudioEnv(audioSt);
       setAutoEnableMicOnConnectState(clientPrefs.auto_enable_mic_on_connect);
+      setMinimizeToTrayOnCloseState(clientPrefs.minimize_to_tray_on_close ?? true);
+      setAutoStartStatus(autoStartSt);
+      setHostMuteStatus(hostMuteSt);
+      if (hostMuteSt) {
+        const matchedSafe = hostMuteSt.configured_virtual_sink
+          ? hostMuteSt.candidates.find(
+              (c) =>
+                c.safe_for_mute_sink &&
+                c.device_id.toLowerCase() === hostMuteSt.configured_virtual_sink?.toLowerCase(),
+            )
+          : null;
+        const fallbackSafe =
+          matchedSafe?.device_id ||
+          hostMuteSt.recommended_sink_id ||
+          hostMuteSt.candidates.find((c) => c.safe_for_mute_sink)?.device_id ||
+          "";
+        setSelectedMuteSinkId(fallbackSafe);
+      }
       setReceivedFiles(recFiles);
       setSavedPwdHosts(pwdHosts);
       setIncomingSession(incomingSt);
@@ -2553,6 +2593,366 @@ export default function App() {
                   <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${loading ? "animate-spin" : ""}`} />
                   重新检测
                 </button>
+              </div>
+            </div>
+
+            {/* System Tray Resident Mode & Windows Auto-Start Card */}
+            <div className="rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+                    <Power className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        托盘常驻与开机静默自启
+                      </h2>
+                      {minimizeToTrayOnClose && (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          托盘常驻中
+                        </span>
+                      )}
+                      {autoStartStatus?.enabled && (
+                        <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-sky-300">
+                          开机自启已启用
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      保持办公室电脑重启或关闭窗口后仍在线待机，远程传文件、剪贴板、虚拟麦克风与 8 位码配对随时可用
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void quitFineDeskApp().catch(() => {})}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-rose-200 bg-rose-50/70 px-2.5 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                >
+                  <Power className="h-3 w-3" />
+                  彻底退出 FineDesk
+                </button>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <div>
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      关闭窗口时最小化到右下角系统托盘（推荐开启）
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      点击右上角 × 收起到托盘继续后台服务；左键托盘图标或双击桌面快捷方式可立即唤回主界面，右键托盘可彻底退出。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={minimizeToTrayOnClose}
+                    onClick={async () => {
+                      const next = !minimizeToTrayOnClose;
+                      setMinimizeToTrayOnCloseState(next);
+                      try {
+                        const saved = await setMinimizeToTrayOnClose(next);
+                        setMinimizeToTrayOnCloseState(saved.minimize_to_tray_on_close);
+                        showToast(
+                          saved.minimize_to_tray_on_close
+                            ? "已开启：关闭窗口时收起到系统托盘继续常驻"
+                            : "已关闭：点击窗口 × 将直接退出 FineDesk",
+                        );
+                      } catch (err) {
+                        setMinimizeToTrayOnCloseState(!next);
+                        showToast(String(err), true);
+                      }
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      minimizeToTrayOnClose
+                        ? "bg-emerald-500"
+                        : "bg-slate-300 dark:bg-slate-700"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                        minimizeToTrayOnClose ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      Windows 开机静默自启（后台驻留托盘 · 免管理员弹窗）
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      开机登录后自动以 <code className="font-mono">--minimized</code> 静默启动到右下角托盘（不弹主界面），适合办公室无人值守主机。
+                    </div>
+                    {autoStartStatus?.enabled && !autoStartStatus.matches_current_exe && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">
+                        <span>
+                          当前启动项指向其他路径：{autoStartStatus.registered_command}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={togglingAutoStart}
+                          onClick={async () => {
+                            setTogglingAutoStart(true);
+                            try {
+                              const st = await setWindowsAutostart(true, true);
+                              setAutoStartStatus(st);
+                              showToast("已将开机自启更新为当前 FineDesk 路径");
+                            } catch (err) {
+                              showToast(String(err), true);
+                            } finally {
+                              setTogglingAutoStart(false);
+                            }
+                          }}
+                          className="rounded-lg bg-amber-600 px-2 py-0.5 font-semibold text-white hover:bg-amber-500 disabled:opacity-60"
+                        >
+                          更新为当前路径
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={togglingAutoStart}
+                    aria-checked={Boolean(autoStartStatus?.enabled)}
+                    onClick={async () => {
+                      const next = !autoStartStatus?.enabled;
+                      setTogglingAutoStart(true);
+                      try {
+                        const st = await setWindowsAutostart(next, true);
+                        setAutoStartStatus(st);
+                        showToast(
+                          st.enabled
+                            ? "已开启 Windows 开机静默自启（重启后自动驻留托盘）"
+                            : "已关闭 Windows 开机自启",
+                        );
+                      } catch (err) {
+                        showToast(String(err), true);
+                      } finally {
+                        setTogglingAutoStart(false);
+                      }
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-60 ${
+                      autoStartStatus?.enabled
+                        ? "bg-emerald-500"
+                        : "bg-slate-300 dark:bg-slate-700"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                        autoStartStatus?.enabled ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Host Auto-Mute During Remote Session Card */}
+            <div className="rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400">
+                    <VolumeX className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        宿主机远控自动静音（防止办公室外放）
+                      </h2>
+                      {hostMuteStatus?.active_mode === "virtual_sink" ? (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          已开启
+                        </span>
+                      ) : hostMuteStatus?.active_mode === "steam_auto" ? (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          已自动生效（Steam 虚拟音箱）
+                        </span>
+                      ) : hostMuteStatus?.active_mode === "invalid_sink" ? (
+                        <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                          原静音通道失效
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          未开启
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      远程连入本机时自动把系统播放切至静默音频口（物理音箱不出声，仅远端听到声音），断开后自动切回原扬声器，无需安装 Steam
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={updatingHostMute}
+                  onClick={() =>
+                    void getHostMuteStatus()
+                      .then((st) => {
+                        setHostMuteStatus(st);
+                        if (st.configured_virtual_sink) {
+                          const hit = st.candidates.find(
+                            (c) =>
+                              c.safe_for_mute_sink &&
+                              c.device_id.toLowerCase() ===
+                                st.configured_virtual_sink?.toLowerCase(),
+                          );
+                          if (hit) setSelectedMuteSinkId(hit.device_id);
+                        } else if (st.recommended_sink_id) {
+                          setSelectedMuteSinkId(st.recommended_sink_id);
+                        }
+                      })
+                      .catch(() => {})
+                  }
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  刷新音频口
+                </button>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      远控连入时自动静音本机物理音箱
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      {hostMuteStatus?.active_mode === "virtual_sink" &&
+                      hostMuteStatus.configured_sink_name
+                        ? `当前静音通道：${hostMuteStatus.configured_sink_name}（断开远程自动恢复原默认音箱）。`
+                        : hostMuteStatus?.recommended_sink_name
+                          ? `推荐静音通道：${hostMuteStatus.recommended_sink_name}。切换后会自动重启本机被控引擎（约 15 秒）。`
+                          : "未检测到空闲光纤/数字口，可在下方手动选择未接音箱的输出口。切换后会自动重启被控引擎（约 15 秒）。"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={updatingHostMute || !hostMuteStatus?.sunshine_installed}
+                    aria-checked={Boolean(hostMuteStatus?.enabled)}
+                    onClick={async () => {
+                      const nextEnabled = !(hostMuteStatus?.active_mode === "virtual_sink");
+                      setUpdatingHostMute(true);
+                      try {
+                        const updated = await setHostAutoMute(
+                          nextEnabled,
+                          nextEnabled ? selectedMuteSinkId || null : null,
+                        );
+                        setHostMuteStatus(updated);
+                        if (updated.configured_virtual_sink) {
+                          setSelectedMuteSinkId(updated.configured_virtual_sink);
+                        }
+                        showToast(
+                          nextEnabled
+                            ? `已开启宿主机远控自动静音（通道：${updated.configured_sink_name ?? "已绑定"}），被控引擎已重启就绪`
+                            : "已关闭宿主机远控自动静音，被控引擎已重启就绪",
+                        );
+                      } catch (err) {
+                        showToast(String(err), true);
+                      } finally {
+                        setUpdatingHostMute(false);
+                      }
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-60 ${
+                      hostMuteStatus?.enabled
+                        ? "bg-emerald-500"
+                        : "bg-slate-300 dark:bg-slate-700"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                        hostMuteStatus?.enabled ? "translate-x-6" : "translate-x-1"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {hostMuteStatus && hostMuteStatus.candidates.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-800/50">
+                    <span className="shrink-0 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      静默输出通道：
+                    </span>
+                    <select
+                      value={selectedMuteSinkId}
+                      disabled={updatingHostMute}
+                      onChange={(e) => setSelectedMuteSinkId(e.target.value)}
+                      className="min-w-[240px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      {!selectedMuteSinkId && (
+                        <option value="">请选择一个未接外放音箱的静音输出口...</option>
+                      )}
+                      {hostMuteStatus.candidates.map((cand) => {
+                        const tag =
+                          cand.category === "recommended_virtual" ||
+                          cand.category === "recommended_digital"
+                            ? "[推荐]"
+                            : cand.category === "candidate_monitor"
+                              ? cand.recommended
+                                ? "[推荐·显示器]"
+                                : "[可选·显示器]"
+                              : cand.category === "blocked_loopback"
+                                ? "[禁止·防回声]"
+                                : cand.category === "blocked_hijack"
+                                  ? "[禁止·第三方声卡]"
+                                  : cand.is_default
+                                    ? "[当前默认音箱]"
+                                    : "[物理设备·慎选]";
+                        return (
+                          <option
+                            key={cand.device_id}
+                            value={cand.device_id}
+                            disabled={!cand.safe_for_mute_sink}
+                          >
+                            {`${tag} ${cand.friendly_name}`}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    {hostMuteStatus.active_mode === "virtual_sink" &&
+                      selectedMuteSinkId &&
+                      selectedMuteSinkId.toLowerCase() !==
+                        hostMuteStatus.configured_virtual_sink?.toLowerCase() && (
+                        <button
+                          type="button"
+                          disabled={updatingHostMute}
+                          onClick={async () => {
+                            setUpdatingHostMute(true);
+                            try {
+                              const updated = await setHostAutoMute(true, selectedMuteSinkId);
+                              setHostMuteStatus(updated);
+                              showToast(
+                                `已切换静音通道为「${updated.configured_sink_name ?? "新通道"}」并重启就绪`,
+                              );
+                            } catch (err) {
+                              showToast(String(err), true);
+                            } finally {
+                              setUpdatingHostMute(false);
+                            }
+                          }}
+                          className="shrink-0 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
+                        >
+                          应用该通道
+                        </button>
+                      )}
+                  </div>
+                )}
+
+                {updatingHostMute && (
+                  <div className="flex items-center gap-2 rounded-xl border border-blue-200 bg-blue-50/80 px-3.5 py-2 text-[11px] font-medium text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-sky-300">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    正在保存宿主机静音配置并重启本机被控引擎（约 15 秒，请稍候）...
+                  </div>
+                )}
+
+                {hostMuteStatus?.configured_sink_unsafe && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-[11px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+                    警告：当前配置文件里的 <code className="font-mono">virtual_sink</code> 指向了虚拟麦克风或高风险通道，会导致回声串音，请重新选择推荐的静默输出口并开启覆盖。
+                  </div>
+                )}
               </div>
             </div>
 

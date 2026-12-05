@@ -104,12 +104,215 @@ fn is_playback_hijack_or_virtual_loopback(name: &str) -> bool {
     is_third_party_remote_playback_hijack(name) || is_virtual_mic_render_sink(name)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaybackSinkCandidate {
+    pub device_id: String,
+    pub friendly_name: String,
+    pub is_default: bool,
+    /// `"recommended_virtual"` | `"recommended_digital"` | `"candidate_monitor"` |
+    /// `"other_playback"` | `"blocked_loopback"` | `"blocked_hijack"`
+    pub category: String,
+    pub safe_for_mute_sink: bool,
+    pub recommended: bool,
+    pub reason: String,
+}
+
 fn is_virtual_mic_render_sink(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.contains("cable input") && lower.contains("vb-audio"))
+        || (lower.contains("cable in ") && lower.contains("vb-audio"))
         || lower.contains("vb-audio virtual cable")
         || (lower.contains("virtual audio cable") && lower.contains("line"))
-        || lower.contains("voicemeeter input")
+        || lower.contains("voicemeeter")
+}
+
+fn is_dedicated_silent_virtual_speaker(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("steam streaming speakers")
+        || lower.contains("virtual speaker")
+        || lower.contains("vb-audio hi-fi")
+        || lower.contains("headless audio")
+}
+
+fn is_digital_spdif_output(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("digital output")
+        || lower.contains("spdif")
+        || lower.contains("s/pdif")
+        || lower.contains("optical")
+        || name.contains("数字输出")
+        || name.contains("光纤")
+}
+
+fn is_monitor_display_audio(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("nvidia high definition audio")
+        || lower.contains("amd high definition audio")
+        || lower.contains("intel(r) display audio")
+        || lower.contains("display audio")
+        || lower.contains("hdmi")
+        || lower.contains("displayport")
+}
+
+pub fn classify_playback_sink(friendly_name: &str, is_default: bool) -> (String, bool, bool, String, u8) {
+    if is_virtual_mic_render_sink(friendly_name) {
+        return (
+            "blocked_loopback".into(),
+            false,
+            false,
+            "禁止 · 虚拟麦克风通道（选用会把系统声音灌回麦克风导致回声）".into(),
+            90,
+        );
+    }
+    if is_third_party_remote_playback_hijack(friendly_name) {
+        return (
+            "blocked_hijack".into(),
+            false,
+            false,
+            "禁止 · 第三方远控虚拟声卡（稳定性不可控）".into(),
+            85,
+        );
+    }
+    if is_dedicated_silent_virtual_speaker(friendly_name) {
+        let ok = !is_default;
+        return (
+            "recommended_virtual".into(),
+            ok,
+            ok,
+            if is_default {
+                "当前默认播放设备".into()
+            } else {
+                "推荐 · 专用静音虚拟扬声器（远控时自动切入、断开自动恢复）".into()
+            },
+            if is_default { 70 } else { 10 },
+        );
+    }
+    if is_digital_spdif_output(friendly_name) {
+        let ok = !is_default;
+        return (
+            "recommended_digital".into(),
+            ok,
+            ok,
+            if is_default {
+                "当前默认播放设备".into()
+            } else {
+                "推荐 · 主板光纤/数字音频口（未接光纤音箱时完全静音，免装驱动）".into()
+            },
+            if is_default { 72 } else { 20 },
+        );
+    }
+    if is_monitor_display_audio(friendly_name) {
+        let ok = !is_default;
+        return (
+            "candidate_monitor".into(),
+            ok,
+            false,
+            if is_default {
+                "当前默认播放设备".into()
+            } else {
+                "可选 · 显示器音频口（无内置音箱或已调至静音时可用）".into()
+            },
+            if is_default { 74 } else { 30 },
+        );
+    }
+    let ok = !is_default;
+    (
+        "other_playback".into(),
+        ok,
+        false,
+        if is_default {
+            "当前默认物理扬声器（远控时正是要将其静音）".into()
+        } else {
+            "备用播放设备（请确认未连接外放音箱后再手动选用）".into()
+        },
+        if is_default { 76 } else { 50 },
+    )
+}
+
+pub fn finalize_sink_candidates(mut items: Vec<(u8, PlaybackSinkCandidate)>) -> Vec<PlaybackSinkCandidate> {
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.friendly_name.cmp(&b.1.friendly_name)));
+    let mut list: Vec<PlaybackSinkCandidate> = items.into_iter().map(|(_, c)| c).collect();
+
+    // If no virtual or digital S/PDIF sink exists, promote the first safe monitor display audio sink
+    let has_top_rec = list.iter().any(|c| c.safe_for_mute_sink && c.recommended);
+    if !has_top_rec {
+        if let Some(mon) = list
+            .iter_mut()
+            .find(|c| c.safe_for_mute_sink && c.category == "candidate_monitor")
+        {
+            mon.recommended = true;
+        }
+    }
+    list
+}
+
+/// Enumerate all active Windows playback endpoints with safety classification for Sunshine `virtual_sink`.
+pub fn list_playback_sink_candidates() -> Vec<PlaybackSinkCandidate> {
+    let _com = ComGuard::init_mta();
+    let Ok(en) = create_enumerator() else {
+        return Vec::new();
+    };
+    let default_id = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole).ok() }
+        .and_then(|d| read_device_id(&d));
+
+    let mut ranked: Vec<(u8, PlaybackSinkCandidate)> = Vec::new();
+    if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+        let count = unsafe { coll.GetCount().unwrap_or(0) };
+        for i in 0..count {
+            if let Ok(dev) = unsafe { coll.Item(i) } {
+                if let (Some(id), Some(name)) =
+                    (read_device_id(&dev), read_device_friendly_name(&dev))
+                {
+                    let is_default = default_id
+                        .as_deref()
+                        .is_some_and(|def| def.eq_ignore_ascii_case(&id));
+                    let (category, safe_for_mute_sink, recommended, reason, rank) =
+                        classify_playback_sink(&name, is_default);
+                    ranked.push((
+                        rank,
+                        PlaybackSinkCandidate {
+                            device_id: id,
+                            friendly_name: name,
+                            is_default,
+                            category,
+                            safe_for_mute_sink,
+                            recommended,
+                            reason,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    finalize_sink_candidates(ranked)
+}
+
+/// Pick the safest automatic silent virtual sink (never auto-picks physical Bluetooth/USB speakers,
+/// VB-CABLE loopback, or third-party hijackers).
+pub fn pick_best_silent_virtual_sink(
+    candidates: &[PlaybackSinkCandidate],
+) -> Option<PlaybackSinkCandidate> {
+    candidates
+        .iter()
+        .find(|c| c.safe_for_mute_sink && c.recommended)
+        .cloned()
+}
+
+pub fn match_configured_sink<'a>(
+    configured: &str,
+    candidates: &'a [PlaybackSinkCandidate],
+) -> Option<&'a PlaybackSinkCandidate> {
+    let clean = configured.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    candidates.iter().find(|c| {
+        c.device_id.eq_ignore_ascii_case(clean)
+            || c.friendly_name.eq_ignore_ascii_case(clean)
+            || c.friendly_name
+                .to_ascii_lowercase()
+                .contains(&clean.to_ascii_lowercase())
+    })
 }
 
 fn is_virtual_mic_capture_source(name: &str) -> bool {
@@ -993,5 +1196,70 @@ mod tests {
             peak >= 15,
             "expected live 440Hz audio peak >= 15 on CABLE Output, got {peak}"
         );
+    }
+
+    #[test]
+    fn classifies_host_mute_sink_candidates_safely() {
+        let raw = vec![
+            ("id-ugreen", "扬声器 (UGREEN CM564 USB Audio )", true),
+            ("id-todesk", "扬声器 (ToDesk Virtual Audio)", false),
+            ("id-cable", "CABLE Input (VB-Audio Virtual Cable)", false),
+            ("id-cable16", "CABLE In 16ch (VB-Audio Virtual Cable)", false),
+            ("id-bt", "扬声器 (HK Onyx Studio 6 Stereo)", false),
+            ("id-dell", "DELL U2724D (NVIDIA High Definition Audio)", false),
+            ("id-spdif", "Realtek Digital Output (Realtek High Definition Audio)", false),
+        ];
+        let ranked: Vec<_> = raw
+            .into_iter()
+            .map(|(id, name, is_def)| {
+                let (cat, safe, rec, reason, rank) = classify_playback_sink(name, is_def);
+                (
+                    rank,
+                    PlaybackSinkCandidate {
+                        device_id: id.into(),
+                        friendly_name: name.into(),
+                        is_default: is_def,
+                        category: cat,
+                        safe_for_mute_sink: safe,
+                        recommended: rec,
+                        reason,
+                    },
+                )
+            })
+            .collect();
+        let list = finalize_sink_candidates(ranked);
+
+        // Best auto-selected sink on an Office PC without Steam MUST be Realtek Digital Output
+        let best = pick_best_silent_virtual_sink(&list).expect("should pick S/PDIF");
+        assert_eq!(best.device_id, "id-spdif");
+        assert_eq!(best.category, "recommended_digital");
+
+        // VB-CABLE & ToDesk & current default UGREEN must all be unsafe
+        for blocked_id in ["id-cable", "id-cable16", "id-todesk", "id-ugreen"] {
+            let item = list.iter().find(|c| c.device_id == blocked_id).unwrap();
+            assert!(!item.safe_for_mute_sink, "{blocked_id} must be blocked");
+        }
+        // Bluetooth speaker must NOT be auto-recommended
+        let bt = list.iter().find(|c| c.device_id == "id-bt").unwrap();
+        assert!(!bt.recommended);
+    }
+
+    #[test]
+    fn live_windows_playback_sink_candidates_filter_unsafe_loopback_cleanly() {
+        let list = list_playback_sink_candidates();
+        assert!(!list.is_empty(), "Windows host should enumerate at least one playback device");
+        for item in &list {
+            let lower = item.friendly_name.to_ascii_lowercase();
+            if lower.contains("cable input") || lower.contains("cable in 16ch") || lower.contains("todesk virtual audio") {
+                assert!(
+                    !item.safe_for_mute_sink,
+                    "live unsafe device {} must be blocked!",
+                    item.friendly_name
+                );
+            }
+            if item.is_default {
+                assert!(!item.safe_for_mute_sink, "current default speaker must not be selectable as mute sink");
+            }
+        }
     }
 }

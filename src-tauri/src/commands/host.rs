@@ -26,12 +26,14 @@ use finedesk_core::engines::relay::{
     normalize_relay_url, probe_relay_health,
 };
 use finedesk_core::engines::sunshine::{
-    SunshineConfigOptions, merge_optimal_sunshine_conf, wait_for_sunshine_ready,
+    SunshineConfigOptions, merge_optimal_sunshine_conf, read_sunshine_conf_value,
+    wait_for_sunshine_ready,
 };
 use finedesk_core::engines::sunshine_api::{
     HostIncomingSessionStatus, MANAGED_SUNSHINE_USERNAME, SunshineAuthState,
     auto_initialize_sunshine_credentials, close_active_sunshine_app, probe_sunshine_auth_state,
-    probe_sunshine_serverinfo_busy, verify_sunshine_credentials,
+    probe_sunshine_serverinfo_busy, update_sunshine_config_key_and_restart,
+    verify_sunshine_credentials,
 };
 use finedesk_core::engines::tailscale::query_local_tailscale;
 use finedesk_core::model::{DeviceCard, PortableClientBundle, PreflightReport, TailscaleStatus};
@@ -546,6 +548,7 @@ pub async fn one_click_enable_host(
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
             hide_engine_trays: true,
+            set_virtual_sink: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1038,6 +1041,7 @@ pub async fn one_click_restore_host(
             remove_finedesk_firewall_rules: remove_firewall_rules,
             stop_sunshine_service,
             hide_engine_trays: false,
+            set_virtual_sink: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1121,6 +1125,7 @@ pub async fn allow_pairing_bridge_firewall(
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
             hide_engine_trays: false,
+            set_virtual_sink: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)
@@ -1407,6 +1412,7 @@ pub async fn join_tailscale_with_auth_key(
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
             hide_engine_trays: true,
+            set_virtual_sink: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1557,6 +1563,7 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
                 remove_finedesk_firewall_rules: false,
                 stop_sunshine_service: false,
                 hide_engine_trays: true,
+                set_virtual_sink: None,
                 status_output_path: out_path.to_string_lossy().into_owned(),
             };
             let raw = serde_json::to_string_pretty(&plan)
@@ -1727,6 +1734,7 @@ pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, Str
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
             hide_engine_trays: true,
+            set_virtual_sink: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)
@@ -2044,6 +2052,264 @@ pub async fn set_auto_enable_mic_on_connect(
     prefs.auto_enable_mic_on_connect = enabled;
     crate::state::save_client_preferences(&prefs)?;
     Ok(prefs)
+}
+
+#[tauri::command]
+pub async fn set_minimize_to_tray_on_close(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<crate::state::ClientPreferences, String> {
+    let mut prefs = crate::state::load_client_preferences();
+    prefs.minimize_to_tray_on_close = enabled;
+    crate::state::save_client_preferences(&prefs)?;
+    let st = app.state::<AppState>();
+    st.minimize_to_tray_on_close
+        .store(enabled, Ordering::SeqCst);
+    Ok(prefs)
+}
+
+#[tauri::command]
+pub async fn get_windows_autostart_status() -> Result<finedesk_core::platform::AutoStartStatus, String>
+{
+    tokio::task::spawn_blocking(finedesk_core::platform::probe_windows_autostart)
+        .await
+        .map_err(|e| format!("检测开机自启状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn set_windows_autostart(
+    enabled: bool,
+    start_minimized: Option<bool>,
+) -> Result<finedesk_core::platform::AutoStartStatus, String> {
+    let min = start_minimized.unwrap_or(true);
+    tokio::task::spawn_blocking(move || finedesk_core::platform::set_windows_autostart(enabled, min))
+        .await
+        .map_err(|e| format!("设置开机自启任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn quit_finedesk_app(app: AppHandle) -> Result<(), String> {
+    crate::trigger_clean_app_exit(&app);
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostMuteStatusView {
+    pub sunshine_installed: bool,
+    pub sunshine_running: bool,
+    pub sunshine_bound: bool,
+    pub enabled: bool,
+    /// `"virtual_sink"` | `"steam_auto"` | `"disabled"` | `"invalid_sink"`
+    pub active_mode: String,
+    pub steam_speakers_present: bool,
+    pub configured_virtual_sink: Option<String>,
+    pub configured_sink_name: Option<String>,
+    pub configured_sink_unsafe: bool,
+    pub recommended_sink_id: Option<String>,
+    pub recommended_sink_name: Option<String>,
+    pub candidates: Vec<finedesk_core::platform::PlaybackSinkCandidate>,
+}
+
+#[tauri::command]
+pub async fn get_host_mute_status(app: AppHandle) -> Result<HostMuteStatusView, String> {
+    let ss = finedesk_core::platform::probe_sunshine_service().await;
+    let candidates = tokio::task::spawn_blocking(finedesk_core::platform::list_playback_sink_candidates)
+        .await
+        .map_err(|e| format!("枚举本机音频播放设备失败: {e}"))?;
+
+    let sunshine_bound = {
+        let st = app.state::<AppState>();
+        st.pairing_bridge.get_config().sunshine_bound()
+    };
+
+    let conf_path = ss
+        .real_config_path
+        .clone()
+        .unwrap_or_else(|| r"C:\Program Files\Sunshine\config\sunshine.conf".into());
+    let conf_content = std::fs::read_to_string(&conf_path).unwrap_or_default();
+    let configured_virtual_sink = read_sunshine_conf_value(&conf_content, "virtual_sink");
+
+    let steam_speakers_present = candidates
+        .iter()
+        .any(|c| c.friendly_name.to_ascii_lowercase().contains("steam streaming speakers"));
+
+    let matched = configured_virtual_sink
+        .as_deref()
+        .and_then(|v| finedesk_core::platform::match_configured_sink(v, &candidates));
+
+    let configured_sink_name = matched.map(|c| c.friendly_name.clone());
+    let configured_sink_unsafe = matched.is_some_and(|c| !c.safe_for_mute_sink);
+
+    let (enabled, active_mode) = match (&configured_virtual_sink, matched) {
+        (Some(_), Some(c)) if c.safe_for_mute_sink => (true, "virtual_sink".to_string()),
+        (Some(_), _) => (false, "invalid_sink".to_string()),
+        (None, _) if steam_speakers_present => (true, "steam_auto".to_string()),
+        (None, _) => (false, "disabled".to_string()),
+    };
+
+    let best = finedesk_core::platform::pick_best_silent_virtual_sink(&candidates);
+
+    Ok(HostMuteStatusView {
+        sunshine_installed: ss.installed,
+        sunshine_running: ss.service_running,
+        sunshine_bound,
+        enabled,
+        active_mode,
+        steam_speakers_present,
+        configured_virtual_sink,
+        configured_sink_name,
+        configured_sink_unsafe,
+        recommended_sink_id: best.as_ref().map(|b| b.device_id.clone()),
+        recommended_sink_name: best.as_ref().map(|b| b.friendly_name.clone()),
+        candidates,
+    })
+}
+
+/// Enable or disable Host Auto-Mute During Remote Session by writing/clearing `virtual_sink`
+/// in local Sunshine config and restarting Sunshine gracefully.
+/// Uses bound Sunshine local HTTPS API (`POST /api/config` + `POST /api/restart`) for zero UAC;
+/// falls back to UAC elevated plan if local Sunshine credentials are not bound yet.
+#[tauri::command]
+pub async fn set_host_auto_mute(
+    app: AppHandle,
+    enabled: bool,
+    sink_device_id: Option<String>,
+) -> Result<HostMuteStatusView, String> {
+    let ss = finedesk_core::platform::probe_sunshine_service().await;
+    if !ss.installed {
+        return Err("本机尚未安装超清画面被控引擎，请先启用本机被控后再开启远控静音。".into());
+    }
+
+    let candidates = tokio::task::spawn_blocking(finedesk_core::platform::list_playback_sink_candidates)
+        .await
+        .map_err(|e| format!("枚举本机音频播放设备失败: {e}"))?;
+
+    let desired_sink_id: Option<String> = if enabled {
+        let chosen = if let Some(req_id) = sink_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            finedesk_core::platform::match_configured_sink(req_id, &candidates)
+                .cloned()
+                .ok_or_else(|| "所选静音音频通道当前未在线，请刷新音频列表后重试。".to_string())?
+        } else {
+            finedesk_core::platform::pick_best_silent_virtual_sink(&candidates).ok_or_else(|| {
+                "当前电脑未检测到空闲的静音数字口或显示器音频口，请在下拉列表中手动确认并选择未接音箱的音频通道。".to_string()
+            })?
+        };
+
+        if !chosen.safe_for_mute_sink {
+            return Err(format!(
+                "已安全拦截：不能将「{}」设为远控静音通道（{}）。",
+                chosen.friendly_name, chosen.reason
+            ));
+        }
+        Some(chosen.device_id)
+    } else {
+        None
+    };
+
+    let bound_creds = {
+        let st = app.state::<AppState>();
+        let cfg = st.pairing_bridge.get_config();
+        match (cfg.sunshine_username, cfg.sunshine_password) {
+            (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => Some((u, p)),
+            _ => None,
+        }
+    };
+
+    let mut applied_via_api = false;
+    if let Some((u, p)) = bound_creds {
+        if ss.service_running {
+            if update_sunshine_config_key_and_restart(
+                &u,
+                &p,
+                "virtual_sink",
+                desired_sink_id.as_deref(),
+            )
+            .await
+            .is_ok()
+            {
+                applied_via_api = true;
+                // Wait briefly for Sunshine to drop its previous listener before polling readiness
+                tokio::time::sleep(Duration::from_millis(1800)).await;
+                let _ = wait_for_sunshine_ready(28).await;
+            }
+        }
+    }
+
+    if !applied_via_api {
+        #[cfg(windows)]
+        {
+            use finedesk_core::platform::windows::uac::{
+                ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+            };
+
+            let tmp = std::env::temp_dir();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let plan_path = tmp.join(format!("finedesk_mute_plan_{stamp}.json"));
+            let out_path = tmp.join(format!("finedesk_mute_out_{stamp}.json"));
+
+            let plan = ElevatedApplyPlan {
+                install_sunshine_msi_path: None,
+                install_tailscale_msi_path: None,
+                tailscale_auth_key: None,
+                sunshine_config_path: None,
+                apply_optimal_sunshine_config: false,
+                sync_refresh_rate: true,
+                use_nvenc: true,
+                reset_sunshine_creds: None,
+                restart_sunshine_service: true,
+                enable_scoped_rdp_100_64: false,
+                enable_pairing_bridge_fw_100_64: false,
+                allow_lan_in_pairing_bridge_fw: true,
+                restore_sunshine_conf_from_latest_bak: false,
+                remove_finedesk_firewall_rules: false,
+                stop_sunshine_service: false,
+                hide_engine_trays: false,
+                set_virtual_sink: Some(desired_sink_id.unwrap_or_default()),
+                status_output_path: out_path.to_string_lossy().into_owned(),
+            };
+            let raw = serde_json::to_string_pretty(&plan)
+                .map_err(|e| format!("序列化宿主机静音计划失败: {e}"))?;
+            std::fs::write(&plan_path, raw).map_err(|e| format!("写入临时计划失败: {e}"))?;
+
+            if let Err(err) = launch_self_elevated(&plan_path) {
+                let _ = std::fs::remove_file(&plan_path);
+                return Err(err);
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let elevated_res: ElevatedApplyResult = loop {
+                if out_path.is_file() {
+                    if let Ok(text) = std::fs::read_to_string(&out_path) {
+                        if let Ok(parsed) = serde_json::from_str::<ElevatedApplyResult>(&text) {
+                            let _ = std::fs::remove_file(&out_path);
+                            break parsed;
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = std::fs::remove_file(&plan_path);
+                    return Err("等待应用宿主机静音配置超时（60 秒）".into());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+            if !elevated_res.success {
+                return Err(format!(
+                    "应用宿主机静音配置失败：\n{}",
+                    elevated_res.logs.join("\n")
+                ));
+            }
+            let _ = wait_for_sunshine_ready(28).await;
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("宿主机远控自动静音目前仅支持 Windows。".into());
+        }
+    }
+
+    get_host_mute_status(app).await
 }
 
 #[tauri::command]

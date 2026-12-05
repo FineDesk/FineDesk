@@ -586,6 +586,156 @@ pub async fn unpair_sunshine_client_at(
     Ok(())
 }
 
+/// Update (or clear when `value` is `None`) a single Sunshine config key via official
+/// `GET /api/config` -> `POST /api/config` -> `POST /api/restart` using FineDesk's already-bound
+/// local Sunshine credentials (zero UAC popup!).
+///
+/// Verified against official `LizardByte/Sunshine` `src/confighttp.cpp`:
+/// - `GET /api/config` returns `{ status, platform, version, ...sunshine_conf_keys }`.
+/// - `POST /api/config` overwrites `sunshine.conf` with all non-empty keys in the JSON body,
+///   so metadata keys (`status`, `platform`, `version`) MUST be stripped first.
+/// - `POST /api/restart` triggers `platf::restart()` immediately (connection may close mid-response).
+pub async fn update_sunshine_config_key_and_restart(
+    username: &str,
+    password: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    update_sunshine_config_key_and_restart_at(SUNSHINE_LOCAL_BASE, username, password, key, value)
+        .await
+}
+
+pub async fn update_sunshine_config_key_and_restart_at(
+    base_url: &str,
+    username: &str,
+    password: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("本机尚未绑定被控引擎凭据，无法免 UAC 更新配置。".to_string());
+    }
+    let clean_key = key.trim();
+    if clean_key.is_empty() {
+        return Err("配置项名称不能为空".to_string());
+    }
+
+    let client = build_local_client()?;
+
+    // 1. Read existing Sunshine config JSON
+    let get_resp = client
+        .get(format!("{base_url}/api/config"))
+        .basic_auth(username.trim(), Some(password))
+        .send()
+        .await
+        .map_err(|e| format!("读取本机被控引擎配置失败: {e}"))?;
+    if get_resp.status().as_u16() == 401 {
+        return Err("本机被控服务凭据已失效，请重新启用被控或通过管理员权限保存。".to_string());
+    }
+    if !get_resp.status().is_success() {
+        return Err(format!(
+            "读取本机被控引擎配置返回异常（HTTP {}）",
+            get_resp.status()
+        ));
+    }
+    let cfg_text = get_resp
+        .text()
+        .await
+        .map_err(|e| format!("读取配置响应体失败: {e}"))?;
+    let mut cfg_val: serde_json::Value =
+        serde_json::from_str(&cfg_text).map_err(|e| format!("解析被控引擎配置 JSON 失败: {e}"))?;
+    let Some(obj) = cfg_val.as_object_mut() else {
+        return Err("被控引擎配置返回格式不是 JSON 对象".to_string());
+    };
+
+    // Strip response-only metadata fields added by Sunshine's `getConfig()`
+    obj.remove("status");
+    obj.remove("platform");
+    obj.remove("version");
+    obj.remove("csrf_token");
+
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            obj.insert(clean_key.to_string(), serde_json::Value::String(v.to_string()));
+        }
+        None => {
+            obj.remove(clean_key);
+        }
+    }
+
+    // 2. Fetch CSRF token
+    let csrf_token = match client
+        .get(format!("{base_url}/api/csrf-token"))
+        .basic_auth(username.trim(), Some(password))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str::<CsrfTokenResponse>(&t).ok())
+            .map(|c| c.csrf_token),
+        _ => None,
+    };
+
+    // 3. Save updated config
+    let body = serde_json::to_string(&cfg_val).map_err(|e| format!("序列化配置失败: {e}"))?;
+    let mut save_req = client
+        .post(format!("{base_url}/api/config"))
+        .basic_auth(username.trim(), Some(password))
+        .header("Content-Type", "application/json")
+        .body(body);
+    if let Some(ref tok) = csrf_token {
+        save_req = save_req.header("X-CSRF-Token", tok.as_str());
+    }
+    let save_resp = save_req
+        .send()
+        .await
+        .map_err(|e| format!("保存本机被控引擎配置失败: {e}"))?;
+    let save_status = save_resp.status();
+    let save_text = save_resp.text().await.unwrap_or_default();
+    if !save_status.is_success() {
+        return Err(format!(
+            "被控引擎拒绝保存配置（HTTP {save_status}）: {save_text}"
+        ));
+    }
+    if let Ok(parsed) = serde_json::from_str::<SavePinResponse>(&save_text) {
+        if !parsed.status {
+            return Err(format!(
+                "保存被控引擎配置未通过: {}",
+                parsed.error.unwrap_or_else(|| "未知错误".into())
+            ));
+        }
+    }
+
+    // 4. Trigger graceful Sunshine restart so updated `virtual_sink` takes effect
+    let mut restart_req = client
+        .post(format!("{base_url}/api/restart"))
+        .basic_auth(username.trim(), Some(password))
+        .header("Content-Type", "application/json")
+        .body("{}");
+    if let Some(ref tok) = csrf_token {
+        restart_req = restart_req.header("X-CSRF-Token", tok.as_str());
+    }
+    match restart_req.send().await {
+        Ok(resp) => {
+            let st = resp.status();
+            if st.as_u16() == 401 || st.as_u16() == 403 {
+                return Err(format!("重启被控引擎权限校验失败（HTTP {st}）"));
+            }
+        }
+        Err(e) if e.is_connect() => {
+            return Err(format!("连接被控引擎重启接口失败: {e}"));
+        }
+        Err(_) => {
+            // Expected when `platf::restart()` tears down the HTTPS listener immediately
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +966,93 @@ mod tests {
             .unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].uuid, "PERM-UUID-1");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn updates_virtual_sink_via_api_config_stripping_meta_and_restarts() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let saved_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let restarted: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let saved_bg = saved_body.clone();
+        let restarted_bg = restarted.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = req.splitn(2, "\r\n\r\n").nth(1).unwrap_or("").trim();
+
+                if first.starts_with("GET /api/config") {
+                    let json = serde_json::json!({
+                        "status": true,
+                        "platform": "windows",
+                        "version": "2026.914.233613",
+                        "encoder": "nvenc",
+                        "system_tray": "disabled",
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first.starts_with("GET /api/csrf-token") {
+                    let json = r#"{"csrf_token":"tok-cfg"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first.starts_with("POST /api/config") {
+                    assert!(req.to_ascii_lowercase().contains("x-csrf-token: tok-cfg"));
+                    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+                    *saved_bg.lock().unwrap() = Some(parsed);
+                    let json = r#"{"status":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first.starts_with("POST /api/restart") {
+                    assert!(req.to_ascii_lowercase().contains("x-csrf-token: tok-cfg"));
+                    *restarted_bg.lock().unwrap() = true;
+                    // Simulate Sunshine dropping socket immediately on restart
+                    drop(stream);
+                }
+            }
+        });
+
+        let sink_id = "{0.0.0.00000000}.{cb7cb309-07dc-4cea-89e1-991e4b026524}";
+        update_sunshine_config_key_and_restart_at(
+            &base,
+            "finedesk",
+            "secret",
+            "virtual_sink",
+            Some(sink_id),
+        )
+        .await
+        .expect("should save config and trigger restart cleanly");
+
+        let saved = saved_body.lock().unwrap().clone().expect("POST /api/config hit");
+        assert!(saved.get("status").is_none(), "must strip response status meta");
+        assert!(saved.get("platform").is_none(), "must strip platform meta");
+        assert!(saved.get("version").is_none(), "must strip version meta");
+        assert_eq!(saved["encoder"], "nvenc");
+        assert_eq!(saved["system_tray"], "disabled");
+        assert_eq!(saved["virtual_sink"], sink_id);
+        assert!(*restarted.lock().unwrap(), "POST /api/restart must be called");
 
         server.abort();
     }

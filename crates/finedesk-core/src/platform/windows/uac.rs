@@ -17,6 +17,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::engines::sunshine::{
     SunshineConfigOptions, merge_optimal_sunshine_conf, resolve_real_config_path,
+    set_sunshine_conf_key_only,
 };
 use crate::platform::windows::firewall::{
     FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME,
@@ -54,6 +55,9 @@ pub struct ElevatedApplyPlan {
     pub stop_sunshine_service: bool,
     #[serde(default)]
     pub hide_engine_trays: bool,
+    /// Optional surgical update to `virtual_sink` in `sunshine.conf` (`Some("")` clears it).
+    #[serde(default)]
+    pub set_virtual_sink: Option<String>,
     pub status_output_path: String,
 }
 
@@ -636,6 +640,44 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 }
             } else {
                 logs.push("被控服务已处于无托盘静默模式".into());
+            }
+        }
+    }
+
+    // 3c. Optional surgical `virtual_sink` update (host auto-mute during remote session)
+    if all_ok {
+        if let Some(ref sink_val) = plan.set_virtual_sink {
+            if let Some(parent) = resolved_conf.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let existing = fs::read_to_string(&resolved_conf).unwrap_or_default();
+            let target = {
+                let t = sink_val.trim();
+                if t.is_empty() { None } else { Some(t) }
+            };
+            let (updated, changed) = set_sunshine_conf_key_only(&existing, "virtual_sink", target);
+            if changed {
+                if resolved_conf.exists() {
+                    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+                    let bak = resolved_conf.with_extension(format!("conf.bak.{stamp}"));
+                    if fs::copy(&resolved_conf, &bak).is_ok() {
+                        backup_path = Some(bak.to_string_lossy().into_owned());
+                    }
+                }
+                match fs::write(&resolved_conf, updated) {
+                    Ok(_) => {
+                        sunshine_touched = true;
+                        if target.is_some() {
+                            logs.push("已写入宿主机远控自动静音通道（virtual_sink）".into());
+                        } else {
+                            logs.push("已关闭宿主机远控自动静音（移除 virtual_sink）".into());
+                        }
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        logs.push(format!("写入宿主机静音配置失败: {e}"));
+                    }
+                }
             }
         }
     }

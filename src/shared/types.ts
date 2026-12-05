@@ -477,6 +477,47 @@ export interface MicPassthroughState {
 
 export interface ClientPreferences {
   auto_enable_mic_on_connect: boolean;
+  minimize_to_tray_on_close: boolean;
+}
+
+export interface AutoStartStatus {
+  enabled: boolean;
+  matches_current_exe: boolean;
+  starts_minimized: boolean;
+  registered_command: string | null;
+  current_exe_path: string;
+}
+
+export interface PlaybackSinkCandidate {
+  device_id: string;
+  friendly_name: string;
+  is_default: boolean;
+  category:
+    | "recommended_virtual"
+    | "recommended_digital"
+    | "candidate_monitor"
+    | "other_playback"
+    | "blocked_loopback"
+    | "blocked_hijack"
+    | string;
+  safe_for_mute_sink: boolean;
+  recommended: boolean;
+  reason: string;
+}
+
+export interface HostMuteStatusView {
+  sunshine_installed: boolean;
+  sunshine_running: boolean;
+  sunshine_bound: boolean;
+  enabled: boolean;
+  active_mode: "virtual_sink" | "steam_auto" | "disabled" | "invalid_sink" | string;
+  steam_speakers_present: boolean;
+  configured_virtual_sink: string | null;
+  configured_sink_name: string | null;
+  configured_sink_unsafe: boolean;
+  recommended_sink_id: string | null;
+  recommended_sink_name: string | null;
+  candidates: PlaybackSinkCandidate[];
 }
 
 export interface FsQuickPath {

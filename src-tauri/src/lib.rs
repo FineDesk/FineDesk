@@ -5,9 +5,12 @@ mod stream_manager;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 use finedesk_core::engines::chat::{ChatMessage, IncomingChatMessage};
 use finedesk_core::engines::file_transfer::IncomingFileReceived;
@@ -126,18 +129,106 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
     });
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn trigger_clean_app_exit(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    st.app_quitting.store(true, Ordering::SeqCst);
+    commands::overlay::stop_remote_mic_passthrough(app);
+    if let Ok(mut g) = st.managed_stream.lock() {
+        if let Some(mut proc) = g.take() {
+            let _ = proc.child.kill();
+        }
+    }
+    app.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_minimized = std::env::args().any(|a| {
+        a.eq_ignore_ascii_case("--minimized") || a.eq_ignore_ascii_case("--autostart")
+    });
+
     let Some(_single_instance_guard) =
-        finedesk_core::platform::acquire_single_instance_or_focus_existing()
+        finedesk_core::platform::acquire_single_instance_or_focus_existing(!start_minimized)
     else {
         return;
     };
 
     tauri::Builder::default()
         .manage(AppState::new())
-        .setup(|app| {
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app_handle = window.app_handle();
+                    let st = app_handle.state::<AppState>();
+                    let quitting = st.app_quitting.load(Ordering::SeqCst);
+                    let min_to_tray = st.minimize_to_tray_on_close.load(Ordering::SeqCst);
+                    if !quitting && min_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let _ = app_handle.emit("app://minimized-to-tray", true);
+                    } else if !quitting {
+                        trigger_clean_app_exit(app_handle);
+                    }
+                }
+            }
+        })
+        .setup(move |app| {
             let handle = app.handle().clone();
+
+            // 0. Native Windows system tray icon + menu so closing main window (or booting with
+            //    `--minimized`) keeps `:47995` file-transfer/pairing/mic/clipboard bridge alive.
+            if let (Ok(show_item), Ok(sep_item), Ok(quit_item)) = (
+                MenuItem::with_id(app, "tray_show", "打开 FineDesk", true, None::<&str>),
+                PredefinedMenuItem::separator(app),
+                MenuItem::with_id(app, "tray_quit", "退出 FineDesk", true, None::<&str>),
+            ) {
+                if let Ok(tray_menu) = Menu::with_items(app, &[&show_item, &sep_item, &quit_item]) {
+                    let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                        .tooltip("FineDesk · 超清远程桌面")
+                        .menu(&tray_menu)
+                        .show_menu_on_left_click(false)
+                        .on_menu_event(|app_h, ev| match ev.id().as_ref() {
+                            "tray_show" => show_main_window(app_h),
+                            "tray_quit" => trigger_clean_app_exit(app_h),
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, ev| match ev {
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            }
+                            | TrayIconEvent::DoubleClick {
+                                button: MouseButton::Left,
+                                ..
+                            } => {
+                                show_main_window(tray.app_handle());
+                            }
+                            _ => {}
+                        });
+                    if let Some(icon) = app.default_window_icon().cloned() {
+                        tray_builder = tray_builder.icon(icon);
+                    }
+                    let _ = tray_builder.build(app);
+                }
+            }
+
+            let h_wake = handle.clone();
+            finedesk_core::platform::spawn_single_instance_wakeup_listener(move || {
+                show_main_window(&h_wake);
+            });
+
+            if !start_minimized {
+                show_main_window(&handle);
+            }
 
             // 1. Silent 1-second background Moonlight extraction if official zip exists locally
             let h_extract = handle.clone();
@@ -406,6 +497,12 @@ pub fn run() {
             commands::host::fix_local_audio_routing,
             commands::host::get_client_preferences,
             commands::host::set_auto_enable_mic_on_connect,
+            commands::host::set_minimize_to_tray_on_close,
+            commands::host::get_windows_autostart_status,
+            commands::host::set_windows_autostart,
+            commands::host::quit_finedesk_app,
+            commands::host::get_host_mute_status,
+            commands::host::set_host_auto_mute,
             commands::host::open_windows_sound_settings,
             commands::host::install_vbcable_virtual_mic,
             commands::client::set_window_theme,

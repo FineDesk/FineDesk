@@ -691,14 +691,131 @@ pub type SingleInstanceGuard = windows::overlay_win32::SingleInstanceGuard;
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
 
-pub fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance_or_focus_existing(
+    activate_if_existing: bool,
+) -> Option<SingleInstanceGuard> {
     #[cfg(windows)]
     {
-        windows::overlay_win32::acquire_single_instance_or_focus_existing()
+        windows::overlay_win32::acquire_single_instance_or_focus_existing(activate_if_existing)
     }
     #[cfg(not(windows))]
     {
+        let _ = activate_if_existing;
         Some(SingleInstanceGuard)
+    }
+}
+
+pub fn spawn_single_instance_wakeup_listener<F>(on_wake: F)
+where
+    F: Fn() + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::spawn_single_instance_wakeup_listener(on_wake);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_wake;
+    }
+}
+
+#[cfg(windows)]
+pub use windows::autostart::AutoStartStatus;
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AutoStartStatus {
+    pub enabled: bool,
+    pub matches_current_exe: bool,
+    pub starts_minimized: bool,
+    pub registered_command: Option<String>,
+    pub current_exe_path: String,
+}
+
+pub fn probe_windows_autostart() -> AutoStartStatus {
+    #[cfg(windows)]
+    {
+        windows::autostart::probe_windows_autostart()
+    }
+    #[cfg(not(windows))]
+    {
+        AutoStartStatus {
+            enabled: false,
+            matches_current_exe: false,
+            starts_minimized: true,
+            registered_command: None,
+            current_exe_path: String::new(),
+        }
+    }
+}
+
+pub fn set_windows_autostart(
+    enabled: bool,
+    start_minimized: bool,
+) -> Result<AutoStartStatus, String> {
+    #[cfg(windows)]
+    {
+        windows::autostart::set_windows_autostart(enabled, start_minimized)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, start_minimized);
+        Err("开机自启目前仅支持 Windows。".to_string())
+    }
+}
+
+#[cfg(windows)]
+pub use windows::audio_mic::PlaybackSinkCandidate;
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PlaybackSinkCandidate {
+    pub device_id: String,
+    pub friendly_name: String,
+    pub is_default: bool,
+    pub category: String,
+    pub safe_for_mute_sink: bool,
+    pub recommended: bool,
+    pub reason: String,
+}
+
+pub fn list_playback_sink_candidates() -> Vec<PlaybackSinkCandidate> {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::list_playback_sink_candidates()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn pick_best_silent_virtual_sink(
+    candidates: &[PlaybackSinkCandidate],
+) -> Option<PlaybackSinkCandidate> {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::pick_best_silent_virtual_sink(candidates)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = candidates;
+        None
+    }
+}
+
+pub fn match_configured_sink<'a>(
+    configured: &str,
+    candidates: &'a [PlaybackSinkCandidate],
+) -> Option<&'a PlaybackSinkCandidate> {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::match_configured_sink(configured, candidates)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (configured, candidates);
+        None
     }
 }
 

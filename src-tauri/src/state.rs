@@ -401,12 +401,15 @@ fn default_true() -> bool {
 pub struct ClientPreferences {
     #[serde(default = "default_true")]
     pub auto_enable_mic_on_connect: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
 }
 
 impl Default for ClientPreferences {
     fn default() -> Self {
         Self {
             auto_enable_mic_on_connect: true,
+            minimize_to_tray_on_close: true,
         }
     }
 }
@@ -451,6 +454,8 @@ pub struct AppState {
     pub recent_received_files: Mutex<Vec<IncomingFileReceived>>,
     pub active_temp_invite_meta: Mutex<Option<TempInviteShareMeta>>,
     pub clipboard_watch_stop: Mutex<Option<Arc<AtomicBool>>>,
+    pub minimize_to_tray_on_close: AtomicBool,
+    pub app_quitting: AtomicBool,
 }
 
 impl AppState {
@@ -459,6 +464,7 @@ impl AppState {
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "FineDesk-Host".to_string());
         let cfg = load_or_init_host_pairing_config();
+        let prefs = load_client_preferences();
         Self {
             active_session: Mutex::new(None),
             managed_stream: Mutex::new(None),
@@ -467,6 +473,8 @@ impl AppState {
             recent_received_files: Mutex::new(Vec::new()),
             active_temp_invite_meta: Mutex::new(None),
             clipboard_watch_stop: Mutex::new(None),
+            minimize_to_tray_on_close: AtomicBool::new(prefs.minimize_to_tray_on_close),
+            app_quitting: AtomicBool::new(false),
         }
     }
 }
@@ -547,13 +555,16 @@ mod tests {
 
         let initial = load_client_preferences_at(&tmp);
         assert!(initial.auto_enable_mic_on_connect);
+        assert!(initial.minimize_to_tray_on_close);
 
         let disabled = ClientPreferences {
             auto_enable_mic_on_connect: false,
+            minimize_to_tray_on_close: false,
         };
         save_client_preferences_at(&tmp, &disabled).unwrap();
         let reloaded = load_client_preferences_at(&tmp);
         assert!(!reloaded.auto_enable_mic_on_connect);
+        assert!(!reloaded.minimize_to_tray_on_close);
 
         let _ = fs::remove_file(&tmp);
     }
