@@ -718,6 +718,7 @@ pub async fn start_managed_stream_with_options(
         pixel_aligned,
         is_windowed,
         is_preview_mode: false,
+        remote_display_count: 1,
     };
 
     {
@@ -737,6 +738,49 @@ pub async fn start_managed_stream_with_options(
     }
 
     let _ = spawn_overlay_window(app, session);
+
+    // Auto-detect remote host's exact active monitor count via `/v1/ping` and push to overlay bar
+    {
+        let app_disp = app.clone();
+        let disp_ip = cfg.host.clone();
+        tauri::async_runtime::spawn(async move {
+            let detected = probe_remote_bridge(&disp_ip)
+                .await
+                .map(|info| {
+                    if info.display_count >= 1 {
+                        info.display_count.clamp(1, 6)
+                    } else {
+                        // Legacy host without `display_count` field: keep classic 2-screen buttons
+                        2
+                    }
+                })
+                .unwrap_or(2);
+            let updated = {
+                let st = app_disp.state::<AppState>();
+                st.active_session.lock().ok().and_then(|mut g| {
+                    g.as_mut().and_then(|s| {
+                        if !s.is_preview_mode && s.host_ip == disp_ip {
+                            s.remote_display_count = detected;
+                            Some(s.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if let Some(sess) = updated {
+                crate::overlay_manager::resize_overlay_for_displays(
+                    &app_disp,
+                    sess.remote_display_count,
+                );
+                let _ = app_disp.emit_to(
+                    crate::overlay_manager::OVERLAY_LABEL,
+                    "overlay://session-update",
+                    sess,
+                );
+            }
+        });
+    }
     let _ = app.emit(
         "stream://state-changed",
         StreamStateEvent {

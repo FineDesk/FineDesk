@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
-    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_H, VK_HOME, VK_LCONTROL,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+    VK_H, VK_HOME, VK_LCONTROL,
     VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_Q, VK_RETURN, VK_S, VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
@@ -390,6 +391,10 @@ pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
     let target_vk = match hotkey {
         StreamHotkey::SwitchMonitor1 => VK_F1,
         StreamHotkey::SwitchMonitor2 => VK_F2,
+        StreamHotkey::SwitchMonitor3 => VK_F3,
+        StreamHotkey::SwitchMonitor4 => VK_F4,
+        StreamHotkey::SwitchMonitor5 => VK_F5,
+        StreamHotkey::SwitchMonitor6 => VK_F6,
         StreamHotkey::ToggleFullscreen => VK_X,
         StreamHotkey::ToggleStatsOverlay => VK_S,
         StreamHotkey::QuitStream => VK_Q,

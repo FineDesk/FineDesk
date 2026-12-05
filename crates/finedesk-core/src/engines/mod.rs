@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod diagnostics;
+pub mod file_browser;
 pub mod file_transfer;
 pub mod installer;
 pub mod moonlight;

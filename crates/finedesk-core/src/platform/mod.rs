@@ -26,6 +26,10 @@ rules:
 pub enum StreamHotkey {
     SwitchMonitor1,
     SwitchMonitor2,
+    SwitchMonitor3,
+    SwitchMonitor4,
+    SwitchMonitor5,
+    SwitchMonitor6,
     ToggleFullscreen,
     ToggleStatsOverlay,
     QuitStream,
@@ -50,6 +54,17 @@ pub fn probe_displays() -> Vec<DisplayModeInfo> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+pub fn count_active_displays() -> u8 {
+    #[cfg(windows)]
+    {
+        windows::display::count_active_displays()
+    }
+    #[cfg(not(windows))]
+    {
+        1
     }
 }
 

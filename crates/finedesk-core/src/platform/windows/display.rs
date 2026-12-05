@@ -159,3 +159,34 @@ pub fn probe_displays() -> Vec<DisplayModeInfo> {
     results.sort_by(|a, b| b.is_primary.cmp(&a.is_primary));
     results
 }
+
+/// Fast active display counter (<1ms, skips full refresh-rate mode enumeration).
+/// Counts active non-mirroring desktop monitors clamped to `1..=6`.
+pub fn count_active_displays() -> u8 {
+    const DISPLAY_DEVICE_MIRRORING_DRIVER_BIT: u32 = 0x0000_0008;
+    let mut count: u8 = 0;
+    let mut dev_idx = 0u32;
+
+    loop {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut device, 0) };
+        if !ok.as_bool() {
+            break;
+        }
+        dev_idx += 1;
+
+        let flags = device.StateFlags;
+        if (flags & DISPLAY_DEVICE_ACTIVE).0 == 0 {
+            continue;
+        }
+        if (flags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER_BIT) != 0 {
+            continue;
+        }
+        count = count.saturating_add(1);
+    }
+
+    count.clamp(1, 6)
+}

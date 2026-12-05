@@ -9,9 +9,22 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::engines::file_browser::{
+    is_drive_root, validate_safe_existing_dir, validate_safe_local_path,
+};
 use crate::engines::pairing_bridge::{
     PAIRING_BRIDGE_PORT, PairingBridgeState, PasswordAuthKind,
 };
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 /// Unlimited P2P file/folder transfer size (bounded only by available disk space);
 /// uses constant O(1) 256 KiB streaming buffers + ZIP64 for folders.
@@ -351,6 +364,7 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("文件夹数据包格式校验失败: {e}"))?;
 
+    let pre_existed = dest_dir.exists();
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建目标文件夹失败: {e}"))?;
 
     let mut extracted_files: u32 = 0;
@@ -397,7 +411,9 @@ pub fn extract_folder_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<u32
     })();
 
     if let Err(err) = res {
-        let _ = std::fs::remove_dir_all(dest_dir);
+        if !pre_existed {
+            let _ = std::fs::remove_dir_all(dest_dir);
+        }
         return Err(err);
     }
 
@@ -497,10 +513,8 @@ pub async fn handle_streaming_file_upload<G>(
         .get("x-finedesk-password")
         .map(|s| s.trim())
         .unwrap_or("");
-    if matches!(
-        state.authenticate_password(provided_pwd, peer.ip()),
-        PasswordAuthKind::Invalid
-    ) {
+    let auth = state.authenticate_password(provided_pwd, peer.ip());
+    if matches!(auth, PasswordAuthKind::Invalid) {
         state.record_auth_failure(peer.ip());
         write_json_response(
             &mut stream,
@@ -514,6 +528,31 @@ pub async fn handle_streaming_file_upload<G>(
         return;
     }
     state.clear_auth_failure(peer.ip());
+
+    // Custom target directory uploads are strictly limited to Permanent trusted peers (never TempInvite).
+    let custom_target_dir_hdr = headers
+        .get("x-finedesk-target-dir")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if custom_target_dir_hdr.is_some() && !matches!(auth, PasswordAuthKind::Permanent) {
+        write_json_response(
+            &mut stream,
+            "403 Forbidden",
+            &err_resp(
+                "rejected",
+                "仅永久信任设备可上传到远端指定目录（临时协助邀请码无此权限）".into(),
+            ),
+        )
+        .await;
+        return;
+    }
+    let overwrite_existing = headers
+        .get("x-finedesk-conflict")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("overwrite"))
+        && matches!(auth, PasswordAuthKind::Permanent);
+    let from_file_manager = headers
+        .get("x-finedesk-source")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("file-manager"));
 
     // 2. Validate Content-Length (unlimited size), filename, and expected SHA256 header
     let content_len: u64 = match parse_upload_content_length(headers) {
@@ -579,17 +618,35 @@ pub async fn handle_streaming_file_upload<G>(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| peer.ip().to_string());
 
-    // 3. Create destination directory and temporary `.part` file BEFORE sending 100 Continue
-    let receive_dir = state.receive_dir();
-    if let Err(e) = tokio::fs::create_dir_all(&receive_dir).await {
-        write_json_response(
-            &mut stream,
-            "500 Internal Server Error",
-            &err_resp("error", format!("创建接收目录失败: {e}")),
-        )
-        .await;
-        return;
-    }
+    // 3. Resolve & validate destination directory and temporary `.part` file BEFORE sending 100 Continue
+    let receive_dir = if let Some(enc_dir) = custom_target_dir_hdr {
+        let decoded_dir = match percent_decode_utf8(enc_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                write_json_response(&mut stream, "400 Bad Request", &err_resp("error", e)).await;
+                return;
+            }
+        };
+        match validate_safe_existing_dir(&decoded_dir) {
+            Ok(pb) => pb,
+            Err(e) => {
+                write_json_response(&mut stream, "400 Bad Request", &err_resp("error", e)).await;
+                return;
+            }
+        }
+    } else {
+        let default_dir = state.receive_dir();
+        if let Err(e) = tokio::fs::create_dir_all(&default_dir).await {
+            write_json_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &err_resp("error", format!("创建接收目录失败: {e}")),
+            )
+            .await;
+            return;
+        }
+        default_dir
+    };
 
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -742,41 +799,26 @@ pub async fn handle_streaming_file_upload<G>(
         .get("x-finedesk-transfer-kind")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("folder"));
 
-    // 6. Finalize: extract folder tree safely OR atomically move single file (never overwrite existing)
-    let dest_path = allocate_unique_dest_path(&receive_dir, &clean_name);
-    let item_count: u32 = if is_folder {
-        let part_clone = part_path.clone();
-        let dest_clone = dest_path.clone();
-        let extract_res =
-            tokio::task::spawn_blocking(move || extract_folder_zip_safely(&part_clone, &dest_clone))
-                .await
-                .map_err(|e| format!("解包文件夹任务异常: {e}"))
-                .and_then(|r| r);
-        let _ = tokio::fs::remove_file(&part_path).await;
-        match extract_res {
-            Ok(cnt) => cnt,
-            Err(e) => {
-                write_json_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    &err_resp("error", e),
-                )
-                .await;
-                return;
-            }
-        }
-    } else {
-        if let Err(e) = tokio::fs::rename(&part_path, &dest_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
+    // 6. Finalize: extract folder tree safely OR atomically move single file
+    let (dest_path, item_count) = match finalize_received_payload(
+        &receive_dir,
+        &clean_name,
+        &part_path,
+        is_folder,
+        overwrite_existing,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
             write_json_response(
                 &mut stream,
                 "500 Internal Server Error",
-                &err_resp("error", format!("保存最终文件失败: {e}")),
+                &err_resp("error", e),
             )
             .await;
             return;
         }
-        1
     };
 
     let final_name = dest_path
@@ -786,17 +828,19 @@ pub async fn handle_streaming_file_upload<G>(
         .to_string();
     let saved_path_str = dest_path.to_string_lossy().into_owned();
 
-    on_file_received(IncomingFileReceived {
-        file_name: final_name.clone(),
-        saved_path: saved_path_str.clone(),
-        size_bytes: received,
-        sha256: actual_sha.clone(),
-        sender_name,
-        sender_ip: peer.ip().to_string(),
-        received_at: chrono::Local::now().format("%H:%M:%S").to_string(),
-        is_folder,
-        item_count,
-    });
+    if !from_file_manager {
+        on_file_received(IncomingFileReceived {
+            file_name: final_name.clone(),
+            saved_path: saved_path_str.clone(),
+            size_bytes: received,
+            sha256: actual_sha.clone(),
+            sender_name,
+            sender_ip: peer.ip().to_string(),
+            received_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            is_folder,
+            item_count,
+        });
+    }
 
     write_json_response(
         &mut stream,
@@ -831,12 +875,43 @@ pub async fn send_file_to_peer<F>(
 where
     F: Fn(FileTransferProgress) + Send + Sync + 'static,
 {
-    send_file_to_peer_on_port(
+    send_file_to_peer_on_port_with_options(
         host_ip,
         PAIRING_BRIDGE_PORT,
         access_password,
         local_file_path,
         sender_name,
+        None,
+        false,
+        false,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_peer_with_options<F>(
+    host_ip: &str,
+    access_password: &str,
+    local_file_path: &Path,
+    sender_name: &str,
+    target_dir: Option<&str>,
+    overwrite: bool,
+    from_file_manager: bool,
+    on_progress: F,
+) -> Result<FileUploadResponse, String>
+where
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
+{
+    send_file_to_peer_on_port_with_options(
+        host_ip,
+        PAIRING_BRIDGE_PORT,
+        access_password,
+        local_file_path,
+        sender_name,
+        target_dir,
+        overwrite,
+        from_file_manager,
         on_progress,
     )
     .await
@@ -848,6 +923,35 @@ pub async fn send_file_to_peer_on_port<F>(
     access_password: &str,
     local_path: &Path,
     sender_name: &str,
+    on_progress: F,
+) -> Result<FileUploadResponse, String>
+where
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
+{
+    send_file_to_peer_on_port_with_options(
+        host_ip,
+        port,
+        access_password,
+        local_path,
+        sender_name,
+        None,
+        false,
+        false,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_peer_on_port_with_options<F>(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    local_path: &Path,
+    sender_name: &str,
+    target_dir: Option<&str>,
+    overwrite: bool,
+    from_file_manager: bool,
     on_progress: F,
 ) -> Result<FileUploadResponse, String>
 where
@@ -909,6 +1013,9 @@ where
         &display_name,
         is_folder,
         sender_name,
+        target_dir,
+        overwrite,
+        from_file_manager,
         &*on_progress,
     )
     .await;
@@ -929,6 +1036,9 @@ async fn send_prepared_payload_on_port<F>(
     file_name: &str,
     is_folder: bool,
     sender_name: &str,
+    target_dir: Option<&str>,
+    overwrite: bool,
+    from_file_manager: bool,
     on_progress: &F,
 ) -> Result<FileUploadResponse, String>
 where
@@ -994,6 +1104,19 @@ where
     let enc_name = percent_encode_utf8(&file_name);
     let enc_sender = percent_encode_utf8(sender_name);
     let kind_hdr = if is_folder { "folder" } else { "file" };
+    let mut extra_headers = String::new();
+    if let Some(dir) = target_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_headers.push_str(&format!(
+            "X-FineDesk-Target-Dir: {}\r\n",
+            percent_encode_utf8(dir)
+        ));
+    }
+    if overwrite {
+        extra_headers.push_str("X-FineDesk-Conflict: overwrite\r\n");
+    }
+    if from_file_manager {
+        extra_headers.push_str("X-FineDesk-Source: file-manager\r\n");
+    }
     let req_headers = format!(
         "POST /v1/file-upload HTTP/1.1\r\n\
          Host: {clean_ip}:{port}\r\n\
@@ -1005,6 +1128,7 @@ where
          X-FineDesk-Transfer-Kind: {kind_hdr}\r\n\
          X-FineDesk-Sha256: {sha256_hex}\r\n\
          X-FineDesk-Sender: {enc_sender}\r\n\
+         {extra_headers}\
          Connection: close\r\n\r\n",
         access_password.trim()
     );
@@ -1178,6 +1302,797 @@ where
         "对方返回了无法识别的响应: {}",
         head.lines().next().unwrap_or("(空响应)")
     ))
+}
+
+async fn finalize_received_payload(
+    target_dir: &Path,
+    clean_name: &str,
+    part_path: &Path,
+    is_folder: bool,
+    overwrite: bool,
+) -> Result<(PathBuf, u32), String> {
+    let dest_path = if overwrite {
+        target_dir.join(clean_name)
+    } else {
+        allocate_unique_dest_path(target_dir, clean_name)
+    };
+
+    if is_folder {
+        if overwrite && dest_path.is_file() {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(format!(
+                "目标位置已存在同名文件「{clean_name}」，无法用文件夹覆盖"
+            ));
+        }
+        let part_clone = part_path.to_path_buf();
+        let dest_clone = dest_path.clone();
+        let extract_res = tokio::task::spawn_blocking(move || {
+            extract_folder_zip_safely(&part_clone, &dest_clone)
+        })
+        .await
+        .map_err(|e| format!("解包文件夹任务异常: {e}"))
+        .and_then(|r| r);
+        let _ = tokio::fs::remove_file(part_path).await;
+        let cnt = extract_res?;
+        Ok((dest_path, cnt))
+    } else {
+        if overwrite {
+            if dest_path.is_dir() {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(format!(
+                    "目标位置已存在同名文件夹「{clean_name}」，无法用文件覆盖"
+                ));
+            }
+            if dest_path.exists() {
+                if let Err(e) = tokio::fs::remove_file(&dest_path).await {
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    return Err(format!(
+                        "覆盖同名文件「{clean_name}」失败（目标文件可能正在被占用）: {e}"
+                    ));
+                }
+            }
+        }
+        if let Err(e) = tokio::fs::rename(part_path, &dest_path).await {
+            let _ = tokio::fs::remove_file(part_path).await;
+            return Err(format!("保存最终文件失败: {e}"));
+        }
+        Ok((dest_path, 1))
+    }
+}
+
+/// Handle `POST /v1/file-download` (Remote -> Client streaming pull).
+/// Strictly requires `PasswordAuthKind::Permanent` (TempInvite guests are ALWAYS rejected).
+pub async fn handle_streaming_file_download(
+    mut stream: TcpStream,
+    headers: &HashMap<String, String>,
+    peer: SocketAddr,
+    state: &PairingBridgeState,
+) {
+    let err_resp = |status: &str, msg: String| FileUploadResponse {
+        status: status.into(),
+        saved_path: None,
+        file_name: None,
+        size_bytes: 0,
+        sha256: None,
+        message: msg,
+        is_folder: false,
+        item_count: 0,
+    };
+
+    // 1. Strict rate-limit + PERMANENT password check ONLY
+    if state.is_rate_limited(peer.ip()) {
+        write_json_response(
+            &mut stream,
+            "429 Too Many Requests",
+            &err_resp("rejected", "密码错误次数过多，请 1 分钟后再试".into()),
+        )
+        .await;
+        return;
+    }
+
+    let provided_pwd = headers
+        .get("x-finedesk-password")
+        .map(|s| s.trim())
+        .unwrap_or("");
+    match state.authenticate_password(provided_pwd, peer.ip()) {
+        PasswordAuthKind::Permanent => {
+            state.clear_auth_failure(peer.ip());
+        }
+        PasswordAuthKind::TempInvite(_) => {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                &err_resp(
+                    "rejected",
+                    "仅永久信任设备可拉取远端文件（临时协助邀请码无此权限）".into(),
+                ),
+            )
+            .await;
+            return;
+        }
+        PasswordAuthKind::Invalid => {
+            state.record_auth_failure(peer.ip());
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                &err_resp(
+                    "rejected",
+                    "连接密码不正确，请核对对方 FineDesk 底部的 6 位连接密码".into(),
+                ),
+            )
+            .await;
+            return;
+        }
+    }
+
+    // 2. Decode & strictly validate remote source path
+    let raw_path_hdr = headers
+        .get("x-finedesk-remote-path")
+        .map(String::as_str)
+        .unwrap_or("");
+    let decoded_path = match percent_decode_utf8(raw_path_hdr) {
+        Ok(s) => s,
+        Err(e) => {
+            write_json_response(&mut stream, "400 Bad Request", &err_resp("error", e)).await;
+            return;
+        }
+    };
+    let remote_pb = match validate_safe_local_path(&decoded_path) {
+        Ok(pb) => pb,
+        Err(e) => {
+            write_json_response(&mut stream, "400 Bad Request", &err_resp("error", e)).await;
+            return;
+        }
+    };
+    if is_drive_root(&remote_pb) {
+        write_json_response(
+            &mut stream,
+            "400 Bad Request",
+            &err_resp(
+                "error",
+                "不支持直接下载整个磁盘根目录，请进入目录选择具体文件或文件夹".into(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let meta = match tokio::fs::metadata(&remote_pb).await {
+        Ok(m) => m,
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                "404 Not Found",
+                &err_resp("error", format!("远端路径不存在或无权限读取: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 3. Prepare file or zero-compression ZIP64 folder archive (auto-cleaned on Drop)
+    let mut _temp_guard = TempFileGuard(None);
+    let (payload_path, display_name, is_folder, item_count) = if meta.is_dir() {
+        let dir_owned = remote_pb.clone();
+        let pack_res = tokio::task::spawn_blocking(move || pack_folder_to_temp_zip(&dir_owned))
+            .await
+            .map_err(|e| format!("远端打包文件夹任务异常: {e}"))
+            .and_then(|r| r);
+        match pack_res {
+            Ok((zip_path, folder_name, _raw_bytes, count)) => {
+                _temp_guard = TempFileGuard(Some(zip_path.clone()));
+                (zip_path, folder_name, true, count)
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &err_resp("error", e),
+                )
+                .await;
+                return;
+            }
+        }
+    } else if meta.is_file() {
+        let Some(name) = remote_pb
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            write_json_response(
+                &mut stream,
+                "400 Bad Request",
+                &err_resp("error", "无法识别远端文件名".into()),
+            )
+            .await;
+            return;
+        };
+        (remote_pb, name, false, 1)
+    } else {
+        write_json_response(
+            &mut stream,
+            "400 Bad Request",
+            &err_resp("error", "仅支持下载常规文件或文件夹".into()),
+        )
+        .await;
+        return;
+    };
+
+    let payload_len = match tokio::fs::metadata(&payload_path).await {
+        Ok(m) => m.len(),
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &err_resp("error", format!("读取待发送文件大小失败: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 4. Compute SHA256 incrementally (O(1) RAM)
+    let mut hash_file = match File::open(&payload_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &err_resp("error", format!("打开远端文件失败（可能被占用或无权限）: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    loop {
+        match hash_file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &err_resp("error", format!("读取远端文件计算校验码失败: {e}")),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+    drop(hash_file);
+    let sha256_hex = hex::encode(hasher.finalize());
+
+    let mut send_file = match File::open(&payload_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                "500 Internal Server Error",
+                &err_resp("error", format!("重新打开远端文件失败: {e}")),
+            )
+            .await;
+            return;
+        }
+    };
+
+    // 5. Send 200 OK headers + stream binary payload directly
+    let enc_name = percent_encode_utf8(&display_name);
+    let kind_hdr = if is_folder { "folder" } else { "file" };
+    let resp_headers = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {payload_len}\r\n\
+         X-FineDesk-Filename: {enc_name}\r\n\
+         X-FineDesk-Transfer-Kind: {kind_hdr}\r\n\
+         X-FineDesk-Item-Count: {item_count}\r\n\
+         X-FineDesk-Sha256: {sha256_hex}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(resp_headers.as_bytes()).await.is_err() {
+        return;
+    }
+
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        match send_file.read(&mut buf[..to_read]).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+                remaining = remaining.saturating_sub(n as u64);
+            }
+            Err(_) => return,
+        }
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+/// Pull a remote file or folder directly into `local_target_dir` over `:47995/v1/file-download`
+/// with O(1) RAM streaming, incremental SHA256 verification, and real-time MB/s progress.
+pub async fn download_file_from_peer<F>(
+    host_ip: &str,
+    access_password: &str,
+    remote_path: &str,
+    local_target_dir: &Path,
+    overwrite: bool,
+    on_progress: F,
+) -> Result<FileUploadResponse, String>
+where
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
+{
+    download_file_from_peer_on_port(
+        host_ip,
+        PAIRING_BRIDGE_PORT,
+        access_password,
+        remote_path,
+        local_target_dir,
+        overwrite,
+        on_progress,
+    )
+    .await
+}
+
+pub async fn download_file_from_peer_on_port<F>(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    remote_path: &str,
+    local_target_dir: &Path,
+    overwrite: bool,
+    on_progress: F,
+) -> Result<FileUploadResponse, String>
+where
+    F: Fn(FileTransferProgress) + Send + Sync + 'static,
+{
+    let validated_local_dir = validate_safe_existing_dir(&local_target_dir.to_string_lossy())?;
+    let remote_trim = remote_path.trim();
+    if remote_trim.is_empty() {
+        return Err("远端文件路径不能为空".into());
+    }
+    let fallback_name = Path::new(remote_trim)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("远端文件")
+        .to_string();
+
+    on_progress(FileTransferProgress {
+        file_name: fallback_name.clone(),
+        sent_bytes: 0,
+        total_bytes: 0,
+        speed_mbps: 0.0,
+        stage: "remote_preparing".into(),
+    });
+
+    let clean_ip = host_ip.trim();
+    let addr = format!("{clean_ip}:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接对方文件服务 {addr} 超时（请确认对方已打开 FineDesk）"))?
+        .map_err(|e| format!("无法连接对方文件服务 {addr}: {e}"))?;
+
+    let enc_remote = percent_encode_utf8(remote_trim);
+    let req = format!(
+        "POST /v1/file-download HTTP/1.1\r\n\
+         Host: {clean_ip}:{port}\r\n\
+         Content-Length: 0\r\n\
+         X-FineDesk-Password: {}\r\n\
+         X-FineDesk-Remote-Path: {enc_remote}\r\n\
+         Connection: close\r\n\r\n",
+        access_password.trim()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("发送拉取请求失败: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("刷新拉取请求失败: {e}"))?;
+
+    // Wait generously for remote header response (large remote folders pack & hash before sending 200 OK)
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(600), stream.read(&mut tmp))
+            .await
+            .map_err(|_| "等待远端准备文件超时".to_string())?
+            .map_err(|e| format!("读取远端文件响应失败: {e}"))?;
+        if n == 0 {
+            return Err("对方提前关闭了文件下载连接".into());
+        }
+        raw_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw_buf.len() > 16 * 1024 {
+            return Err("远端返回的响应头过大".into());
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&raw_buf[..header_end]).into_owned();
+    let leftover = &raw_buf[header_end + 4..];
+    let status_line = head_str.lines().next().unwrap_or("");
+    let is_200 = status_line.contains(" 200 ");
+
+    if !is_200 {
+        let mut err_body = leftover.to_vec();
+        let mut err_tmp = [0u8; 2048];
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match stream.read(&mut err_tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        err_body.extend_from_slice(&err_tmp[..n]);
+                        if err_body.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let body_str = String::from_utf8_lossy(&err_body);
+        if let Ok(parsed) = serde_json::from_str::<FileUploadResponse>(body_str.trim()) {
+            return Err(parsed.message);
+        }
+        if status_line.contains(" 404 ") {
+            return Err(
+                "LEGACY_HOST_NO_FS_BROWSER: 对方电脑的 FineDesk 版本较旧，暂不支持拉取远端文件，请先更新对方电脑上的 FineDesk"
+                    .into(),
+            );
+        }
+        return Err(format!("远端拒绝下载文件: {status_line}"));
+    }
+
+    let mut resp_headers: HashMap<String, String> = HashMap::new();
+    for line in head_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len = parse_upload_content_length(&resp_headers)
+        .ok_or_else(|| "远端响应缺少 Content-Length".to_string())?;
+    let expected_sha = resp_headers
+        .get("x-finedesk-sha256")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "远端响应缺少有效的 SHA256 校验头".to_string())?;
+    let decoded_name = resp_headers
+        .get("x-finedesk-filename")
+        .and_then(|s| percent_decode_utf8(s).ok())
+        .unwrap_or_else(|| fallback_name.clone());
+    let clean_name = sanitize_incoming_filename(&decoded_name)?;
+    let is_folder = resp_headers
+        .get("x-finedesk-transfer-kind")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("folder"));
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let part_path = validated_local_dir.join(format!(".finedesk.dl.part.{nonce}"));
+    let mut part_file = File::create(&part_path)
+        .await
+        .map_err(|e| format!("在本机目标目录创建临时文件失败: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    let start = Instant::now();
+    let mut last_emit = Instant::now();
+
+    let initial_take = (leftover.len() as u64).min(content_len) as usize;
+    if initial_take > 0 {
+        let slice = &leftover[..initial_take];
+        hasher.update(slice);
+        if let Err(e) = part_file.write_all(slice).await {
+            drop(part_file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("写入本机文件失败: {e}"));
+        }
+        received += initial_take as u64;
+    }
+
+    on_progress(FileTransferProgress {
+        file_name: clean_name.clone(),
+        sent_bytes: received,
+        total_bytes: content_len,
+        speed_mbps: 0.0,
+        stage: "downloading".into(),
+    });
+
+    let mut chunk_buf = vec![0u8; STREAM_CHUNK_SIZE];
+    while received < content_len {
+        let to_read = (content_len - received).min(chunk_buf.len() as u64) as usize;
+        let read_res = tokio::time::timeout(
+            Duration::from_secs(RECEIVER_IDLE_READ_TIMEOUT_SECS),
+            stream.read(&mut chunk_buf[..to_read]),
+        )
+        .await;
+        let n = match read_res {
+            Ok(Ok(0)) => {
+                drop(part_file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("远端下载意外中断（接收字节数不足）".into());
+            }
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                drop(part_file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("下载网络读取失败: {e}"));
+            }
+            Err(_) => {
+                drop(part_file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!(
+                    "下载超时（{RECEIVER_IDLE_READ_TIMEOUT_SECS} 秒无数据）"
+                ));
+            }
+        };
+
+        hasher.update(&chunk_buf[..n]);
+        if let Err(e) = part_file.write_all(&chunk_buf[..n]).await {
+            drop(part_file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("写入本机磁盘失败: {e}"));
+        }
+        received += n as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) || received == content_len {
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            let mbps = (received as f64 / (1024.0 * 1024.0)) / secs;
+            on_progress(FileTransferProgress {
+                file_name: clean_name.clone(),
+                sent_bytes: received,
+                total_bytes: content_len,
+                speed_mbps: (mbps * 10.0).round() / 10.0,
+                stage: "downloading".into(),
+            });
+            last_emit = Instant::now();
+        }
+    }
+
+    if let Err(e) = part_file.flush().await {
+        drop(part_file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("刷新本机文件失败: {e}"));
+    }
+    drop(part_file);
+
+    on_progress(FileTransferProgress {
+        file_name: clean_name.clone(),
+        sent_bytes: received,
+        total_bytes: content_len,
+        speed_mbps: {
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            (((received as f64 / (1024.0 * 1024.0)) / secs) * 10.0).round() / 10.0
+        },
+        stage: "verifying".into(),
+    });
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if actual_sha != expected_sha {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("下载文件 SHA256 校验不匹配，已自动丢弃损坏临时文件".into());
+    }
+
+    let (dest_path, item_count) = finalize_received_payload(
+        &validated_local_dir,
+        &clean_name,
+        &part_path,
+        is_folder,
+        overwrite,
+    )
+    .await?;
+
+    let final_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&clean_name)
+        .to_string();
+    let saved_path_str = dest_path.to_string_lossy().into_owned();
+
+    on_progress(FileTransferProgress {
+        file_name: final_name.clone(),
+        sent_bytes: content_len,
+        total_bytes: content_len,
+        speed_mbps: {
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            (((content_len as f64 / (1024.0 * 1024.0)) / secs) * 10.0).round() / 10.0
+        },
+        stage: "done".into(),
+    });
+
+    Ok(FileUploadResponse {
+        status: "ok".into(),
+        saved_path: Some(saved_path_str),
+        file_name: Some(final_name),
+        size_bytes: received,
+        sha256: Some(actual_sha),
+        message: if is_folder {
+            format!("远端文件夹已拉取并原样还原（共 {item_count} 个文件，SHA256 校验通过）")
+        } else {
+            "远端文件已拉取且 SHA256 校验通过".into()
+        },
+        is_folder,
+        item_count,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeJsonError {
+    message: Option<String>,
+}
+
+async fn post_bridge_json_large(
+    host_ip: &str,
+    port: u16,
+    endpoint: &str,
+    body_json: &str,
+    max_resp_bytes: usize,
+) -> Result<(u16, String), String> {
+    let clean_ip = host_ip.trim();
+    let addr = format!("{clean_ip}:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接对方电脑 {addr} 超时（请确认对方 FineDesk 正在运行）"))?
+        .map_err(|e| format!("无法连接对方电脑 {addr}: {e}"))?;
+
+    let req = format!(
+        "POST {endpoint} HTTP/1.1\r\n\
+         Host: {clean_ip}:{port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body_json}",
+        body_json.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("刷新请求失败: {e}"))?;
+
+    let mut resp_bytes = Vec::with_capacity(16 * 1024);
+    let mut chunk = [0u8; 8192];
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp_bytes.extend_from_slice(&chunk[..n]);
+                    if resp_bytes.len() > max_resp_bytes {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "读取对方目录响应超时".to_string())?;
+
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    let mut parts = resp_str.splitn(2, "\r\n\r\n");
+    let head = parts.next().unwrap_or("");
+    let body = parts.next().unwrap_or("").trim().to_string();
+    let status_code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status_code, body))
+}
+
+/// Fetch a remote peer's directory listing via `POST /v1/fs-list` (Permanent password ONLY).
+pub async fn fetch_remote_dir_list(
+    host_ip: &str,
+    access_password: &str,
+    path: Option<String>,
+    show_hidden: bool,
+) -> Result<crate::engines::file_browser::FsListResponse, String> {
+    fetch_remote_dir_list_on_port(
+        host_ip,
+        PAIRING_BRIDGE_PORT,
+        access_password,
+        path,
+        show_hidden,
+    )
+    .await
+}
+
+pub async fn fetch_remote_dir_list_on_port(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    path: Option<String>,
+    show_hidden: bool,
+) -> Result<crate::engines::file_browser::FsListResponse, String> {
+    let payload = crate::engines::file_browser::FsListRequest {
+        access_password: access_password.trim().to_string(),
+        path,
+        show_hidden,
+    };
+    let json = serde_json::to_string(&payload).map_err(|e| format!("序列化目录请求失败: {e}"))?;
+    let (status, body) =
+        post_bridge_json_large(host_ip, port, "/v1/fs-list", &json, 16 * 1024 * 1024).await?;
+
+    if status == 200 {
+        return serde_json::from_str(&body)
+            .map_err(|e| format!("解析远端目录列表失败: {e}"));
+    }
+    if status == 404 {
+        return Err(
+            "LEGACY_HOST_NO_FS_BROWSER: 对方电脑的 FineDesk 版本较旧，暂不支持浏览远端磁盘，请先更新对方软件后即可开启双向目录互传"
+                .into(),
+        );
+    }
+    if let Ok(err) = serde_json::from_str::<BridgeJsonError>(&body) {
+        if let Some(msg) = err.message.filter(|m| !m.trim().is_empty()) {
+            return Err(msg);
+        }
+    }
+    Err(format!("获取远端目录失败（HTTP {status}）"))
+}
+
+/// Create a new folder on a remote peer via `POST /v1/fs-mkdir` (Permanent password ONLY).
+pub async fn create_remote_dir(
+    host_ip: &str,
+    access_password: &str,
+    parent_dir: &str,
+    folder_name: &str,
+) -> Result<crate::engines::file_browser::FsMkdirResponse, String> {
+    create_remote_dir_on_port(
+        host_ip,
+        PAIRING_BRIDGE_PORT,
+        access_password,
+        parent_dir,
+        folder_name,
+    )
+    .await
+}
+
+pub async fn create_remote_dir_on_port(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    parent_dir: &str,
+    folder_name: &str,
+) -> Result<crate::engines::file_browser::FsMkdirResponse, String> {
+    let payload = crate::engines::file_browser::FsMkdirRequest {
+        access_password: access_password.trim().to_string(),
+        parent_dir: parent_dir.to_string(),
+        folder_name: folder_name.to_string(),
+    };
+    let json = serde_json::to_string(&payload).map_err(|e| format!("序列化建目录请求失败: {e}"))?;
+    let (status, body) =
+        post_bridge_json_large(host_ip, port, "/v1/fs-mkdir", &json, 256 * 1024).await?;
+
+    if status == 200 {
+        return serde_json::from_str(&body)
+            .map_err(|e| format!("解析远端创建目录结果失败: {e}"));
+    }
+    if status == 404 {
+        return Err(
+            "LEGACY_HOST_NO_FS_BROWSER: 对方电脑的 FineDesk 版本较旧，暂不支持远端新建文件夹"
+                .into(),
+        );
+    }
+    if let Ok(err) = serde_json::from_str::<BridgeJsonError>(&body) {
+        if let Some(msg) = err.message.filter(|m| !m.trim().is_empty()) {
+            return Err(msg);
+        }
+    }
+    Err(format!("远端新建文件夹失败（HTTP {status}）"))
 }
 
 #[cfg(test)]

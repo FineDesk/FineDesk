@@ -13,8 +13,12 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::engines::chat::{
     ChatSendPayload, ChatSendResponse, IncomingChatMessage, MAX_CHAT_TEXT_CHARS,
 };
+use crate::engines::file_browser::{
+    FsListRequest, FsMkdirRequest, FsMkdirResponse, create_local_directory, list_directory,
+};
 use crate::engines::file_transfer::{
-    IncomingFileReceived, default_received_files_dir, handle_streaming_file_upload,
+    IncomingFileReceived, default_received_files_dir, handle_streaming_file_download,
+    handle_streaming_file_upload,
 };
 use crate::engines::sunshine_api::{
     approve_pending_pairing_by_pin, close_active_sunshine_app, fetch_paired_clients,
@@ -316,6 +320,10 @@ pub struct BridgePingInfo {
     pub temp_invite_supported: bool,
     #[serde(default)]
     pub has_active_temp_invite: bool,
+    #[serde(default)]
+    pub file_browser_supported: bool,
+    #[serde(default)]
+    pub display_count: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -843,6 +851,12 @@ where
         return Ok(());
     }
 
+    // 2a. Streaming binary file/folder download route (Remote -> Client, Permanent auth ONLY)
+    if method == "POST" && path_and_query == "/v1/file-download" {
+        handle_streaming_file_download(stream, &headers, peer, &state).await;
+        return Ok(());
+    }
+
     // 2b. Real-time client->host virtual microphone PCM passthrough stream (Route A)
     if method == "POST" && path_and_query == "/v1/mic-stream" {
         handle_streaming_mic_passthrough(stream, leftover_body, &headers, peer, &state).await;
@@ -875,6 +889,9 @@ where
         ("GET", "/v1/ping") => {
             let cfg = state.get_config();
             let has_invite = state.get_temp_invite().is_some();
+            let display_count = tokio::task::spawn_blocking(crate::platform::count_active_displays)
+                .await
+                .unwrap_or(1);
             let info = BridgePingInfo {
                 online: true,
                 host_name: state.host_name.clone(),
@@ -886,9 +903,13 @@ where
                 chat_supported: true,
                 temp_invite_supported: true,
                 has_active_temp_invite: has_invite,
+                file_browser_supported: true,
+                display_count,
             };
             ("200 OK", serde_json::to_string(&info).unwrap_or_default())
         }
+        ("POST", "/v1/fs-list") => handle_fs_list_request(body, peer.ip(), &state).await,
+        ("POST", "/v1/fs-mkdir") => handle_fs_mkdir_request(body, peer.ip(), &state).await,
         ("POST", "/v1/invite-redeem") => handle_invite_redeem_request(body, peer.ip(), &state),
         ("POST", "/v1/session-close") => handle_session_close_request(body, peer.ip(), &state).await,
         ("POST", "/v1/chat-message") => {
@@ -1450,8 +1471,12 @@ fn build_bridge_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 }
 
 pub async fn probe_remote_bridge(host_ip: &str) -> Option<BridgePingInfo> {
+    probe_remote_bridge_on_port(host_ip, PAIRING_BRIDGE_PORT).await
+}
+
+pub async fn probe_remote_bridge_on_port(host_ip: &str, port: u16) -> Option<BridgePingInfo> {
     let client = build_bridge_client(8).ok()?;
-    let url = format!("http://{}:{}/v1/ping", host_ip.trim(), PAIRING_BRIDGE_PORT);
+    let url = format!("http://{}:{}/v1/ping", host_ip.trim(), port);
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -1597,6 +1622,125 @@ pub async fn send_remote_invite_redeem_on_port(
         Ok(parsed)
     } else {
         Err(parsed.message)
+    }
+}
+
+async fn handle_fs_list_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let err_json = |msg: String| {
+        serde_json::to_string(&FsMkdirResponse {
+            status: "error".into(),
+            created_path: None,
+            message: msg,
+        })
+        .unwrap_or_default()
+    };
+
+    let payload: FsListRequest = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => return ("400 Bad Request", err_json("无效的远端目录浏览请求格式".into())),
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            err_json("密码错误次数过多，请 1 分钟后再试".into()),
+        );
+    }
+
+    match state.authenticate_password(&payload.access_password, peer_ip) {
+        PasswordAuthKind::Permanent => state.clear_auth_failure(peer_ip),
+        PasswordAuthKind::TempInvite(_) => {
+            return (
+                "403 Forbidden",
+                err_json("仅永久信任设备可浏览远端磁盘与目录（临时协助邀请码无此权限）".into()),
+            );
+        }
+        PasswordAuthKind::Invalid => {
+            state.record_auth_failure(peer_ip);
+            return (
+                "403 Forbidden",
+                err_json("连接密码不正确，请核对对方 FineDesk 底部的 6 位连接密码".into()),
+            );
+        }
+    }
+
+    let req_path = payload.path;
+    let show_hidden = payload.show_hidden;
+    match tokio::task::spawn_blocking(move || list_directory(req_path.as_deref(), show_hidden))
+        .await
+    {
+        Ok(Ok(mut list)) => {
+            if !state.host_name.trim().is_empty() {
+                list.host_name = state.host_name.clone();
+            }
+            ("200 OK", serde_json::to_string(&list).unwrap_or_default())
+        }
+        Ok(Err(e)) => ("400 Bad Request", err_json(e)),
+        Err(e) => ("500 Internal Server Error", err_json(format!("读取远端目录异常: {e}"))),
+    }
+}
+
+async fn handle_fs_mkdir_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let err_json = |msg: String| {
+        serde_json::to_string(&FsMkdirResponse {
+            status: "error".into(),
+            created_path: None,
+            message: msg,
+        })
+        .unwrap_or_default()
+    };
+
+    let payload: FsMkdirRequest = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => return ("400 Bad Request", err_json("无效的远端新建文件夹请求格式".into())),
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            err_json("密码错误次数过多，请 1 分钟后再试".into()),
+        );
+    }
+
+    match state.authenticate_password(&payload.access_password, peer_ip) {
+        PasswordAuthKind::Permanent => state.clear_auth_failure(peer_ip),
+        PasswordAuthKind::TempInvite(_) => {
+            return (
+                "403 Forbidden",
+                err_json("仅永久信任设备可在远端新建文件夹（临时协助邀请码无此权限）".into()),
+            );
+        }
+        PasswordAuthKind::Invalid => {
+            state.record_auth_failure(peer_ip);
+            return (
+                "403 Forbidden",
+                err_json("连接密码不正确，请核对对方 FineDesk 底部的 6 位连接密码".into()),
+            );
+        }
+    }
+
+    let parent = payload.parent_dir;
+    let folder = payload.folder_name;
+    match tokio::task::spawn_blocking(move || create_local_directory(&parent, &folder)).await {
+        Ok(Ok(created_path)) => (
+            "200 OK",
+            serde_json::to_string(&FsMkdirResponse {
+                status: "ok".into(),
+                created_path: Some(created_path),
+                message: "文件夹创建成功".into(),
+            })
+            .unwrap_or_default(),
+        ),
+        Ok(Err(e)) => ("400 Bad Request", err_json(e)),
+        Err(e) => ("500 Internal Server Error", err_json(format!("远端建目录异常: {e}"))),
     }
 }
 
@@ -3107,6 +3251,189 @@ mod tests {
         assert_eq!(captured[0].peer_access_password, "667788");
         assert_eq!(captured[0].peer_max_refresh_hz, 144);
         drop(captured);
+
+        // 9. Bidirectional dual-pane file manager endpoints & display_count in /v1/ping
+        let ping_v2 = probe_remote_bridge_on_port("127.0.0.1", port).await.unwrap();
+        assert!(ping_v2.file_browser_supported);
+        assert!(ping_v2.display_count >= 1);
+
+        let fm_root = std::env::temp_dir().join(format!("finedesk_fm_e2e_{}", std::process::id()));
+        let fm_remote_dir = fm_root.join("remote_space");
+        let fm_local_dir = fm_root.join("local_space");
+        let _ = std::fs::remove_dir_all(&fm_root);
+        std::fs::create_dir_all(&fm_remote_dir).unwrap();
+        std::fs::create_dir_all(&fm_local_dir).unwrap();
+
+        // 9a. TempInvite MUST be rejected for fs-list, fs-mkdir, custom-target upload, and file-download
+        assert!(
+            crate::engines::file_transfer::fetch_remote_dir_list_on_port(
+                "127.0.0.1",
+                port,
+                &fresh_inv.temp_password,
+                Some(fm_remote_dir.to_string_lossy().into_owned()),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            crate::engines::file_transfer::create_remote_dir_on_port(
+                "127.0.0.1",
+                port,
+                &fresh_inv.temp_password,
+                &fm_remote_dir.to_string_lossy(),
+                "guest_forbidden",
+            )
+            .await
+            .is_err()
+        );
+
+        // 9b. Permanent password: create remote subdir + upload to custom target dir (rename & overwrite)
+        let mk_res = crate::engines::file_transfer::create_remote_dir_on_port(
+            "127.0.0.1",
+            port,
+            "999888",
+            &fm_remote_dir.to_string_lossy(),
+            "项目资料",
+        )
+        .await
+        .unwrap();
+        let created_sub = mk_res.created_path.unwrap();
+        assert!(std::path::Path::new(&created_sub).is_dir());
+
+        let local_src_file = fm_local_dir.join("notes.txt");
+        std::fs::write(&local_src_file, "v1-content").unwrap();
+
+        // TempInvite rejected for custom target-dir upload
+        assert!(
+            crate::engines::file_transfer::send_file_to_peer_on_port_with_options(
+                "127.0.0.1",
+                port,
+                &fresh_inv.temp_password,
+                &local_src_file,
+                "guest",
+                Some(&created_sub),
+                false,
+                true,
+                |_| {},
+            )
+            .await
+            .is_err()
+        );
+
+        // Permanent upload into custom remote directory
+        let up1 = crate::engines::file_transfer::send_file_to_peer_on_port_with_options(
+            "127.0.0.1",
+            port,
+            "999888",
+            &local_src_file,
+            "client-pc",
+            Some(&created_sub),
+            false,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(up1.file_name.as_deref(), Some("notes.txt"));
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&created_sub).join("notes.txt")).unwrap(),
+            "v1-content"
+        );
+
+        // Overwrite upload replaces existing file cleanly
+        std::fs::write(&local_src_file, "v2-overwritten").unwrap();
+        let up2 = crate::engines::file_transfer::send_file_to_peer_on_port_with_options(
+            "127.0.0.1",
+            port,
+            "999888",
+            &local_src_file,
+            "client-pc",
+            Some(&created_sub),
+            true,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(up2.file_name.as_deref(), Some("notes.txt"));
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&created_sub).join("notes.txt")).unwrap(),
+            "v2-overwritten"
+        );
+
+        // 9c. Remote fs-list sees the uploaded file
+        let listed = crate::engines::file_transfer::fetch_remote_dir_list_on_port(
+            "127.0.0.1",
+            port,
+            "999888",
+            Some(created_sub.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(listed.entries.iter().any(|e| e.name == "notes.txt" && !e.is_dir));
+
+        // 9d. Pull single file AND nested folder back from remote -> local target dir
+        let remote_file_path = std::path::Path::new(&created_sub).join("notes.txt");
+        let dl_local_out = fm_local_dir.join("pulled");
+        std::fs::create_dir_all(&dl_local_out).unwrap();
+
+        // TempInvite rejected on download
+        assert!(
+            crate::engines::file_transfer::download_file_from_peer_on_port(
+                "127.0.0.1",
+                port,
+                &fresh_inv.temp_password,
+                &remote_file_path.to_string_lossy(),
+                &dl_local_out,
+                false,
+                |_| {},
+            )
+            .await
+            .is_err()
+        );
+
+        // Single file download succeeds & content matches
+        let dl_file = crate::engines::file_transfer::download_file_from_peer_on_port(
+            "127.0.0.1",
+            port,
+            "999888",
+            &remote_file_path.to_string_lossy(),
+            &dl_local_out,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_file.status, "ok");
+        assert!(!dl_file.is_folder);
+        assert_eq!(
+            std::fs::read_to_string(dl_local_out.join("notes.txt")).unwrap(),
+            "v2-overwritten"
+        );
+
+        // Whole remote folder download succeeds & directory tree restored
+        let dl_folder = crate::engines::file_transfer::download_file_from_peer_on_port(
+            "127.0.0.1",
+            port,
+            "999888",
+            &created_sub,
+            &dl_local_out,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_folder.status, "ok");
+        assert!(dl_folder.is_folder);
+        assert_eq!(dl_folder.item_count, 1);
+        assert_eq!(
+            std::fs::read_to_string(dl_local_out.join("项目资料").join("notes.txt")).unwrap(),
+            "v2-overwritten"
+        );
+
+        let _ = std::fs::remove_dir_all(&fm_root);
 
         server_task.abort();
     }

@@ -686,6 +686,7 @@ pub async fn open_overlay_preview(
             pixel_aligned: !c.prefer_windowed,
             is_windowed: c.prefer_windowed,
             is_preview_mode: true,
+            remote_display_count: platform::count_active_displays(),
         },
         None => ActiveOverlaySession::default(),
     };

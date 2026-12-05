@@ -5,6 +5,10 @@ export type WindowMode = "fullscreen" | "borderless_fullscreen" | "windowed";
 export type StreamHotkey =
   | "switch_monitor1"
   | "switch_monitor2"
+  | "switch_monitor3"
+  | "switch_monitor4"
+  | "switch_monitor5"
+  | "switch_monitor6"
   | "toggle_fullscreen"
   | "toggle_stats_overlay"
   | "quit_stream";
@@ -400,6 +404,7 @@ export interface ActiveOverlaySession {
   pixel_aligned: boolean;
   is_windowed: boolean;
   is_preview_mode: boolean;
+  remote_display_count?: number;
 }
 
 export interface EngineTrayStatusView {
@@ -472,4 +477,52 @@ export interface MicPassthroughState {
 
 export interface ClientPreferences {
   auto_enable_mic_on_connect: boolean;
+}
+
+export interface FsQuickPath {
+  label: string;
+  path: string;
+  kind: "computer" | "desktop" | "downloads" | "documents" | "received" | "drive" | string;
+  free_bytes: number | null;
+  total_bytes: number | null;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  is_drive: boolean;
+  is_hidden: boolean;
+  size_bytes: number;
+  free_bytes: number | null;
+  file_type: string;
+  modified_unix_ms: number;
+  modified_display: string;
+}
+
+export interface FsListResponse {
+  host_name: string;
+  current_path: string;
+  parent_path: string | null;
+  default_path: string;
+  quick_paths: FsQuickPath[];
+  entries: FsEntry[];
+}
+
+export interface FileManagerTransferProgress {
+  transfer_id: string;
+  direction: "upload" | "download" | string;
+  file_name: string;
+  sent_bytes: number;
+  total_bytes: number;
+  speed_mbps: number;
+  stage:
+    | "packing"
+    | "hashing"
+    | "uploading"
+    | "remote_preparing"
+    | "downloading"
+    | "verifying"
+    | "done"
+    | string;
 }

@@ -104,6 +104,23 @@ export default function OverlayBar() {
   const codecLabel = session?.video_codec_label || "HEVC 4:4:4";
   const is444 = codecLabel.includes("4:4:4");
   const isPreview = Boolean(session?.is_preview_mode);
+  const monitorHotkeys: StreamHotkey[] = [
+    "switch_monitor1",
+    "switch_monitor2",
+    "switch_monitor3",
+    "switch_monitor4",
+    "switch_monitor5",
+    "switch_monitor6",
+  ];
+  const monitorIconColors = [
+    "text-blue-600 dark:text-sky-400",
+    "text-indigo-500 dark:text-indigo-400",
+    "text-violet-500 dark:text-violet-400",
+    "text-teal-500 dark:text-teal-400",
+    "text-amber-500 dark:text-amber-400",
+    "text-cyan-500 dark:text-cyan-400",
+  ];
+  const displayCount = Math.max(1, Math.min(6, session?.remote_display_count ?? 1));
 
   return (
     <div className="relative flex h-full w-full flex-col items-center justify-start bg-transparent">
@@ -212,23 +229,21 @@ export default function OverlayBar() {
           )}
         </button>
 
-        <button
-          onClick={() => fire("switch_monitor1")}
-          title="切换主屏 (Ctrl+Alt+Shift+F1)"
-          className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 font-medium transition hover:bg-slate-100 dark:hover:bg-white/10"
-        >
-          <Monitor className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-          屏1
-        </button>
-
-        <button
-          onClick={() => fire("switch_monitor2")}
-          title="切换副屏 (Ctrl+Alt+Shift+F2)"
-          className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 font-medium transition hover:bg-slate-100 dark:hover:bg-white/10"
-        >
-          <Monitor className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-          屏2
-        </button>
+        {monitorHotkeys.slice(0, displayCount).map((hk, idx) => (
+          <button
+            key={hk}
+            onClick={() => fire(hk)}
+            title={
+              displayCount === 1
+                ? `已识别被控端 1 块显示器 (Ctrl+Alt+Shift+F1)`
+                : `切换被控端第 ${idx + 1} 块显示器 (Ctrl+Alt+Shift+F${idx + 1})`
+            }
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1 font-medium transition hover:bg-slate-100 dark:hover:bg-white/10"
+          >
+            <Monitor className={`h-3.5 w-3.5 ${monitorIconColors[idx] ?? monitorIconColors[0]}`} />
+            屏{idx + 1}
+          </button>
+        ))}
 
         <button
           onClick={() => fire("toggle_fullscreen")}

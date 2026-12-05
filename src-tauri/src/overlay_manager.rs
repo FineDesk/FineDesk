@@ -15,6 +15,35 @@ static OVERLAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_PINNED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+pub fn overlay_width_for_displays(display_count: u8) -> f64 {
+    match display_count {
+        0..=2 => 600.0,
+        3..=4 => 680.0,
+        _ => 760.0,
+    }
+}
+
+pub fn resize_overlay_for_displays(app: &AppHandle, display_count: u8) {
+    let Some(ov) = app.get_webview_window(OVERLAY_LABEL) else {
+        return;
+    };
+    let width = overlay_width_for_displays(display_count);
+    let height = if OVERLAY_VOICE_ACTIVE.load(Ordering::SeqCst) {
+        OVERLAY_VOICE_HEIGHT
+    } else {
+        OVERLAY_HEIGHT
+    };
+    let screen_width = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.size().width as f64 / m.scale_factor())
+        .unwrap_or(1920.0);
+    let pos_x = ((screen_width - width) / 2.0).max(0.0);
+    let _ = ov.set_size(LogicalSize::new(width, height));
+    let _ = ov.set_position(tauri::LogicalPosition::new(pos_x, 0.0));
+}
+
 pub fn set_overlay_pinned(pinned: bool) {
     OVERLAY_PINNED.store(pinned, Ordering::SeqCst);
 }
@@ -84,15 +113,18 @@ pub fn spawn_overlay_window(
         *guard = Some(session.clone());
     }
 
+    let initial_width = overlay_width_for_displays(session.remote_display_count);
     let screen_width = app
         .primary_monitor()
         .ok()
         .flatten()
         .map(|m| m.size().width as f64 / m.scale_factor())
         .unwrap_or(1920.0);
-    let pos_x = ((screen_width - OVERLAY_WIDTH) / 2.0).max(0.0);
+    let pos_x = ((screen_width - initial_width) / 2.0).max(0.0);
 
     let win = if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
+        let _ = existing.set_size(LogicalSize::new(initial_width, OVERLAY_HEIGHT));
+        let _ = existing.set_position(tauri::LogicalPosition::new(pos_x, 0.0));
         let _ = existing.set_ignore_cursor_events(false);
         let _ = existing.show();
         raise_window_topmost(&existing);
@@ -103,7 +135,7 @@ pub fn spawn_overlay_window(
         let created =
             WebviewWindowBuilder::new(app, OVERLAY_LABEL, WebviewUrl::App("overlay.html".into()))
                 .title("FineDesk Overlay")
-                .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+                .inner_size(initial_width, OVERLAY_HEIGHT)
                 .position(pos_x, 0.0)
                 .decorations(false)
                 .transparent(true)
@@ -130,7 +162,7 @@ pub fn spawn_overlay_window(
     let my_gen = OVERLAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let app_handle = app.clone();
     let fallback_left = pos_x as i32;
-    let fallback_right = (pos_x + OVERLAY_WIDTH) as i32;
+    let fallback_right = (pos_x + initial_width) as i32;
 
     tauri::async_runtime::spawn(async move {
         let mut expanded = true;

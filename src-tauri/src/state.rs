@@ -12,6 +12,10 @@ use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::pairing_bridge::{HostPairingConfig, PairingBridgeState};
 use finedesk_core::engines::relay::RelaySettings;
 
+fn default_remote_display_count() -> u8 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveOverlaySession {
     pub host_name: String,
@@ -25,6 +29,8 @@ pub struct ActiveOverlaySession {
     pub pixel_aligned: bool,
     pub is_windowed: bool,
     pub is_preview_mode: bool,
+    #[serde(default = "default_remote_display_count")]
+    pub remote_display_count: u8,
 }
 
 impl Default for ActiveOverlaySession {
@@ -41,6 +47,7 @@ impl Default for ActiveOverlaySession {
             pixel_aligned: true,
             is_windowed: false,
             is_preview_mode: true,
+            remote_display_count: finedesk_core::platform::count_active_displays(),
         }
     }
 }

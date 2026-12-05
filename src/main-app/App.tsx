@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ChatDrawer from "./ChatDrawer";
+import DualPaneFileManager from "./DualPaneFileManager";
 import { HostInviteModal } from "./TempInviteModals";
 import { UnifiedAddComputerModal } from "./UnifiedAddComputerModal";
 import { WanOnboardingModal } from "./WanOnboardingModal";
@@ -332,12 +333,22 @@ export default function App() {
   } | null>(null);
   const [dragOverWindow, setDragOverWindow] = useState(false);
   const [chatDroppedItems, setChatDroppedItems] = useState<PickedFileInfo[]>([]);
+  const [activeFileManagerPeer, setActiveFileManagerPeer] = useState<{
+    ip: string;
+    name: string;
+  } | null>(null);
+  const [fmDroppedItems, setFmDroppedItems] = useState<PickedFileInfo[]>([]);
   const activeChatPeerRef = useRef<{ ip: string; name: string } | null>(null);
+  const activeFileManagerPeerRef = useRef<{ ip: string; name: string } | null>(null);
   const fileModalCardRef = useRef<DeviceCard | null>(null);
 
   useEffect(() => {
     activeChatPeerRef.current = activeChatPeer;
   }, [activeChatPeer]);
+
+  useEffect(() => {
+    activeFileManagerPeerRef.current = activeFileManagerPeer;
+  }, [activeFileManagerPeer]);
 
   useEffect(() => {
     fileModalCardRef.current = fileModalCard;
@@ -605,7 +616,9 @@ export default function App() {
           void inspectLocalPaths(paths)
             .then((items) => {
               if (items.length === 0) return;
-              if (activeChatPeerRef.current) {
+              if (activeFileManagerPeerRef.current) {
+                setFmDroppedItems(items);
+              } else if (activeChatPeerRef.current) {
                 setChatDroppedItems(items);
               } else if (fileModalCardRef.current) {
                 setQueuedFiles((prev) => {
@@ -1354,15 +1367,12 @@ export default function App() {
   };
 
   const openFileTransferModal = (card: DeviceCard) => {
-    setFileModalCard(card);
-    setQueuedFiles([]);
-    setFilePathInput("");
-    setFilePwdInput("");
-    setOverrideFilePwd(!hasSavedPeerPwd(card.tailscale_ip));
-    setFileBatchIndex(null);
-    setFileProgress(null);
-    setFileBatchResults([]);
-    setFileError(null);
+    setActiveChatPeer(null);
+    setFileModalCard(null);
+    setActiveFileManagerPeer({
+      ip: card.tailscale_ip.trim(),
+      name: card.name,
+    });
   };
 
   const handleClearSavedPeerPwd = async (ip: string) => {
@@ -2303,8 +2313,8 @@ export default function App() {
                             isSelf
                               ? "当前卡片指向本机，无需向自己传文件"
                               : isPwdSaved
-                                ? "已记住配对密码，点此免密极速直传多文件或文件夹"
-                                : "通过端口 47995 局域网/P2P 极速直传文件或文件夹"
+                                ? "打开双栏双向文件互传（已记住密码，可浏览双方磁盘并指定位置互传）"
+                                : "打开双栏双向文件互传（支持浏览双方磁盘、指定位置推/拉文件与文件夹）"
                           }
                           className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
                         >
@@ -4768,8 +4778,43 @@ export default function App() {
               .then(setSavedPwdHosts)
               .catch(() => {});
           }}
+          onOpenFileManager={() => {
+            const target = activeChatPeer;
+            setActiveChatPeer(null);
+            setActiveFileManagerPeer({ ip: target.ip, name: target.name });
+          }}
           onShowToast={showToast}
           onClose={() => setActiveChatPeer(null)}
+        />
+      )}
+
+      {/* Dual-Pane Bidirectional File Manager (ToDesk-style Local <-> Remote Disk Explorer) */}
+      {activeFileManagerPeer && (
+        <DualPaneFileManager
+          peerIp={activeFileManagerPeer.ip}
+          peerName={activeFileManagerPeer.name}
+          isOnline={
+            Boolean(pingMap[activeFileManagerPeer.ip]?.reachable) ||
+            devices.some(
+              (d) => d.card.tailscale_ip === activeFileManagerPeer.ip && d.online === true,
+            )
+          }
+          hasSavedPwd={hasSavedPeerPwd(activeFileManagerPeer.ip)}
+          dragOver={dragOverWindow}
+          pendingDropItems={fmDroppedItems}
+          onConsumeDropItems={() => setFmDroppedItems([])}
+          onPasswordSaved={() => {
+            void getSavedPeerPasswordHosts()
+              .then(setSavedPwdHosts)
+              .catch(() => {});
+          }}
+          onOpenChatFallback={() => {
+            const target = activeFileManagerPeer;
+            setActiveFileManagerPeer(null);
+            openChatDrawer(target.ip, target.name);
+          }}
+          onShowToast={showToast}
+          onClose={() => setActiveFileManagerPeer(null)}
         />
       )}
     </div>

@@ -8,6 +8,7 @@ import type {
   DiagnosticExportResult,
   EngineTrayStatusView,
   FileUploadResponse,
+  FsListResponse,
   HostIncomingSessionStatus,
   HostPairingStatusView,
   HostSetupOverview,
@@ -526,4 +527,79 @@ export function openWindowsSoundSettings(): Promise<void> {
 
 export function installVbcableVirtualMic(): Promise<string> {
   return invoke<string>("install_vbcable_virtual_mic");
+}
+
+export function fmListLocalDir(
+  path: string | null = null,
+  showHidden = false,
+): Promise<FsListResponse> {
+  return invoke<FsListResponse>("fm_list_local_dir", { path, showHidden });
+}
+
+export function fmCreateLocalDir(parentDir: string, folderName: string): Promise<string> {
+  return invoke<string>("fm_create_local_dir", { parentDir, folderName });
+}
+
+export function fmListRemoteDir(
+  hostIp: string,
+  accessPassword: string | null = null,
+  path: string | null = null,
+  showHidden = false,
+): Promise<FsListResponse> {
+  return invoke<FsListResponse>("fm_list_remote_dir", {
+    hostIp,
+    accessPassword,
+    path,
+    showHidden,
+  });
+}
+
+export function fmCreateRemoteDir(
+  hostIp: string,
+  accessPassword: string | null,
+  parentDir: string,
+  folderName: string,
+): Promise<string> {
+  return invoke<string>("fm_create_remote_dir", {
+    hostIp,
+    accessPassword,
+    parentDir,
+    folderName,
+  });
+}
+
+export function fmUploadToRemoteDir(
+  transferId: string,
+  hostIp: string,
+  accessPassword: string | null,
+  localPath: string,
+  remoteTargetDir: string,
+  overwrite = false,
+): Promise<FileUploadResponse> {
+  return invoke<FileUploadResponse>("fm_upload_to_remote_dir", {
+    transferId,
+    hostIp,
+    accessPassword,
+    localPath,
+    remoteTargetDir,
+    overwrite,
+  });
+}
+
+export function fmDownloadFromRemoteDir(
+  transferId: string,
+  hostIp: string,
+  accessPassword: string | null,
+  remotePath: string,
+  localTargetDir: string,
+  overwrite = false,
+): Promise<FileUploadResponse> {
+  return invoke<FileUploadResponse>("fm_download_from_remote_dir", {
+    transferId,
+    hostIp,
+    accessPassword,
+    remotePath,
+    localTargetDir,
+    overwrite,
+  });
 }

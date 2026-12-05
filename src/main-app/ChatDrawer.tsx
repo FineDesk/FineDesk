@@ -37,6 +37,7 @@ interface ChatDrawerProps {
   fileProgress: FileTransferProgress | null;
   onMessagesCleared: (peerIp: string) => void;
   onPasswordSaved: () => void;
+  onOpenFileManager?: () => void;
   onShowToast: (text: string, isError?: boolean) => void;
   onClose: () => void;
 }
@@ -63,6 +64,7 @@ export default function ChatDrawer({
   fileProgress,
   onMessagesCleared,
   onPasswordSaved,
+  onOpenFileManager,
   onShowToast,
   onClose,
 }: ChatDrawerProps) {
@@ -277,6 +279,16 @@ export default function ChatDrawer({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {onOpenFileManager && (
+              <button
+                onClick={onOpenFileManager}
+                title="切换到双栏双向文件互传（自由浏览双方磁盘并指定保存位置）"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-amber-500" />
+                双向文件
+              </button>
+            )}
             {messages.length > 0 && (
               <button
                 onClick={() => void handleClear()}
