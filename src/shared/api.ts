@@ -18,7 +18,11 @@ import type {
   PickedFileInfo,
   PortableClientBundle,
   PreflightReport,
+  RelayHealthResult,
+  RelaySettings,
   RestoreHostResult,
+  ShortCodeClaimResult,
+  ShortCodeDepositResult,
   SmartConnectResult,
   StreamHotkey,
   StreamLaunchConfig,
@@ -58,8 +62,76 @@ export function getSavedHostWanAuthKey(): Promise<string | null> {
   return invoke<string | null>("get_saved_host_wan_auth_key");
 }
 
-export function importAndPairShareCode(rawText: string): Promise<ImportShareCodeResult> {
-  return invoke<ImportShareCodeResult>("import_and_pair_share_code", { rawText });
+export function importAndPairShareCode(
+  rawText: string,
+  relayUrlOverride: string | null = null,
+): Promise<ImportShareCodeResult> {
+  return invoke<ImportShareCodeResult>("import_and_pair_share_code", {
+    rawText,
+    relayUrlOverride,
+  });
+}
+
+export function getRelaySettings(): Promise<RelaySettings> {
+  return invoke<RelaySettings>("get_relay_settings");
+}
+
+export function saveRelaySettings(
+  relayUrl: string,
+  ttlSecs: number | null = null,
+): Promise<RelaySettings> {
+  return invoke<RelaySettings>("save_relay_settings", { relayUrl, ttlSecs });
+}
+
+export function testRelayConnection(
+  relayUrl: string | null = null,
+): Promise<RelayHealthResult> {
+  return invoke<RelayHealthResult>("test_relay_connection", { relayUrl });
+}
+
+export function publishShareShortCode(
+  bundle: PortableClientBundle,
+  relayUrlOverride: string | null = null,
+): Promise<ShortCodeDepositResult> {
+  return invoke<ShortCodeDepositResult>("publish_share_short_code", {
+    bundle,
+    relayUrlOverride,
+  });
+}
+
+export function publishInviteShortCode(
+  inviteCode: string,
+  relayUrlOverride: string | null = null,
+): Promise<ShortCodeDepositResult> {
+  return invoke<ShortCodeDepositResult>("publish_invite_short_code", {
+    inviteCode,
+    relayUrlOverride,
+  });
+}
+
+export function revokeRelayShortCode(
+  slotId: string,
+  relayUrlOverride: string | null = null,
+): Promise<void> {
+  return invoke<void>("revoke_relay_short_code", { slotId, relayUrlOverride });
+}
+
+export function claimRelayShortCode(
+  code: string,
+  relayUrlOverride: string | null = null,
+): Promise<ShortCodeClaimResult> {
+  return invoke<ShortCodeClaimResult>("claim_relay_short_code", {
+    code,
+    relayUrlOverride,
+  });
+}
+
+export function startAuthKeyClipboardWatch(): Promise<void> {
+  return invoke<void>("start_auth_key_clipboard_watch");
+}
+
+export function stopAuthKeyClipboardWatch(): Promise<void> {
+  return invoke<void>("stop_auth_key_clipboard_watch");
 }
 
 export function setWindowTheme(dark: boolean): Promise<void> {

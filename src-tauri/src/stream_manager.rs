@@ -23,6 +23,7 @@ use finedesk_core::engines::pairing_bridge::{
     probe_remote_bridge, send_remote_invite_redeem, send_remote_pair_request,
     send_remote_session_close, unix_now_secs,
 };
+use finedesk_core::engines::relay::{RelayPayloadKind, claim_short_code, normalize_short_code};
 use finedesk_core::engines::tailscale::{ping_tailscale_peer, query_local_tailscale};
 use finedesk_core::model::{DeviceCard, StreamLaunchConfig};
 use finedesk_core::platform::{self, StreamHotkey};
@@ -1170,9 +1171,30 @@ pub async fn silent_pair_with_password(
 pub async fn import_and_pair_share_code_flow(
     app: &AppHandle,
     raw_text: String,
+    relay_url_override: Option<String>,
 ) -> Result<ImportShareCodeResult, String> {
-    emit_import_progress(app, "parse", "正在解析主机专属连接码...", 10);
-    let bundle = crate::commands::host::decode_portable_share_code(raw_text).await?;
+    let resolved_raw_text = if let Some(short_code) = normalize_short_code(&raw_text) {
+        let effective_url = relay_url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::state::load_relay_settings().relay_url);
+        if effective_url.trim().is_empty() {
+            return Err("检测到 8 位短数字码，但尚未配置盲信箱地址。请先在下方填写与主机一致的盲信箱地址，或改贴 300 字离线专属长码。".into());
+        }
+        emit_import_progress(app, "relay", "正在从零知识盲信箱取件并在本地解密 8 位码...", 8);
+        let claimed = claim_short_code(&effective_url, &short_code).await?;
+        if claimed.kind == RelayPayloadKind::Invite {
+            return Err("该 8 位数字码是「临时远程协助码」（断开即失效），请改点主界面右上角「临时远程」输入此 8 位码。".into());
+        }
+        claimed.payload
+    } else {
+        raw_text
+    };
+
+    emit_import_progress(app, "parse", "正在解析主机专属连接码...", 12);
+    let bundle = crate::commands::host::decode_portable_share_code(resolved_raw_text).await?;
     let mut card = bundle.device.clone();
     if card.tailscale_ip.trim().is_empty() {
         return Err("专属连接码缺少主机地址，请确认复制完整。".into());

@@ -15,6 +15,7 @@ use finedesk_core::engines::installer::{
 };
 use finedesk_core::engines::moonlight::launch_emergency_rdp;
 use finedesk_core::engines::negotiator::negotiate_stream_config;
+use finedesk_core::engines::relay::{ShortCodeClaimResult, claim_short_code};
 use finedesk_core::engines::tailscale::{
     TailscalePingResult, ping_tailscale_peer, query_local_tailscale,
 };
@@ -80,8 +81,23 @@ pub fn upsert_saved_device(card: DeviceCard) -> Result<Vec<DeviceCard>, String> 
 pub async fn import_and_pair_share_code(
     app: AppHandle,
     raw_text: String,
+    relay_url_override: Option<String>,
 ) -> Result<ImportShareCodeResult, String> {
-    import_and_pair_share_code_flow(&app, raw_text).await
+    import_and_pair_share_code_flow(&app, raw_text, relay_url_override).await
+}
+
+#[tauri::command]
+pub async fn claim_relay_short_code(
+    code: String,
+    relay_url_override: Option<String>,
+) -> Result<ShortCodeClaimResult, String> {
+    let effective_url = relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::state::load_relay_settings().relay_url);
+    claim_short_code(&effective_url, &code).await
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use finedesk_core::engines::chat::ChatMessage;
 use finedesk_core::engines::file_transfer::IncomingFileReceived;
 use finedesk_core::engines::pairing_bridge::{HostPairingConfig, PairingBridgeState};
+use finedesk_core::engines::relay::RelaySettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveOverlaySession {
@@ -352,6 +354,38 @@ pub fn clear_chat_history_for_peer(peer_ip: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn relay_settings_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("finedesk-data").join("relay-config.json")
+}
+
+pub fn load_relay_settings_at(path: &Path) -> RelaySettings {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RelaySettings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_relay_settings_at(path: &Path, settings: &RelaySettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建盲信箱配置目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("序列化盲信箱配置失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("保存盲信箱配置失败: {e}"))
+}
+
+pub fn load_relay_settings() -> RelaySettings {
+    load_relay_settings_at(&relay_settings_path())
+}
+
+pub fn save_relay_settings(settings: &RelaySettings) -> Result<(), String> {
+    save_relay_settings_at(&relay_settings_path(), settings)
+}
+
 pub struct AppState {
     pub active_session: Mutex<Option<ActiveOverlaySession>>,
     pub managed_stream: Mutex<Option<ManagedStreamProcess>>,
@@ -359,6 +393,7 @@ pub struct AppState {
     pub bridge_listen_ip: Mutex<Option<String>>,
     pub recent_received_files: Mutex<Vec<IncomingFileReceived>>,
     pub active_temp_invite_meta: Mutex<Option<TempInviteShareMeta>>,
+    pub clipboard_watch_stop: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl AppState {
@@ -374,6 +409,7 @@ impl AppState {
             bridge_listen_ip: Mutex::new(None),
             recent_received_files: Mutex::new(Vec::new()),
             active_temp_invite_meta: Mutex::new(None),
+            clipboard_watch_stop: Mutex::new(None),
         }
     }
 }
@@ -417,6 +453,29 @@ mod tests {
             list_saved_peer_password_hosts_at(&tmp),
             vec!["100.68.249.16".to_string()]
         );
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn relay_settings_persist_and_reload() {
+        let tmp = std::env::temp_dir().join(format!(
+            "finedesk_relay_cfg_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let initial = load_relay_settings_at(&tmp);
+        assert_eq!(initial.ttl_secs, 300);
+
+        let custom = RelaySettings {
+            relay_url: "https://relay.example.com".to_string(),
+            ttl_secs: 180,
+        };
+        save_relay_settings_at(&tmp, &custom).unwrap();
+        let reloaded = load_relay_settings_at(&tmp);
+        assert_eq!(reloaded.relay_url, "https://relay.example.com");
+        assert_eq!(reloaded.ttl_secs, 180);
 
         let _ = fs::remove_file(&tmp);
     }

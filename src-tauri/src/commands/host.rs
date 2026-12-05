@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,6 +20,11 @@ use finedesk_core::engines::pairing_bridge::{
     generate_six_digit_password,
 };
 use finedesk_core::engines::preflight::run_host_preflight;
+use finedesk_core::engines::relay::{
+    DEFAULT_RELAY_TTL_SECS, MAX_RELAY_TTL_SECS, MIN_RELAY_TTL_SECS, RelayHealthResult,
+    RelayPayloadKind, RelaySettings, ShortCodeDepositResult, delete_short_code, deposit_short_code,
+    normalize_relay_url, probe_relay_health,
+};
 use finedesk_core::engines::sunshine::{
     SunshineConfigOptions, merge_optimal_sunshine_conf, wait_for_sunshine_ready,
 };
@@ -1766,4 +1773,246 @@ pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, Str
         let _ = app;
         Ok(vec!["当前系统无需隐藏引擎托盘".into()])
     }
+}
+
+// ---------------------------------------------------------------------------
+// P0: Zero-Knowledge 8-Digit Blind Mailbox Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_relay_settings() -> Result<RelaySettings, String> {
+    Ok(crate::state::load_relay_settings())
+}
+
+#[tauri::command]
+pub async fn save_relay_settings(
+    relay_url: String,
+    ttl_secs: Option<u64>,
+) -> Result<RelaySettings, String> {
+    let trimmed = relay_url.trim();
+    let normalized_url = if trimmed.is_empty() {
+        String::new()
+    } else {
+        normalize_relay_url(trimmed)?
+    };
+    let current = crate::state::load_relay_settings();
+    let next = RelaySettings {
+        relay_url: normalized_url,
+        ttl_secs: ttl_secs
+            .unwrap_or(current.ttl_secs)
+            .clamp(MIN_RELAY_TTL_SECS, MAX_RELAY_TTL_SECS),
+    };
+    crate::state::save_relay_settings(&next)?;
+    Ok(next)
+}
+
+#[tauri::command]
+pub async fn test_relay_connection(
+    relay_url: Option<String>,
+) -> Result<RelayHealthResult, String> {
+    let effective = relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::state::load_relay_settings().relay_url);
+    probe_relay_health(&effective).await
+}
+
+#[tauri::command]
+pub async fn publish_share_short_code(
+    bundle: PortableClientBundle,
+    relay_url_override: Option<String>,
+) -> Result<ShortCodeDepositResult, String> {
+    let settings = crate::state::load_relay_settings();
+    let effective_url = relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.relay_url.clone());
+    let share_code = encode_portable_share_code(bundle).await?;
+    let ttl = if settings.ttl_secs >= MIN_RELAY_TTL_SECS {
+        settings.ttl_secs
+    } else {
+        DEFAULT_RELAY_TTL_SECS
+    };
+    deposit_short_code(&effective_url, RelayPayloadKind::Share, &share_code, ttl).await
+}
+
+#[tauri::command]
+pub async fn publish_invite_short_code(
+    invite_code: String,
+    relay_url_override: Option<String>,
+) -> Result<ShortCodeDepositResult, String> {
+    let settings = crate::state::load_relay_settings();
+    let effective_url = relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.relay_url.clone());
+    let ttl = if settings.ttl_secs >= MIN_RELAY_TTL_SECS {
+        settings.ttl_secs
+    } else {
+        DEFAULT_RELAY_TTL_SECS
+    };
+    deposit_short_code(&effective_url, RelayPayloadKind::Invite, &invite_code, ttl).await
+}
+
+#[tauri::command]
+pub async fn revoke_relay_short_code(
+    slot_id: String,
+    relay_url_override: Option<String>,
+) -> Result<(), String> {
+    let effective_url = relay_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::state::load_relay_settings().relay_url);
+    if effective_url.trim().is_empty() {
+        return Ok(());
+    }
+    delete_short_code(&effective_url, &slot_id).await
+}
+
+// ---------------------------------------------------------------------------
+// P1: Lock-Free Clipboard Auto-Capture for Host `tskey-auth-...`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapturedAuthKeyEvent {
+    pub auth_key: String,
+    pub key_preview: String,
+    pub host_tailscale_online: bool,
+    pub host_tailscale_ipv4: Option<String>,
+}
+
+fn mask_auth_key_preview(key: &str) -> String {
+    if key.len() <= 20 {
+        return "tskey-auth-••••".to_string();
+    }
+    let head: String = key.chars().take(15).collect();
+    let tail: String = key.chars().rev().take(4).collect::<String>().chars().rev().collect();
+    format!("{head}••••{tail}")
+}
+
+/// Start a strictly scoped, lock-free clipboard watcher for `tskey-auth-...`:
+/// - Waits ONLY via lock-free `GetClipboardSequenceNumber()` (zero `OpenClipboard` contention).
+/// - Yields `150ms` after any clipboard change so UU Remote / ToDesk / Snipaste / Ditto read first.
+/// - Executes at most one `<0.1ms` read-only snapshot (silent retry if busy) and NEVER calls `EmptyClipboard()`.
+/// - Stops immediately upon capturing a valid `tskey-auth-...` key or when modal closes (max 10 min ceiling).
+#[tauri::command]
+pub async fn start_auth_key_clipboard_watch(app: AppHandle) -> Result<(), String> {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let state = app.state::<AppState>();
+        if let Ok(mut g) = state.clipboard_watch_stop.lock() {
+            if let Some(prev) = g.take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            *g = Some(stop_flag.clone());
+        }
+    }
+
+    let mut last_seq = tokio::task::spawn_blocking(finedesk_core::platform::clipboard_sequence_number)
+        .await
+        .unwrap_or(0);
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.tick().await; // consume initial immediate tick
+
+        while !stop_flag.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
+            ticker.tick().await;
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let cur_seq = tokio::task::spawn_blocking(
+                finedesk_core::platform::clipboard_sequence_number,
+            )
+            .await
+            .unwrap_or(last_seq);
+
+            if cur_seq == last_seq {
+                continue;
+            }
+            last_seq = cur_seq;
+
+            // Mandatory polite yield (150ms) so remote-control / screenshot tools finish first
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Up to 3 brief read-only attempts if clipboard is momentarily busy; never throws or writes
+            let mut captured_text: Option<String> = None;
+            for attempt in 0..3 {
+                let res = tokio::task::spawn_blocking(
+                    finedesk_core::platform::read_clipboard_text_readonly,
+                )
+                .await
+                .unwrap_or(Ok(None));
+                match res {
+                    Ok(opt) => {
+                        captured_text = opt;
+                        break;
+                    }
+                    Err(()) => {
+                        if attempt < 2 && !stop_flag.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref raw) = captured_text {
+                if let Some(valid_key) = finedesk_core::platform::extract_tailscale_auth_key(raw) {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    let _ = crate::state::save_host_wan_auth_key(&valid_key);
+                    let ts = tokio::task::spawn_blocking(query_local_tailscale)
+                        .await
+                        .ok();
+                    let host_online = ts
+                        .as_ref()
+                        .is_some_and(|s| s.installed && s.backend_state == "Running");
+                    let host_ipv4 = ts.and_then(|s| s.self_ipv4);
+
+                    let ev = CapturedAuthKeyEvent {
+                        key_preview: mask_auth_key_preview(&valid_key),
+                        auth_key: valid_key,
+                        host_tailscale_online: host_online,
+                        host_tailscale_ipv4: host_ipv4,
+                    };
+                    let _ = app_bg.emit("host://auth-key-captured", ev);
+                    break;
+                }
+            }
+        }
+
+        // Clear handle if it still points to this watcher
+        let st = app_bg.state::<AppState>();
+        if let Ok(mut g) = st.clipboard_watch_stop.lock() {
+            if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &stop_flag)) {
+                *g = None;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn stop_auth_key_clipboard_watch(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if let Ok(mut g) = state.clipboard_watch_stop.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
 }

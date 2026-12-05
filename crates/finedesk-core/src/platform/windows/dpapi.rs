@@ -164,6 +164,21 @@ pub fn csprng_six_digits() -> String {
     format!("{:06}", (nanos % 900_000) + 100_000)
 }
 
+/// Generate a cryptographically uniform 8-digit code (`00000000`..=`99999999`) via Windows CNG
+/// `BCryptGenRandom` with rejection sampling (zero modulo bias).
+pub fn csprng_eight_digits() -> Result<String, String> {
+    const MODULUS: u32 = 100_000_000;
+    const LIMIT: u32 = (u32::MAX / MODULUS) * MODULUS; // 4_200_000_000
+    let mut bytes = [0u8; 4];
+    loop {
+        fill_csprng_bytes(&mut bytes)?;
+        let val = u32::from_le_bytes(bytes);
+        if val < LIMIT {
+            return Ok(format!("{:08}", val % MODULUS));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

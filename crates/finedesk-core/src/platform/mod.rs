@@ -357,3 +357,84 @@ pub fn random_six_digits() -> String {
         format!("{:06}", (nanos % 900_000) + 100_000)
     }
 }
+
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::fill_csprng_bytes(buf)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("打开系统随机源失败: {e}"))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("读取系统随机源失败: {e}"))
+    }
+}
+
+pub fn random_eight_digits() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::csprng_eight_digits()
+    }
+    #[cfg(not(windows))]
+    {
+        const MODULUS: u32 = 100_000_000;
+        const LIMIT: u32 = (u32::MAX / MODULUS) * MODULUS;
+        let mut bytes = [0u8; 4];
+        loop {
+            fill_random_bytes(&mut bytes)?;
+            let val = u32::from_le_bytes(bytes);
+            if val < LIMIT {
+                return Ok(format!("{:08}", val % MODULUS));
+            }
+        }
+    }
+}
+
+pub fn clipboard_sequence_number() -> u32 {
+    #[cfg(windows)]
+    {
+        windows::clipboard::clipboard_sequence_number()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn read_clipboard_text_readonly() -> Result<Option<String>, ()> {
+    #[cfg(windows)]
+    {
+        windows::clipboard::read_clipboard_text_readonly()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn extract_tailscale_auth_key(text: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::clipboard::extract_tailscale_auth_key(text)
+    }
+    #[cfg(not(windows))]
+    {
+        if text.len() > 512 {
+            return None;
+        }
+        let trimmed = text.trim();
+        if trimmed.starts_with("tskey-auth-")
+            && (20..=256).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+}

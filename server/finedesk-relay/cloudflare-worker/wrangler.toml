@@ -1,0 +1,15 @@
+name = "finedesk-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# 1. Create a KV namespace: `npx wrangler kv namespace create MAILBOX_KV`
+# 2. Replace `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` below with the returned id.
+# 3. Deploy: `npx wrangler deploy`
+# 4. Bind your custom HTTPS domain in Cloudflare Dashboard -> Workers -> Settings -> Domains & Routes.
+[[kv_namespaces]]
+binding = "MAILBOX_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+GET_RATE_LIMIT_PER_MIN = "5"
+PUT_RATE_LIMIT_PER_MIN = "10"

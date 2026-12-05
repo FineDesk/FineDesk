@@ -409,3 +409,41 @@ export interface EngineTrayStatusView {
   tailscale_tray_hidden: boolean;
   all_hidden: boolean;
 }
+
+export type RelayPayloadKind = "share" | "invite";
+
+export interface RelaySettings {
+  relay_url: string;
+  ttl_secs: number;
+}
+
+export interface ShortCodeDepositResult {
+  code: string;
+  formatted_code: string;
+  slot_id: string;
+  kind: RelayPayloadKind;
+  relay_url: string;
+  expires_at_unix: number;
+  ttl_secs: number;
+}
+
+export interface ShortCodeClaimResult {
+  kind: RelayPayloadKind;
+  payload: string;
+  created_at_unix: number;
+}
+
+export interface RelayHealthResult {
+  reachable: boolean;
+  relay_url: string;
+  latency_ms: number;
+  version: number | null;
+  detail: string;
+}
+
+export interface CapturedAuthKeyEvent {
+  auth_key: string;
+  key_preview: string;
+  host_tailscale_online: boolean;
+  host_tailscale_ipv4: string | null;
+}

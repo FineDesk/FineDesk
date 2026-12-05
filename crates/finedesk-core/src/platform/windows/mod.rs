@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod dialog;
 pub mod display;
 pub mod dpapi;

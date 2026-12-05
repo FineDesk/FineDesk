@@ -1,14 +1,31 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Globe,
+  Hash,
   RefreshCw,
+  Server,
   Share2,
   Sparkles,
   X,
 } from "lucide-react";
-import { importAndPairShareCode } from "../shared/api";
+import {
+  getRelaySettings,
+  importAndPairShareCode,
+  saveRelaySettings,
+  testRelayConnection,
+} from "../shared/api";
 import type { HostSetupProgressEvent, TailscaleStatus } from "../shared/types";
+
+function formatTypingShortCode(val: string): string {
+  const trimmed = val.trim();
+  if (trimmed.includes("FD-SHARE:") || trimmed.startsWith("{")) return val;
+  const digits = val.replace(/[^0-9]/g, "").slice(0, 8);
+  if (digits.length > 4) {
+    return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+  }
+  return digits;
+}
 
 export function WanOnboardingModal({
   tailscale,
@@ -27,22 +44,79 @@ export function WanOnboardingModal({
   onShowToast: (text: string, isError?: boolean) => void;
   onClose: () => void;
 }) {
+  const [mode, setMode] = useState<"short" | "long">("short");
+  const [shortCode, setShortCode] = useState("");
   const [shareCode, setShareCode] = useState("");
+  const [relayUrl, setRelayUrl] = useState("");
+  const [editingRelay, setEditingRelay] = useState(false);
+  const [testingRelay, setTestingRelay] = useState(false);
+  const [relayNote, setRelayNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isRunning = Boolean(tailscale?.installed && tailscale?.backend_state === "Running");
 
-  const handleImportCode = async () => {
-    const trimmed = shareCode.trim();
+  useEffect(() => {
+    void getRelaySettings()
+      .then((s) => {
+        setRelayUrl(s.relay_url);
+        setEditingRelay(!s.relay_url.trim());
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleTestAndSaveRelay = async () => {
+    const trimmed = relayUrl.trim();
     if (!trimmed) {
-      setError("请粘贴办公室主机「专属连接码」生成的内容（FD-SHARE:...）");
+      setError("请先填写盲信箱地址（如 https://relay.example.com 或 http://IP:8787）");
+      return;
+    }
+    setError(null);
+    setRelayNote(null);
+    setTestingRelay(true);
+    try {
+      const health = await testRelayConnection(trimmed);
+      if (!health.reachable) {
+        setError(health.detail);
+        return;
+      }
+      const saved = await saveRelaySettings(health.relay_url, null);
+      setRelayUrl(saved.relay_url);
+      setEditingRelay(false);
+      setRelayNote(`✓ ${health.detail}`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setTestingRelay(false);
+    }
+  };
+
+  const handleImportCode = async () => {
+    const input = mode === "short" ? shortCode.trim() : shareCode.trim();
+    if (!input) {
+      setError(
+        mode === "short"
+          ? "请输入主机屏幕上显示的 8 位数字连接码（例如 4829-7316）"
+          : "请粘贴办公室主机「专属连接码」生成的内容（FD-SHARE:...）",
+      );
+      return;
+    }
+    if (mode === "short" && !input.includes("FD-SHARE:") && !relayUrl.trim()) {
+      setError("使用 8 位短数字码前，请先在下方填写与主机一致的盲信箱地址。");
+      setEditingRelay(true);
       return;
     }
     setError(null);
     setBusy(true);
     try {
-      const res = await importAndPairShareCode(trimmed);
+      if (mode === "short" && relayUrl.trim()) {
+        await saveRelaySettings(relayUrl.trim(), null).catch(() => {});
+      }
+      const res = await importAndPairShareCode(
+        input,
+        mode === "short" && relayUrl.trim() ? relayUrl.trim() : null,
+      );
+      setShortCode("");
       setShareCode("");
       onCompleted();
       onShowToast(res.message);
@@ -67,7 +141,7 @@ export function WanOnboardingModal({
                 跨外网一键直连
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                免登录、无托盘 · 主机生成一段专属码，新电脑粘贴即可自动入网并免密配对
+                免登录、无托盘 · 敲 8 位数字码（或粘离线长码）自动入网并免密配对
               </p>
             </div>
           </div>
@@ -82,7 +156,7 @@ export function WanOnboardingModal({
 
         {/* Status Summary Pill */}
         <div
-          className={`mb-4 flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs ${
+          className={`mb-3.5 flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs ${
             isRunning
               ? "border-emerald-200 bg-emerald-50/80 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200"
               : "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-200"
@@ -104,24 +178,146 @@ export function WanOnboardingModal({
           </div>
         </div>
 
-        {/* Single-step Client Paste Box */}
+        {/* Mode Switcher: 8-Digit Short Code (Recommended) vs Offline Long Code */}
         <div className="rounded-2xl border border-blue-200/90 bg-blue-50/45 p-4 dark:border-blue-500/30 dark:bg-blue-500/10">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
-            <Sparkles className="h-4 w-4 text-blue-600" />
-            我要连办公室主机：粘贴专属连接码即可一键免密
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
+              <Sparkles className="h-4 w-4 text-blue-600" />
+              我要连办公室主机（自动入网 + 免密配对）
+            </div>
+            <div className="flex rounded-lg bg-white/90 p-0.5 text-[11px] dark:bg-slate-800">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMode("short");
+                  setError(null);
+                }}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium transition ${
+                  mode === "short"
+                    ? "bg-blue-600 text-white shadow-2xs"
+                    : "text-slate-600 dark:text-slate-300"
+                }`}
+              >
+                <Hash className="h-3 w-3" />8 位短码
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMode("long");
+                  setError(null);
+                }}
+                className={`rounded-md px-2 py-1 font-medium transition ${
+                  mode === "long"
+                    ? "bg-blue-600 text-white shadow-2xs"
+                    : "text-slate-600 dark:text-slate-300"
+                }`}
+              >
+                离线长码
+              </button>
+            </div>
           </div>
-          <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-            在办公室主机点底栏「专属连接码」复制一整段码，粘到这里后将自动完成：<strong>静默入网 → 添加电脑 → 记住密码 → 自动配对</strong>，全程无需登录网页。
-          </p>
-          <textarea
-            rows={3}
-            disabled={busy}
-            value={shareCode}
-            onChange={(e) => setShareCode(e.target.value)}
-            placeholder="在此粘贴办公室主机生成的 FD-SHARE:... 专属连接码"
-            className="mt-2.5 w-full rounded-xl border border-slate-200 bg-white p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
-          />
-          <div className="mt-2.5 flex justify-end">
+
+          {mode === "short" ? (
+            <>
+              <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                输入办公室主机「专属连接码」显示的 <strong>8 位数字</strong>（阅后即焚、零知识端到端加密），无需登微信传长码。
+              </p>
+              <input
+                autoFocus
+                disabled={busy}
+                value={shortCode}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  if (raw.includes("FD-SHARE:")) {
+                    setShareCode(raw);
+                    setMode("long");
+                    return;
+                  }
+                  setShortCode(formatTypingShortCode(raw));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !busy) void handleImportCode();
+                }}
+                placeholder="4829-7316"
+                className="mt-2.5 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-center font-mono text-2xl font-bold tracking-[0.22em] text-slate-900 outline-none placeholder:text-slate-300 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder:text-slate-600"
+              />
+
+              {/* Compact Relay URL bar */}
+              <div className="mt-2.5 rounded-xl border border-slate-200/80 bg-white/85 px-3 py-2 text-[11px] dark:border-slate-700/80 dark:bg-slate-900/70">
+                {!editingRelay && relayUrl.trim() ? (
+                  <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                      <Server className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      <span className="truncate font-mono">盲信箱：{relayUrl}</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setEditingRelay(true)}
+                      className="shrink-0 font-medium text-blue-600 hover:underline dark:text-sky-400"
+                    >
+                      修改
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                      <span className="font-medium">盲信箱地址（需与主机一致）</span>
+                      {relayUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingRelay(false)}
+                          className="text-slate-400 hover:text-slate-600"
+                        >
+                          收起
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        disabled={busy || testingRelay}
+                        value={relayUrl}
+                        onChange={(e) => setRelayUrl(e.target.value)}
+                        placeholder="https://relay.你的域名.com 或 http://IP:8787"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || testingRelay}
+                        onClick={() => void handleTestAndSaveRelay()}
+                        className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        {testingRelay ? "测试中..." : "测试并保存"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {relayNote && (
+                  <div className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                    {relayNote}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                完全不依赖任何盲信箱服务器：粘贴办公室主机复制的 <strong>FD-SHARE:...</strong> 离线长码即可一键入网并配对。
+              </p>
+              <textarea
+                rows={3}
+                disabled={busy}
+                value={shareCode}
+                onChange={(e) => setShareCode(e.target.value)}
+                placeholder="在此粘贴办公室主机生成的 FD-SHARE:... 专属连接码"
+                className="mt-2.5 w-full rounded-xl border border-slate-200 bg-white p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+              />
+            </>
+          )}
+
+          <div className="mt-3 flex justify-end">
             <button
               disabled={busy}
               onClick={() => void handleImportCode()}
@@ -132,7 +328,7 @@ export function WanOnboardingModal({
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              {busy ? "正在入网并自动配对..." : "一键导入并自动配对"}
+              {busy ? "正在解密入网并自动配对..." : "一键导入并自动配对"}
             </button>
           </div>
         </div>
@@ -144,7 +340,7 @@ export function WanOnboardingModal({
               本机是被控主机（如办公室台式机）？
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-              一键生成包含本机连接密码的专属码，发给笔记本粘贴即可免密直连
+              生成 8 位数字短码或离线专属码，新电脑输码即可免密直连
             </div>
           </div>
           <button

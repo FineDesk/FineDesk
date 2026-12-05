@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Clock,
   CloudDownload,
   Copy,
   Download,
@@ -22,6 +23,7 @@ import {
   FolderArchive,
   FolderOpen,
   FolderUp,
+  Hash,
   Headphones,
   KeyRound,
   Laptop,
@@ -40,6 +42,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Server,
   Settings2,
   Share2,
   Shield,
@@ -73,6 +76,7 @@ import {
   getHostSetupOverview,
   getMoonlightRuntimeStatus,
   getReceivedFiles,
+  getRelaySettings,
   getSavedHostWanAuthKey,
   getSavedPeerPasswordHosts,
   getTempInviteStatus,
@@ -81,6 +85,7 @@ import {
   installMoonlightFromLocalZip,
   installMoonlightOnline,
   isStreamActive,
+  joinTailscaleWithAuthKey,
   launchRdpFallback,
   loadSavedDevices,
   oneClickEnableHost,
@@ -93,18 +98,25 @@ import {
   pickLocalFolderToSend,
   pingDeviceLatency,
   previewSunshineConfDiff,
+  publishShareShortCode,
   revealFileInExplorer,
+  revokeRelayShortCode,
   revokeTempInvite,
   runPreflight,
   saveDevices,
+  saveRelaySettings,
   sendFileToDevice,
   setAllowLanPairing,
   setWindowTheme,
   smartConnectDevice,
+  startAuthKeyClipboardWatch,
   stopActiveStream,
+  stopAuthKeyClipboardWatch,
+  testRelayConnection,
   updateHostAccessPassword,
 } from "../shared/api";
 import type {
+  CapturedAuthKeyEvent,
   ChatMessage,
   CheckSeverity,
   DeviceCard,
@@ -125,7 +137,10 @@ import type {
   PickedFileInfo,
   PortableClientBundle,
   PreflightReport,
+  RelayHealthResult,
+  RelaySettings,
   RestoreHostResult,
+  ShortCodeDepositResult,
   StreamStateEvent,
   SunshineDiffPreview,
   TailscalePeerSummary,
@@ -324,12 +339,41 @@ export default function App() {
   const [newMaxHz, setNewMaxHz] = useState("120");
   const [newPreferWindowed, setNewPreferWindowed] = useState(false);
 
-  // Import / Export bundle state
+  // Import / Export bundle & P0 8-Digit Blind Mailbox + P1 Lock-Free Clipboard Auto-Capture state
+  const [importMode, setImportMode] = useState<"short" | "long">("short");
+  const [importShortCode, setImportShortCode] = useState("");
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
+  const [editingImportRelay, setEditingImportRelay] = useState(false);
+  const [importRelayNote, setImportRelayNote] = useState<string | null>(null);
+  const [testingImportRelay, setTestingImportRelay] = useState(false);
+
+  const [relaySettings, setRelaySettings] = useState<RelaySettings>({
+    relay_url: "",
+    ttl_secs: 300,
+  });
+  const [relayUrlDraft, setRelayUrlDraft] = useState("");
+  const [relayTtlDraft, setRelayTtlDraft] = useState(300);
+  const [testingRelay, setTestingRelay] = useState(false);
+  const [savingRelay, setSavingRelay] = useState(false);
+  const [relayHealth, setRelayHealth] = useState<RelayHealthResult | null>(null);
+  const [relayConfigError, setRelayConfigError] = useState<string | null>(null);
+
   const [shareAuthKey, setShareAuthKey] = useState("");
   const [editingShareKey, setEditingShareKey] = useState(false);
   const [exportedBundle, setExportedBundle] = useState<PortableClientBundle | null>(null);
+  const [shareShortCode, setShareShortCode] = useState<ShortCodeDepositResult | null>(null);
+  const [publishingShareShort, setPublishingShareShort] = useState(false);
+  const [shareShortError, setShareShortError] = useState<string | null>(null);
+  const [copiedShortCode, setCopiedShortCode] = useState(false);
+  const [showOfflineLongCode, setShowOfflineLongCode] = useState(false);
+  const [editingShareRelay, setEditingShareRelay] = useState(false);
+  const [shareNowSec, setShareNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+
+  const [watchingClipboard, setWatchingClipboard] = useState(false);
+  const [capturedKeyBanner, setCapturedKeyBanner] = useState<string | null>(null);
+  const [autoJoiningHostWan, setAutoJoiningHostWan] = useState(false);
+
   const [copiedBundle, setCopiedBundle] = useState(false);
   const [copiedRules, setCopiedRules] = useState(false);
 
@@ -379,6 +423,7 @@ export default function App() {
         allChats,
         tempInv,
         traySt,
+        relayCfg,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -392,6 +437,7 @@ export default function App() {
         getAllChatHistories().catch(() => ({}) as Record<string, ChatMessage[]>),
         getTempInviteStatus().catch(() => null),
         getEngineTrayStatus().catch(() => null),
+        getRelaySettings().catch(() => ({ relay_url: "", ttl_secs: 300 })),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -404,6 +450,9 @@ export default function App() {
       setChatHistories(allChats);
       setActiveTempInvite(tempInv);
       setEngineTrayStatus(traySt);
+      setRelaySettings(relayCfg);
+      setRelayUrlDraft(relayCfg.relay_url);
+      setRelayTtlDraft(relayCfg.ttl_secs || 300);
       if (pairing) {
         setCustomHostPwd(pairing.access_password);
         if (pairing.sunshine_username) setSunshineUser(pairing.sunshine_username);
@@ -781,17 +830,163 @@ export default function App() {
     await saveDevices(next);
   };
 
+  const formatTypingShortDigits = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (trimmed.includes("FD-SHARE:") || trimmed.startsWith("{")) return raw;
+    const digits = raw.replace(/[^0-9]/g, "").slice(0, 8);
+    return digits.length > 4 ? `${digits.slice(0, 4)}-${digits.slice(4)}` : digits;
+  };
+
+  const formatMmSs = (expiresAtUnix: number): string => {
+    const diff = Math.max(0, expiresAtUnix - shareNowSec);
+    const m = Math.floor(diff / 60);
+    const s = diff % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  const handleSaveRelayConfig = async (
+    urlOverride?: string,
+    ttlOverride?: number,
+    runHealthCheck = false,
+  ): Promise<RelaySettings | null> => {
+    const url = (urlOverride ?? relayUrlDraft).trim();
+    const ttl = ttlOverride ?? relayTtlDraft;
+    setRelayConfigError(null);
+    setShareShortError(null);
+    setImportError(null);
+    setImportRelayNote(null);
+
+    if (runHealthCheck && url) {
+      setTestingRelay(true);
+      setTestingImportRelay(true);
+      try {
+        const health = await testRelayConnection(url);
+        setRelayHealth(health);
+        if (!health.reachable) {
+          setRelayConfigError(health.detail);
+          setShareShortError(health.detail);
+          setImportError(health.detail);
+          return null;
+        }
+        const saved = await saveRelaySettings(health.relay_url, ttl);
+        setRelaySettings(saved);
+        setRelayUrlDraft(saved.relay_url);
+        setRelayTtlDraft(saved.ttl_secs);
+        setEditingShareRelay(false);
+        setEditingImportRelay(false);
+        setImportRelayNote(`✓ ${health.detail}`);
+        showToast(`盲信箱已连通并保存（${health.latency_ms}ms）`);
+        return saved;
+      } catch (err) {
+        const msg = String(err);
+        setRelayConfigError(msg);
+        setShareShortError(msg);
+        setImportError(msg);
+        return null;
+      } finally {
+        setTestingRelay(false);
+        setTestingImportRelay(false);
+      }
+    }
+
+    setSavingRelay(true);
+    try {
+      const saved = await saveRelaySettings(url, ttl);
+      setRelaySettings(saved);
+      setRelayUrlDraft(saved.relay_url);
+      setRelayTtlDraft(saved.ttl_secs);
+      setEditingShareRelay(false);
+      setEditingImportRelay(false);
+      showToast(saved.relay_url ? "盲信箱地址已保存" : "已清空盲信箱地址（仅用离线长码）");
+      return saved;
+    } catch (err) {
+      const msg = String(err);
+      setRelayConfigError(msg);
+      setShareShortError(msg);
+      return null;
+    } finally {
+      setSavingRelay(false);
+    }
+  };
+
+  const handleTestRelayOnly = async () => {
+    const url = relayUrlDraft.trim();
+    if (!url) {
+      setRelayConfigError("请先填写盲信箱地址");
+      return;
+    }
+    setRelayConfigError(null);
+    setRelayHealth(null);
+    setTestingRelay(true);
+    try {
+      const health = await testRelayConnection(url);
+      setRelayHealth(health);
+      if (!health.reachable) {
+        setRelayConfigError(health.detail);
+      }
+    } catch (err) {
+      setRelayConfigError(String(err));
+    } finally {
+      setTestingRelay(false);
+    }
+  };
+
+  const handlePublishShortCode = async (
+    bundleToPublish: PortableClientBundle,
+    relayUrlOverride?: string,
+  ) => {
+    const effectiveUrl = (relayUrlOverride ?? relaySettings.relay_url).trim();
+    if (!effectiveUrl) return;
+    setPublishingShareShort(true);
+    setShareShortError(null);
+    try {
+      if (shareShortCode) {
+        void revokeRelayShortCode(shareShortCode.slot_id, shareShortCode.relay_url).catch(() => {});
+      }
+      const deposited = await publishShareShortCode(bundleToPublish, effectiveUrl);
+      setShareShortCode(deposited);
+      setShareNowSec(Math.floor(Date.now() / 1000));
+    } catch (err) {
+      setShareShortError(String(err));
+    } finally {
+      setPublishingShareShort(false);
+    }
+  };
+
   const handleImportBundle = async () => {
-    const trimmed = importText.trim();
-    if (!trimmed) {
-      setImportError("请先粘贴从办公室主机「专属连接码」复制的内容。");
+    const raw = importMode === "short" ? importShortCode.trim() : importText.trim();
+    if (!raw) {
+      setImportError(
+        importMode === "short"
+          ? "请输入主机「专属连接码」显示的 8 位数字（例如 4829-7316）"
+          : "请先粘贴从办公室主机「专属连接码」复制的离线长码（FD-SHARE:...）。",
+      );
+      return;
+    }
+    const isLongPaste = raw.includes("FD-SHARE:") || raw.startsWith("{");
+    if (importMode === "short" && !isLongPaste && !relayUrlDraft.trim()) {
+      setImportError("使用 8 位短数字码前，请先在下方填写与主机一致的盲信箱地址。");
+      setEditingImportRelay(true);
       return;
     }
     setImportError(null);
     setImportingWanJoin(true);
-    setHostSetupProgress({ stage: "parse", message: "正在解析专属连接码...", percent: 10 });
+    setHostSetupProgress({
+      stage: "parse",
+      message: isLongPaste ? "正在解析专属连接码..." : "正在从零知识盲信箱解密 8 位数字码...",
+      percent: 10,
+    });
     try {
-      const res = await importAndPairShareCode(trimmed);
+      const effectiveRelay =
+        importMode === "short" && !isLongPaste && relayUrlDraft.trim()
+          ? relayUrlDraft.trim()
+          : null;
+      if (effectiveRelay && effectiveRelay !== relaySettings.relay_url) {
+        const saved = await saveRelaySettings(effectiveRelay, null).catch(() => null);
+        if (saved) setRelaySettings(saved);
+      }
+      const res = await importAndPairShareCode(raw, effectiveRelay);
+      setImportShortCode("");
       setImportText("");
       setShowImportModal(false);
       await refreshAll();
@@ -806,30 +1001,48 @@ export default function App() {
   const handleOpenShareModal = async () => {
     setShowShareModal(true);
     setCopiedBundle(false);
+    setCopiedShortCode(false);
+    setShareShortError(null);
+    setCapturedKeyBanner(null);
+    setShowOfflineLongCode(false);
+
+    const latestRelay = await getRelaySettings().catch(() => relaySettings);
+    setRelaySettings(latestRelay);
+    setRelayUrlDraft(latestRelay.relay_url);
+    setEditingShareRelay(!latestRelay.relay_url.trim());
+
     let keyToUse = shareAuthKey;
     if (!keyToUse.trim()) {
       const saved = await getSavedHostWanAuthKey().catch(() => null);
       if (saved) keyToUse = saved;
     }
     setEditingShareKey(!keyToUse.trim());
-    await handleRegenerateShare(keyToUse);
+    const bundle = await handleRegenerateShare(keyToUse, undefined, false);
+    if (bundle && latestRelay.relay_url.trim()) {
+      void handlePublishShortCode(bundle, latestRelay.relay_url);
+    }
   };
 
-  const handleRegenerateShare = async (authKeyVal: string) => {
+  const handleRegenerateShare = async (
+    authKeyVal: string,
+    reportOverride?: PreflightReport,
+    republishShort = true,
+  ): Promise<PortableClientBundle | null> => {
     setShareAuthKey(authKeyVal);
-    if (!report) return;
+    const activeReport = reportOverride ?? report;
+    if (!activeReport) return null;
     const hostCard: DeviceCard = {
-      id: `host-${report.profile.hostname}`,
-      name: report.profile.tailscale.self_hostname || report.profile.hostname,
-      tailscale_ip: report.profile.tailscale.self_ipv4 || primaryLanIp || "192.168.1.100",
+      id: `host-${activeReport.profile.hostname}`,
+      name: activeReport.profile.tailscale.self_hostname || activeReport.profile.hostname,
+      tailscale_ip: activeReport.profile.tailscale.self_ipv4 || primaryLanIp || "192.168.1.100",
       app_name: "Desktop",
-      host_max_refresh_hz: report.profile.primary_max_refresh_hz || 120,
+      host_max_refresh_hz: activeReport.profile.primary_max_refresh_hz || 120,
       preferred_width: 1920,
       preferred_height: 1080,
-      target_fps: report.recommended_client_fps || 120,
+      target_fps: activeReport.recommended_client_fps || 120,
       bitrate_kbps: 60000,
       yuv444: true,
-      rdp_fallback_enabled: report.profile.rdp.enabled_in_registry,
+      rdp_fallback_enabled: activeReport.profile.rdp.enabled_in_registry,
     };
     const bundle = await exportPortableBundle(
       hostCard,
@@ -839,7 +1052,84 @@ export default function App() {
     setExportedBundle(bundle);
     const code = await encodePortableShareCode(bundle).catch(() => "");
     setExportedShareCode(code);
+    if (republishShort && relaySettings.relay_url.trim()) {
+      void handlePublishShortCode(bundle, relaySettings.relay_url);
+    }
+    return bundle;
   };
+
+  // Countdown tick while Host Share Modal displays an active 8-digit short code
+  useEffect(() => {
+    if (!showShareModal || !shareShortCode) return;
+    const timer = window.setInterval(() => {
+      setShareNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [showShareModal, shareShortCode]);
+
+  // P1: Strictly scoped lock-free clipboard auto-capture ONLY while Share Modal needs an AuthKey
+  useEffect(() => {
+    if (!showShareModal || (!editingShareKey && shareAuthKey.trim().length > 0)) {
+      if (watchingClipboard) {
+        setWatchingClipboard(false);
+        void stopAuthKeyClipboardWatch().catch(() => {});
+      }
+      return;
+    }
+
+    let active = true;
+    setWatchingClipboard(true);
+    void startAuthKeyClipboardWatch().catch(() => {});
+
+    const unlisten = listen<CapturedAuthKeyEvent>("host://auth-key-captured", (ev) => {
+      if (!active) return;
+      const { auth_key, key_preview, host_tailscale_online } = ev.payload;
+      setWatchingClipboard(false);
+      setShareAuthKey(auth_key);
+      setEditingShareKey(false);
+
+      if (!host_tailscale_online) {
+        // Host itself has not joined Tailscale yet -> silently auto-join using the captured Reusable key!
+        setAutoJoiningHostWan(true);
+        setCapturedKeyBanner(
+          `✓ 已无锁自动捕获密钥（${key_preview}），正在自动为本机完成静默入网并生成专属码...`,
+        );
+        void joinTailscaleWithAuthKey(auth_key)
+          .then(async (tsSt) => {
+            const freshReport = await runPreflight().catch(() => null);
+            if (freshReport) setReport(freshReport);
+            const bundle = await handleRegenerateShare(auth_key, freshReport ?? undefined, true);
+            setCapturedKeyBanner(
+              `✓ 已自动捕获密钥（${key_preview}）并完成本机静默入网（${tsSt.self_ipv4 ?? "已在线"}）！`,
+            );
+            showToast("跨外网密钥已自动捕获，本机已静默入网并刷新专属码！");
+            if (bundle && relaySettings.relay_url.trim() && !shareShortCode) {
+              void handlePublishShortCode(bundle, relaySettings.relay_url);
+            }
+          })
+          .catch(async (err) => {
+            await handleRegenerateShare(auth_key, undefined, true);
+            setCapturedKeyBanner(
+              `✓ 已捕获密钥并 DPAPI 保存（本机自动入网提示：${String(err)}）`,
+            );
+          })
+          .finally(() => {
+            setAutoJoiningHostWan(false);
+          });
+      } else {
+        setCapturedKeyBanner(`✓ 已无锁自动捕获密钥（${key_preview}），已加密保存并更新专属码！`);
+        void handleRegenerateShare(auth_key, undefined, true);
+        showToast("已无锁自动捕获跨外网密钥并更新专属码！");
+      }
+    });
+
+    return () => {
+      active = false;
+      setWatchingClipboard(false);
+      void stopAuthKeyClipboardWatch().catch(() => {});
+      void unlisten.then((fn) => fn());
+    };
+  }, [showShareModal, editingShareKey]);
 
   // Unified one-click smart connect (zero install popup, auto-detects pairing!)
   const handleSmartConnect = async (card: DeviceCard) => {
@@ -1814,12 +2104,14 @@ export default function App() {
                 <button
                   onClick={() => {
                     setImportError(null);
+                    setImportRelayNote(null);
+                    setEditingImportRelay(!relaySettings.relay_url.trim());
                     setShowImportModal(true);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  <Download className="h-3.5 w-3.5" />
-                  粘贴专属码
+                  <Hash className="h-3.5 w-3.5 text-blue-600" />
+                  输入连接码
                 </button>
                 <button
                   onClick={() => openAddDeviceDialog()}
@@ -1841,7 +2133,7 @@ export default function App() {
                   还没有可连接的电脑
                 </div>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  在同局域网点「添加电脑」输入局域网 IP 即可直连，或点「粘贴专属码」粘贴办公室主机专属码一键跨网免密配对。
+                  在同局域网点「添加电脑」输入局域网 IP 即可直连，或点「输入连接码」手敲 8 位短码 / 粘贴离线专属码一键跨网免密配对。
                 </p>
               </div>
             ) : (
@@ -2224,6 +2516,73 @@ export default function App() {
                     ? "已全静默"
                     : "一键隐藏引擎托盘"}
               </button>
+            </div>
+
+            {/* P0: Zero-Knowledge 8-Digit Blind Mailbox Configuration Card */}
+            <div className="rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+                    <Server className="h-4 w-4 text-blue-600" />
+                    <span>8 位短码零知识盲信箱（免微信传长码）</span>
+                    {relaySettings.relay_url ? (
+                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                        已启用
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        未配置（离线长码可用）
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    仅暂存本地 Argon2id + AES-256-GCM 加密后的 ≤ 2 KB 密文（阅后即焚、不碰画面流量），支持自建 Cloudflare Worker、腾讯云 EdgeOne 或国内轻量机（源码见 <code className="font-mono">server/finedesk-relay/</code>）。
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                <input
+                  value={relayUrlDraft}
+                  onChange={(e) => setRelayUrlDraft(e.target.value)}
+                  placeholder="https://relay.你的域名.com 或 http://服务器IP:8787"
+                  className="min-w-[240px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                />
+                <select
+                  value={relayTtlDraft}
+                  onChange={(e) => setRelayTtlDraft(Number(e.target.value))}
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs text-slate-700 outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <option value={180}>3 分钟过期</option>
+                  <option value={300}>5 分钟过期（推荐）</option>
+                  <option value={600}>10 分钟过期</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={testingRelay || savingRelay}
+                  onClick={() => void handleTestRelayOnly()}
+                  className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  {testingRelay ? "测试中..." : "测试连通性"}
+                </button>
+                <button
+                  type="button"
+                  disabled={testingRelay || savingRelay}
+                  onClick={() => void handleSaveRelayConfig(relayUrlDraft, relayTtlDraft, false)}
+                  className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                >
+                  {savingRelay ? "保存中..." : "保存配置"}
+                </button>
+              </div>
+
+              {relayHealth && relayHealth.reachable && (
+                <p className="mt-2 text-xs text-emerald-600 dark:text-emerald-400">
+                  ✓ {relayHealth.detail}（协议 v{relayHealth.version ?? 1}）
+                </p>
+              )}
+              {relayConfigError && (
+                <p className="mt-2 text-xs text-rose-500">{relayConfigError}</p>
+              )}
             </div>
 
             <div className="flex items-center justify-between rounded-2xl border border-slate-200/85 bg-white p-4 dark:border-slate-800 dark:bg-slate-900/70">
@@ -3451,12 +3810,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: One-Shot Exclusive Share Code Import (Auto WAN Join + Save Password + Auto Pair!) */}
+      {/* Modal: Unified 8-Digit Short Code & Offline Exclusive Share Code Import */}
       {showImportModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-base font-semibold">粘贴专属连接码（一键免密）</h2>
+              <h2 className="text-base font-semibold">输入连接码（一键免密直连）</h2>
               <button
                 disabled={importingWanJoin}
                 onClick={() => setShowImportModal(false)}
@@ -3465,17 +3824,137 @@ export default function App() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              粘贴办公室主机底栏「专属连接码」复制的 <strong>FD-SHARE:...</strong> 内容，将自动完成：<strong>静默跨网入网 → 添加电脑 → 加密记住密码 → 自动配对</strong>，完成后直接一键免密直连。
-            </p>
-            <textarea
-              rows={5}
-              disabled={importingWanJoin}
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              placeholder="在此粘贴 FD-SHARE:... 专属连接码"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
-            />
+
+            <div className="mb-3 flex rounded-xl bg-slate-100 p-1 text-xs dark:bg-slate-800">
+              <button
+                type="button"
+                disabled={importingWanJoin}
+                onClick={() => {
+                  setImportMode("short");
+                  setImportError(null);
+                }}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
+                  importMode === "short"
+                    ? "bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-sky-300"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <Hash className="h-3.5 w-3.5" />8 位短数字码（推荐）
+              </button>
+              <button
+                type="button"
+                disabled={importingWanJoin}
+                onClick={() => {
+                  setImportMode("long");
+                  setImportError(null);
+                }}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
+                  importMode === "long"
+                    ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white"
+                    : "text-slate-500 dark:text-slate-400"
+                }`}
+              >
+                <Download className="h-3.5 w-3.5" />
+                离线长码兜底
+              </button>
+            </div>
+
+            {importMode === "short" ? (
+              <>
+                <p className="mb-2.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  手敲办公室主机「专属连接码」显示的 <strong>8 位数字</strong>，将本地解密并自动完成：<strong>静默入网 → 添加电脑 → 记住密码 → 自动配对</strong>。
+                </p>
+                <input
+                  autoFocus
+                  disabled={importingWanJoin}
+                  value={importShortCode}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v.includes("FD-SHARE:") || v.trim().startsWith("{")) {
+                      setImportText(v);
+                      setImportMode("long");
+                      return;
+                    }
+                    setImportShortCode(formatTypingShortDigits(v));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !importingWanJoin) void handleImportBundle();
+                  }}
+                  placeholder="4829-7316"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3.5 text-center font-mono text-2xl font-bold tracking-[0.24em] text-slate-900 outline-none placeholder:text-slate-300 focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:placeholder:text-slate-600 dark:focus:bg-slate-900"
+                />
+
+                <div className="mt-2.5 rounded-xl border border-slate-200/80 bg-slate-50/75 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-800/50">
+                  {!editingImportRelay && relayUrlDraft.trim() ? (
+                    <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                        <Server className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                        <span className="truncate font-mono">盲信箱：{relayUrlDraft}</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={importingWanJoin}
+                        onClick={() => setEditingImportRelay(true)}
+                        className="shrink-0 font-medium text-blue-600 hover:underline dark:text-sky-400"
+                      >
+                        修改
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
+                        <span className="font-medium">盲信箱地址（需与主机一致）</span>
+                        {relayUrlDraft.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingImportRelay(false)}
+                            className="text-slate-400 hover:text-slate-600"
+                          >
+                            收起
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          disabled={importingWanJoin || testingImportRelay}
+                          value={relayUrlDraft}
+                          onChange={(e) => setRelayUrlDraft(e.target.value)}
+                          placeholder="https://relay.你的域名.com 或 http://IP:8787"
+                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+                        />
+                        <button
+                          type="button"
+                          disabled={importingWanJoin || testingImportRelay}
+                          onClick={() => void handleSaveRelayConfig(relayUrlDraft, undefined, true)}
+                          className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          {testingImportRelay ? "测试中..." : "测试并保存"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {importRelayNote && (
+                    <div className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                      {importRelayNote}
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  无需任何中转服务器：粘贴办公室主机底栏「专属连接码」复制的 <strong>FD-SHARE:...</strong> 离线长码即可一键自动入网并免密配对。
+                </p>
+                <textarea
+                  rows={4}
+                  disabled={importingWanJoin}
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  placeholder="在此粘贴 FD-SHARE:... 专属连接码"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
+                />
+              </>
+            )}
 
             {importingWanJoin && hostSetupProgress && (
               <div className="mt-3 space-y-1 rounded-xl bg-blue-50/80 p-3 dark:bg-blue-500/15">
@@ -3859,46 +4338,74 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Host Exclusive Share Code */}
+      {/* Modal: Host Exclusive Share Code (P0 8-Digit Short Code + P1 Lock-Free Clipboard Auto-Capture) */}
       {showShareModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-base font-semibold">本机专属连接码（一码免密直连）</h2>
+              <h2 className="text-base font-semibold">本机专属连接码（8 位短码 / 离线一码直连）</h2>
               <button
+                disabled={autoJoiningHostWan}
                 onClick={() => setShowShareModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-40 dark:hover:bg-slate-800"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。复制到笔记本「粘贴专属码」即可一键自动完成配对与免密直连。
+              已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。新电脑输入 8 位数字（或离线长码）即可免账号一键直连。
             </p>
+
+            {/* P1: Cross-Internet AuthKey Auto-Capture + Auto Host Silent Join */}
             {shareAuthKey.trim() && !editingShareKey ? (
-              <div className="mb-3 flex items-center justify-between rounded-xl border border-emerald-200/90 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
-                <span>✓ 已加密记住跨外网密钥（笔记本粘贴即自动入网，全程免登录）</span>
-                <button
-                  type="button"
-                  onClick={() => setEditingShareKey(true)}
-                  className="ml-2 shrink-0 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
-                >
-                  更换密钥
-                </button>
+              <div className="mb-3 rounded-xl border border-emerald-200/90 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    {capturedKeyBanner ??
+                      "✓ 已加密记住跨外网密钥（新电脑输码即自动入网，全程免登录）"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={autoJoiningHostWan}
+                    onClick={() => {
+                      setCapturedKeyBanner(null);
+                      setEditingShareKey(true);
+                    }}
+                    className="ml-2 shrink-0 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                  >
+                    更换密钥
+                  </button>
+                </div>
+                {autoJoiningHostWan && hostSetupProgress && (
+                  <div className="mt-2 space-y-1">
+                    <div className="flex justify-between text-[11px] text-blue-700 dark:text-sky-300">
+                      <span>{hostSetupProgress.message}</span>
+                      <span>{hostSetupProgress.percent}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/70 dark:bg-slate-700">
+                      <div
+                        className="h-full rounded-full bg-blue-600 transition-all"
+                        style={{ width: `${hostSetupProgress.percent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="mb-3 rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
                   <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                    跨外网免登录密钥（仅跨外网需填一次，填后自动隐藏）
+                    跨外网免登录密钥（仅跨外网需绑一次，复制即自动捕获）
                   </label>
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        void openExternalUrl("https://login.tailscale.com/admin/settings/keys")
-                      }
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                      onClick={() => {
+                        void startAuthKeyClipboardWatch().catch(() => {});
+                        setWatchingClipboard(true);
+                        void openExternalUrl("https://login.tailscale.com/admin/settings/keys");
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500"
                     >
                       <ExternalLink className="h-3 w-3" />
                       去生成 Reusable 密钥
@@ -3914,50 +4421,214 @@ export default function App() {
                     )}
                   </div>
                 </div>
-                <input
+                  <input
                   type="password"
                   value={shareAuthKey}
-                  onChange={(e) => void handleRegenerateShare(e.target.value)}
-                  placeholder="粘贴 tskey-auth-...（同局域网可留空；跨外网/手机热点连本机请填一次）"
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    const looksComplete =
+                      v.trim() === "" ||
+                      (v.trim().startsWith("tskey-auth-") && v.trim().length >= 24);
+                    void handleRegenerateShare(v, undefined, looksComplete);
+                  }}
+                  placeholder="在网页勾选 Reusable → Generate → Copy 即可自动捕获，或手动粘贴 tskey-auth-..."
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
                 />
+                {watchingClipboard && (
+                  <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    无锁自动监听中：浏览器点 Copy 后自动捕获并静默入网（零剪贴板冲突，绝不改写剪贴板）
+                  </div>
+                )}
                 {!shareAuthKey.trim() && (
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
-                    提示：当前未填跨外网密钥——仅支持同局域网直连。若需手机热点/异地跨网免登录直连，请在上方点「去生成 Reusable 密钥」（勾选 Reusable）粘贴一次即可。
+                  <p className="mt-1 text-[11px] leading-relaxed text-amber-700 dark:text-amber-300">
+                    提示：留空仅支持同局域网直连；跨外网/手机热点请点右上角去生成一次 Reusable 密钥。
                   </p>
                 )}
               </div>
             )}
-            {exportedBundle && (
-              <>
-                <div className="mb-2.5 flex flex-wrap gap-1.5 text-[11px]">
-                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                    ✓ 已集成连接密码（免密配对）
-                  </span>
-                  {exportedBundle.tailscale_auth_key && (
-                    <span className="rounded-full bg-blue-50 px-2.5 py-0.5 font-medium text-blue-700 dark:bg-blue-500/15 dark:text-sky-300">
-                      ✓ 已集成跨网密钥（免浏览器入网）
-                    </span>
+
+            {/* P0: Prominent 8-Digit Short Numeric Code Box */}
+            <div className="mb-3 rounded-2xl border border-blue-200/90 bg-blue-50/55 p-3.5 dark:border-blue-500/35 dark:bg-blue-500/10">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                  <Hash className="h-4 w-4 text-blue-600" />8 位短数字连接码（零知识加密 · 阅后即焚）
+                </span>
+                {relaySettings.relay_url && !editingShareRelay && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingShareRelay(true)}
+                    className="text-[11px] font-medium text-blue-600 hover:underline dark:text-sky-400"
+                  >
+                    切换盲信箱
+                  </button>
+                )}
+              </div>
+
+              {relaySettings.relay_url && !editingShareRelay ? (
+                <div className="mt-2.5">
+                  {shareShortCode && shareNowSec < shareShortCode.expires_at_unix ? (
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-blue-200/80 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-900">
+                      <div>
+                        <div className="font-mono text-3xl font-bold tracking-[0.22em] text-blue-700 dark:text-sky-300">
+                          {shareShortCode.formatted_code}
+                        </div>
+                        <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3 text-blue-500" />
+                            剩余 {formatMmSs(shareShortCode.expires_at_unix)}
+                          </span>
+                          <span>· 取件一次即自动销毁</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await navigator.clipboard.writeText(shareShortCode.formatted_code);
+                            setCopiedShortCode(true);
+                            setTimeout(() => setCopiedShortCode(false), 1800);
+                            showToast("已复制 8 位数字码（5 分钟有效、阅后即焚）");
+                          }}
+                          className="inline-flex items-center justify-center gap-1 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+                        >
+                          {copiedShortCode ? (
+                            <Check className="h-3.5 w-3.5" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedShortCode ? "已复制" : "复制 8 位码"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={publishingShareShort || !exportedBundle}
+                          onClick={() =>
+                            exportedBundle && void handlePublishShortCode(exportedBundle)
+                          }
+                          className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${publishingShareShort ? "animate-spin" : ""}`}
+                          />
+                          重摇新码
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between rounded-xl border border-blue-200/70 bg-white px-3.5 py-2.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        {publishingShareShort
+                          ? "正在本地 Argon2id + AES-256-GCM 加密并上传..."
+                          : shareShortCode
+                            ? "上次 8 位短码已过期，点击重新生成"
+                            : "点击一键生成 8 位数字码"}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={publishingShareShort || !exportedBundle}
+                        onClick={() =>
+                          exportedBundle && void handlePublishShortCode(exportedBundle)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${publishingShareShort ? "animate-spin" : ""}`}
+                        />
+                        {publishingShareShort ? "生成中..." : "生成 8 位数字码"}
+                      </button>
+                    </div>
                   )}
+                  <div className="mt-1.5 truncate font-mono text-[10px] text-slate-400">
+                    盲信箱：{relaySettings.relay_url}
+                  </div>
                 </div>
-                <pre className="max-h-32 overflow-auto break-all whitespace-pre-wrap rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-emerald-300">
-                  {exportedShareCode || JSON.stringify(exportedBundle, null, 2)}
-                </pre>
-              </>
+              ) : (
+                <div className="mt-2 space-y-2">
+                  <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                    填写你的盲信箱地址（Cloudflare Worker / EdgeOne / 自建 Rust `IP:8787`），即可把 300 字长码加密成 8 位数字，新电脑直接手敲连入。
+                  </p>
+                  <div className="flex gap-1.5">
+                    <input
+                      disabled={testingRelay || savingRelay}
+                      value={relayUrlDraft}
+                      onChange={(e) => setRelayUrlDraft(e.target.value)}
+                      placeholder="https://relay.你的域名.com 或 http://IP:8787"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={testingRelay || savingRelay}
+                      onClick={async () => {
+                        const saved = await handleSaveRelayConfig(relayUrlDraft, undefined, true);
+                        if (saved && exportedBundle) {
+                          void handlePublishShortCode(exportedBundle, saved.relay_url);
+                        }
+                      }}
+                      className="shrink-0 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    >
+                      {testingRelay ? "测试中..." : "测试并生成 8 位码"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {shareShortError && (
+                <p className="mt-2 text-[11px] text-rose-500">{shareShortError}</p>
+              )}
+            </div>
+
+            {/* Offline Long Code Fallback (Always Available, Zero Server Dependency) */}
+            {exportedBundle && (
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      离线专属长码（零服务器兜底）
+                    </span>
+                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      ✓ 含密码
+                    </span>
+                    {exportedBundle.tailscale_auth_key && (
+                      <span className="rounded-full bg-blue-50 px-2 py-0.5 font-medium text-blue-700 dark:bg-blue-500/15 dark:text-sky-300">
+                        ✓ 含跨网密钥
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowOfflineLongCode((v) => !v)}
+                    className="shrink-0 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    {showOfflineLongCode ? "收起内容" : "查看长码"}
+                  </button>
+                </div>
+                {showOfflineLongCode && (
+                  <pre className="mt-2 max-h-24 overflow-auto break-all whitespace-pre-wrap rounded-xl bg-slate-900 p-2.5 font-mono text-[10px] text-emerald-300">
+                    {exportedShareCode || JSON.stringify(exportedBundle, null, 2)}
+                  </pre>
+                )}
+              </div>
             )}
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                onClick={() => setShowShareModal(false)}
-                className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                关闭
-              </button>
+
+            <div className="mt-4 flex items-center justify-between gap-2">
               <button
                 onClick={() => void handleCopyBundle(false)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500"
+                disabled={!exportedBundle}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
-                {copiedBundle ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedBundle ? "已复制专属连接码" : "复制专属连接码"}
+                {copiedBundle ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedBundle ? "已复制离线长码" : "复制离线长码"}
+              </button>
+              <button
+                disabled={autoJoiningHostWan}
+                onClick={() => setShowShareModal(false)}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-700 dark:hover:bg-slate-600"
+              >
+                完成
               </button>
             </div>
           </div>
