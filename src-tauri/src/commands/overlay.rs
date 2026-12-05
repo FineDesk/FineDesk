@@ -1,13 +1,53 @@
-use std::time::Duration;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use finedesk_core::engines::pairing_bridge::{RemoteTypeTextResponse, send_remote_type_text};
+use finedesk_core::engines::pairing_bridge::{
+    PAIRING_BRIDGE_PORT, RemoteTypeTextResponse, open_remote_mic_tcp_stream, send_remote_type_text,
+};
 use finedesk_core::platform::{self, StreamHotkey};
 
 use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window, set_overlay_voice_active};
 use crate::state::{ActiveOverlaySession, AppState, load_peer_access_password};
 use crate::stream_manager::stop_managed_stream;
+
+static ACTIVE_CLIENT_MIC_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MicPassthroughState {
+    pub active: bool,
+    pub level: u8,
+    pub error: Option<String>,
+}
+
+pub fn is_remote_mic_active() -> bool {
+    ACTIVE_CLIENT_MIC_STOP
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|f| !f.load(Ordering::Relaxed)))
+        .unwrap_or(false)
+}
+
+pub fn stop_remote_mic_passthrough(app: &AppHandle) {
+    if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
+        if let Some(flag) = g.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    let _ = app.emit_to(
+        OVERLAY_LABEL,
+        "overlay://mic-state",
+        MicPassthroughState {
+            active: false,
+            level: 0,
+            error: None,
+        },
+    );
+}
 
 #[tauri::command]
 pub async fn trigger_overlay_hotkey(
@@ -185,4 +225,139 @@ pub async fn send_remote_voice_text(
     tokio::time::sleep(Duration::from_millis(45)).await;
 
     send_remote_type_text(&host_ip, &password, &clean, press_enter).await
+}
+
+#[tauri::command]
+pub async fn get_remote_mic_state() -> Result<MicPassthroughState, String> {
+    Ok(MicPassthroughState {
+        active: is_remote_mic_active(),
+        level: 0,
+        error: None,
+    })
+}
+
+/// Route A: Real-time client->host virtual microphone passthrough toggle.
+/// Streams 48kHz mono 16-bit PCM via WASAPI over `:47995/v1/mic-stream` into host's VB-CABLE.
+#[tauri::command]
+pub async fn toggle_remote_mic_passthrough(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<MicPassthroughState, String> {
+    if !enabled {
+        stop_remote_mic_passthrough(&app);
+        let pid = app
+            .state::<AppState>()
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.pid));
+        if let Some(p) = pid {
+            let _ = platform::focus_window_by_pid(p);
+        }
+        return Ok(MicPassthroughState {
+            active: false,
+            level: 0,
+            error: None,
+        });
+    }
+
+    // Stop any previous capture cleanly first
+    stop_remote_mic_passthrough(&app);
+
+    let (is_preview, host_ip, ephemeral_pwd, stream_pid) = {
+        let state = app.state::<AppState>();
+        let sess = state.active_session.lock().ok().and_then(|g| g.clone());
+        let (preview, ip) = match sess {
+            Some(s) => (s.is_preview_mode, s.host_ip),
+            None => (true, String::new()),
+        };
+        let (ephem, pid) = state
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|p| (p.ephemeral_close_password.clone(), Some(p.pid)))
+            })
+            .unwrap_or((None, None));
+        (preview, ip, ephem, pid)
+    };
+
+    if is_preview {
+        return Err("当前为样式预览模式，请先真实连接一台电脑后再开启麦克风透传。".to_string());
+    }
+    if host_ip.trim().is_empty() {
+        return Err("未检测到活动远程会话".to_string());
+    }
+
+    let password = ephemeral_pwd
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| load_peer_access_password(&host_ip))
+        .ok_or_else(|| "尚未保存该主机的连接密码，请先导入 8 位专属连接码或完成配对。".to_string())?;
+
+    let ip_connect = host_ip.clone();
+    let pwd_connect = password.clone();
+    let mut tcp = tokio::task::spawn_blocking(move || {
+        open_remote_mic_tcp_stream(&ip_connect, PAIRING_BRIDGE_PORT, &pwd_connect)
+    })
+    .await
+    .map_err(|e| format!("建立麦克风通道任务异常: {e}"))??;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
+        *g = Some(stop_flag.clone());
+    }
+
+    let initial_state = MicPassthroughState {
+        active: true,
+        level: 0,
+        error: None,
+    };
+    let _ = app.emit_to(OVERLAY_LABEL, "overlay://mic-state", initial_state.clone());
+
+    // Return keyboard/mouse focus immediately to Moonlight stream so user can click remote mic icon right away
+    if let Some(pid) = stream_pid {
+        let _ = platform::focus_window_by_pid(pid);
+    }
+
+    let app_bg = app.clone();
+    let worker_stop = stop_flag.clone();
+    std::thread::spawn(move || {
+        let mut last_emit = Instant::now();
+        let res = platform::run_client_mic_capture(worker_stop.clone(), |frame, level| {
+            tcp.write_all(frame)
+                .map_err(|e| format!("麦克风实时音频通道中断: {e}"))?;
+            if last_emit.elapsed() >= Duration::from_millis(160) {
+                last_emit = Instant::now();
+                let _ = app_bg.emit_to(
+                    OVERLAY_LABEL,
+                    "overlay://mic-state",
+                    MicPassthroughState {
+                        active: true,
+                        level,
+                        error: None,
+                    },
+                );
+            }
+            Ok(())
+        });
+
+        worker_stop.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
+            if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &worker_stop)) {
+                *g = None;
+            }
+        }
+        let _ = app_bg.emit_to(
+            OVERLAY_LABEL,
+            "overlay://mic-state",
+            MicPassthroughState {
+                active: false,
+                level: 0,
+                error: res.err(),
+            },
+        );
+    });
+
+    Ok(initial_state)
 }

@@ -7,8 +7,8 @@ use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::stop_managed_stream;
 
 pub const OVERLAY_LABEL: &str = "overlay";
-const OVERLAY_WIDTH: f64 = 780.0;
-const OVERLAY_HEIGHT: f64 = 56.0;
+const OVERLAY_WIDTH: f64 = 640.0;
+const OVERLAY_HEIGHT: f64 = 52.0;
 const OVERLAY_VOICE_HEIGHT: f64 = 178.0;
 
 static OVERLAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +183,23 @@ pub fn spawn_overlay_window(
                         let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", true);
                         continue;
                     }
+                    "toggle_mic" => {
+                        let app_mic = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let next = !crate::commands::overlay::is_remote_mic_active();
+                            let _ = crate::commands::overlay::toggle_remote_mic_passthrough(
+                                app_mic, next,
+                            )
+                            .await;
+                        });
+                        last_active = tokio::time::Instant::now() + Duration::from_secs(2);
+                        expanded = true;
+                        raise_window_topmost(&ov);
+                        let _ = ov.set_ignore_cursor_events(false);
+                        let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", true);
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        continue;
+                    }
                     "voice_input" => {
                         let next_voice = !OVERLAY_VOICE_ACTIVE.load(Ordering::SeqCst);
                         last_active = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -212,9 +229,10 @@ pub fn spawn_overlay_window(
                 _ => (fallback_left, fallback_right, OVERLAY_HEIGHT as i32),
             };
             if let Some((cx, cy)) = finedesk_core::platform::get_cursor_position() {
-                let in_top_trigger = cy <= 10 && cx >= (left - 60) && cx <= (right + 60);
+                // Tight trigger zone matching only the visible top-center capsule (minimizes dual-cursor area)
+                let in_top_trigger = cy <= 6 && cx >= left && cx <= right;
                 let in_expanded_zone =
-                    expanded && cy <= (height + 24) && cx >= (left - 24) && cx <= (right + 24);
+                    expanded && cy <= (height + 8) && cx >= left && cx <= right;
 
                 if pinned || in_top_trigger || in_expanded_zone {
                     last_active = tokio::time::Instant::now();
@@ -226,11 +244,21 @@ pub fn spawn_overlay_window(
                     }
                 } else if expanded
                     && tokio::time::Instant::now().saturating_duration_since(last_active)
-                        >= Duration::from_secs(3)
+                        >= Duration::from_millis(1100)
                 {
                     expanded = false;
                     let _ = ov.set_ignore_cursor_events(true);
                     let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", false);
+                    // Return focus cleanly to Moonlight so local system cursor disappears immediately
+                    let target_pid = app_handle
+                        .state::<AppState>()
+                        .managed_stream
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|p| p.pid));
+                    if let Some(pid) = target_pid {
+                        let _ = finedesk_core::platform::focus_window_by_pid(pid);
+                    }
                 }
             } else if !pinned && expanded && tick_idx >= 120 {
                 // Fallback only if `GetCursorPos` is denied (non-interactive session)

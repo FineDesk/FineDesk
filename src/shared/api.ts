@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
+  AudioEnvironmentStatus,
   ChatMessage,
   DeviceCard,
   DiagnosticExportResult,
@@ -11,6 +12,7 @@ import type {
   HostSetupOverview,
   ImportShareCodeResult,
   IncomingFileReceived,
+  MicPassthroughState,
   MoonlightRuntimeStatus,
   OneClickHostResult,
   PairLaunchInfo,
@@ -491,4 +493,24 @@ export function sendRemoteVoiceText(
     pressEnter,
     keepOpen,
   });
+}
+
+export function getRemoteMicState(): Promise<MicPassthroughState> {
+  return invoke<MicPassthroughState>("get_remote_mic_state");
+}
+
+export function toggleRemoteMicPassthrough(enabled: boolean): Promise<MicPassthroughState> {
+  return invoke<MicPassthroughState>("toggle_remote_mic_passthrough", { enabled });
+}
+
+export function getLocalAudioStatus(): Promise<AudioEnvironmentStatus> {
+  return invoke<AudioEnvironmentStatus>("get_local_audio_status");
+}
+
+export function openWindowsSoundSettings(): Promise<void> {
+  return invoke<void>("open_windows_sound_settings");
+}
+
+export function installVbcableVirtualMic(): Promise<string> {
+  return invoke<string>("install_vbcable_virtual_mic");
 }

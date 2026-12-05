@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -22,7 +24,16 @@ use crate::engines::sunshine_api::{
 pub const PAIRING_BRIDGE_PORT: u16 = 47995;
 pub const TEMP_INVITE_PREFIX: &str = "FD-INVITE:";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+const MAX_JSON_BODY_BYTES: usize = 512 * 1024;
+const MAX_CLIPBOARD_SYNC_BYTES: usize = 384 * 1024;
+
+static ACTIVE_HOST_MIC_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+pub fn clipboard_text_sha256(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 pub fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -775,6 +786,12 @@ where
         return Ok(());
     }
 
+    // 2b. Real-time client->host virtual microphone PCM passthrough stream (Route A)
+    if method == "POST" && path_and_query == "/v1/mic-stream" {
+        handle_streaming_mic_passthrough(stream, leftover_body, &headers, peer, &state).await;
+        return Ok(());
+    }
+
     // 3. Standard JSON endpoints (finish reading Content-Length if fragmented)
     let content_len = headers
         .get("content-length")
@@ -821,6 +838,26 @@ where
             handle_chat_message_request(body, peer.ip(), &state, on_chat_received.as_ref())
         }
         ("POST", "/v1/type-text") => handle_type_text_request(body, peer.ip(), &state).await,
+        ("POST", "/v1/clipboard-push") => {
+            handle_clipboard_push_request(body, peer.ip(), &state).await
+        }
+        ("POST", "/v1/clipboard-pull") => {
+            handle_clipboard_pull_request(body, peer.ip(), &state).await
+        }
+        ("GET", "/v1/audio-status") => {
+            let st = tokio::task::spawn_blocking(crate::platform::probe_audio_environment)
+                .await
+                .unwrap_or(crate::platform::AudioEnvironmentStatus {
+                    default_playback_name: None,
+                    playback_hijacked_by: None,
+                    default_capture_name: None,
+                    virtual_mic_render_name: None,
+                    virtual_mic_capture_name: None,
+                    virtual_mic_ready: false,
+                    default_mic_is_virtual: false,
+                });
+            ("200 OK", serde_json::to_string(&st).unwrap_or_default())
+        }
         ("GET", p) if p.starts_with("/v1/pair-status?id=") => {
             let req_id = p.trim_start_matches("/v1/pair-status?id=");
             if let Some(entry) = state.get_request(req_id) {
@@ -1689,6 +1726,524 @@ pub async fn send_remote_type_text_on_port(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardPushPayload {
+    pub access_password: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardPushResponse {
+    pub status: String,
+    pub seq: u32,
+    pub hash: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardPullPayload {
+    pub access_password: String,
+    pub since_seq: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardPullResponse {
+    pub status: String,
+    pub changed: bool,
+    pub seq: u32,
+    pub text: Option<String>,
+    pub hash: Option<String>,
+    pub message: String,
+}
+
+async fn handle_clipboard_push_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: ClipboardPushPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&ClipboardPushResponse {
+                    status: "error".into(),
+                    seq: 0,
+                    hash: String::new(),
+                    message: "无效的剪贴板推送格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&ClipboardPushResponse {
+                status: "rejected".into(),
+                seq: 0,
+                hash: String::new(),
+                message: "密码错误次数过多".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    if matches!(
+        state.authenticate_password(&payload.access_password, peer_ip),
+        PasswordAuthKind::Invalid
+    ) {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&ClipboardPushResponse {
+                status: "rejected".into(),
+                seq: 0,
+                hash: String::new(),
+                message: "连接密码不正确".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    if payload.text.len() > MAX_CLIPBOARD_SYNC_BYTES {
+        return (
+            "413 Payload Too Large",
+            serde_json::to_string(&ClipboardPushResponse {
+                status: "error".into(),
+                seq: 0,
+                hash: String::new(),
+                message: "剪贴板文本超出 384KB 同步上限".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    let hash = clipboard_text_sha256(&payload.text);
+    #[cfg(test)]
+    let write_res: Result<u32, String> = Ok(crate::platform::clipboard_sequence_number().wrapping_add(1));
+    #[cfg(not(test))]
+    let write_res: Result<u32, String> = {
+        let text = payload.text;
+        tokio::task::spawn_blocking(move || crate::platform::write_clipboard_text(&text))
+            .await
+            .map_err(|e| format!("写入剪贴板任务异常: {e}"))
+            .and_then(|r| r)
+    };
+
+    match write_res {
+        Ok(seq) => (
+            "200 OK",
+            serde_json::to_string(&ClipboardPushResponse {
+                status: "ok".into(),
+                seq,
+                hash,
+                message: "已同步至被控机剪贴板".into(),
+            })
+            .unwrap_or_default(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            serde_json::to_string(&ClipboardPushResponse {
+                status: "error".into(),
+                seq: 0,
+                hash: String::new(),
+                message: err,
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+async fn handle_clipboard_pull_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: ClipboardPullPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&ClipboardPullResponse {
+                    status: "error".into(),
+                    changed: false,
+                    seq: 0,
+                    text: None,
+                    hash: None,
+                    message: "无效的剪贴板拉取格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&ClipboardPullResponse {
+                status: "rejected".into(),
+                changed: false,
+                seq: 0,
+                text: None,
+                hash: None,
+                message: "密码错误次数过多".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    if matches!(
+        state.authenticate_password(&payload.access_password, peer_ip),
+        PasswordAuthKind::Invalid
+    ) {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&ClipboardPullResponse {
+                status: "rejected".into(),
+                changed: false,
+                seq: 0,
+                text: None,
+                hash: None,
+                message: "连接密码不正确".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    let seq = crate::platform::clipboard_sequence_number();
+    if payload.since_seq != 0 && seq == payload.since_seq {
+        return (
+            "200 OK",
+            serde_json::to_string(&ClipboardPullResponse {
+                status: "ok".into(),
+                changed: false,
+                seq,
+                text: None,
+                hash: None,
+                message: "无变化".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let read_res = tokio::task::spawn_blocking(crate::platform::read_clipboard_text_sync)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+
+    match read_res {
+        Some(text) if !text.is_empty() && text.len() <= MAX_CLIPBOARD_SYNC_BYTES => {
+            let hash = clipboard_text_sha256(&text);
+            (
+                "200 OK",
+                serde_json::to_string(&ClipboardPullResponse {
+                    status: "ok".into(),
+                    changed: true,
+                    seq,
+                    text: Some(text),
+                    hash: Some(hash),
+                    message: "已读取最新剪贴板文本".into(),
+                })
+                .unwrap_or_default(),
+            )
+        }
+        _ => (
+            "200 OK",
+            serde_json::to_string(&ClipboardPullResponse {
+                status: "ok".into(),
+                changed: false,
+                seq,
+                text: None,
+                hash: None,
+                message: "无文本内容".into(),
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+pub async fn push_remote_clipboard(
+    host_ip: &str,
+    access_password: &str,
+    text: &str,
+) -> Result<ClipboardPushResponse, String> {
+    push_remote_clipboard_on_port(host_ip, PAIRING_BRIDGE_PORT, access_password, text).await
+}
+
+pub async fn push_remote_clipboard_on_port(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    text: &str,
+) -> Result<ClipboardPushResponse, String> {
+    let client = build_bridge_client(4)?;
+    let url = format!("http://{}:{}/v1/clipboard-push", host_ip.trim(), port);
+    let body = serde_json::to_string(&ClipboardPushPayload {
+        access_password: access_password.trim().to_string(),
+        text: text.to_string(),
+    })
+    .map_err(|e| format!("序列化剪贴板推送失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("推送剪贴板失败: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let parsed: ClipboardPushResponse =
+        serde_json::from_str(&raw).map_err(|_| format!("HTTP {status}"))?;
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
+    }
+}
+
+pub async fn pull_remote_clipboard(
+    host_ip: &str,
+    access_password: &str,
+    since_seq: u32,
+) -> Result<ClipboardPullResponse, String> {
+    pull_remote_clipboard_on_port(host_ip, PAIRING_BRIDGE_PORT, access_password, since_seq).await
+}
+
+pub async fn pull_remote_clipboard_on_port(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    since_seq: u32,
+) -> Result<ClipboardPullResponse, String> {
+    let client = build_bridge_client(4)?;
+    let url = format!("http://{}:{}/v1/clipboard-pull", host_ip.trim(), port);
+    let body = serde_json::to_string(&ClipboardPullPayload {
+        access_password: access_password.trim().to_string(),
+        since_seq,
+    })
+    .map_err(|e| format!("序列化剪贴板拉取失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("拉取剪贴板失败: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let parsed: ClipboardPullResponse =
+        serde_json::from_str(&raw).map_err(|_| format!("HTTP {status}"))?;
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
+    }
+}
+
+pub async fn probe_remote_audio_status(
+    host_ip: &str,
+) -> Option<crate::platform::AudioEnvironmentStatus> {
+    let client = build_bridge_client(3).ok()?;
+    let url = format!(
+        "http://{}:{}/v1/audio-status",
+        host_ip.trim(),
+        PAIRING_BRIDGE_PORT
+    );
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let raw = resp.text().await.ok()?;
+    serde_json::from_str::<crate::platform::AudioEnvironmentStatus>(&raw).ok()
+}
+
+/// Real-time client->host virtual microphone PCM passthrough handler (`POST /v1/mic-stream`).
+async fn handle_streaming_mic_passthrough(
+    mut stream: TcpStream,
+    leftover_body: &[u8],
+    headers: &HashMap<String, String>,
+    peer: SocketAddr,
+    state: &PairingBridgeState,
+) {
+    let _ = stream.set_nodelay(true);
+    let password = headers
+        .get("x-finedesk-password")
+        .map(|s| s.trim())
+        .unwrap_or("");
+
+    if state.is_rate_limited(peer.ip()) {
+        let _ = write_simple_http_json(
+            &mut stream,
+            "429 Too Many Requests",
+            r#"{"status":"rejected","message":"密码错误次数过多，请 1 分钟后再试"}"#,
+        )
+        .await;
+        return;
+    }
+
+    if matches!(
+        state.authenticate_password(password, peer.ip()),
+        PasswordAuthKind::Invalid
+    ) {
+        state.record_auth_failure(peer.ip());
+        let _ = write_simple_http_json(
+            &mut stream,
+            "403 Forbidden",
+            r#"{"status":"rejected","message":"连接密码不正确，无法建立麦克风通道"}"#,
+        )
+        .await;
+        return;
+    }
+    state.clear_auth_failure(peer.ip());
+
+    #[cfg(not(test))]
+    let audio_env = tokio::task::spawn_blocking(crate::platform::probe_audio_environment)
+        .await
+        .ok();
+    #[cfg(not(test))]
+    if !audio_env.as_ref().is_some_and(|e| e.virtual_mic_ready) {
+        let _ = write_simple_http_json(
+            &mut stream,
+            "412 Precondition Failed",
+            r#"{"status":"missing_driver","message":"VIRTUAL_MIC_MISSING: 被控机尚未安装免费虚拟麦克风驱动（VB-CABLE），请先在被控机 FineDesk 高级诊断点击「一键安装虚拟麦克风」。"}"#,
+        )
+        .await;
+        return;
+    }
+
+    // Preempt any previous active mic stream cleanly
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut g) = ACTIVE_HOST_MIC_STOP.lock() {
+        if let Some(prev) = g.replace(stop_flag.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+
+    #[cfg(not(test))]
+    {
+        let player_stop = stop_flag.clone();
+        std::thread::spawn(move || {
+            let _ = crate::platform::run_host_virtual_mic_playback(rx, player_stop);
+        });
+    }
+    #[cfg(test)]
+    let _rx_keep = rx;
+
+    let ready_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nREADY\n";
+    if stream.write_all(ready_resp.as_bytes()).await.is_err() {
+        stop_flag.store(true, Ordering::SeqCst);
+        return;
+    }
+    let _ = stream.flush().await;
+
+    if !leftover_body.is_empty() {
+        let _ = tx.try_send(leftover_body.to_vec());
+    }
+
+    let mut buf = [0u8; 3840];
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(25), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                // Drop oldest/overflow frames rather than stalling TCP read so latency stays < 40ms
+                let _ = tx.try_send(buf[..n].to_vec());
+            }
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+}
+
+async fn write_simple_http_json(stream: &mut TcpStream, status_line: &str, json_body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// Connect to remote FineDesk host `:47995/v1/mic-stream`, verify auth & virtual mic driver,
+/// and return a raw blocking `std::net::TcpStream` ready to stream 48kHz mono 16-bit PCM frames.
+pub fn open_remote_mic_tcp_stream(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+) -> Result<std::net::TcpStream, String> {
+    use std::io::{Read, Write};
+    let addr = format!("{}:{}", host_ip.trim(), port);
+    let mut tcp = std::net::TcpStream::connect(&addr)
+        .map_err(|e| format!("无法连接被控端 FineDesk 音频通道（{addr}）：{e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(4)));
+
+    let req = format!(
+        "POST /v1/mic-stream HTTP/1.1\r\nHost: {}\r\nX-FineDesk-Password: {}\r\nX-FineDesk-Sample-Rate: 48000\r\nX-FineDesk-Channels: 1\r\nConnection: close\r\n\r\n",
+        host_ip.trim(),
+        access_password.trim()
+    );
+    tcp.write_all(req.as_bytes())
+        .map_err(|e| format!("发送麦克风握手请求失败: {e}"))?;
+    tcp.flush()
+        .map_err(|e| format!("刷新麦克风握手失败: {e}"))?;
+
+    // Read HTTP response header + first line cleanly
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+    let header_end = loop {
+        let n = tcp
+            .read(&mut tmp)
+            .map_err(|e| format!("等待被控端麦克风通道回应失败: {e}"))?;
+        if n == 0 {
+            return Err("被控端提前关闭了麦克风通道（请确认被控端已更新至最新版 FineDesk）".into());
+        }
+        resp_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&resp_buf) {
+            break pos;
+        }
+        if resp_buf.len() > 4096 {
+            return Err("被控端音频通道返回了异常响应头".into());
+        }
+    };
+
+    let head = String::from_utf8_lossy(&resp_buf[..header_end]);
+    let status_line = head.lines().next().unwrap_or("");
+    if status_line.contains(" 200 ") {
+        let _ = tcp.set_read_timeout(None);
+        return Ok(tcp);
+    }
+
+    // Read remaining JSON error body cleanly
+    let mut body_bytes = resp_buf[header_end + 4..].to_vec();
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(400)));
+    while let Ok(n) = tcp.read(&mut tmp) {
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&tmp[..n]);
+        if body_bytes.len() > 4096 {
+            break;
+        }
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+        if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
+            return Err(msg.to_string());
+        }
+    }
+    if status_line.contains("404") {
+        return Err("被控端 FineDesk 版本较旧，暂不支持实时虚拟麦克风透传，请同步更新被控端".into());
+    }
+    Err(format!("开启远程麦克风失败：{status_line}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2188,6 +2743,37 @@ mod tests {
             .unwrap();
         assert_eq!(ok_type.status, "ok");
         assert_eq!(ok_type.injected_chars, "你好 FineDesk，语音输入测试！".chars().count());
+
+        // 6. Bidirectional clipboard sync endpoints enforce auth & return hash/seq
+        assert!(push_remote_clipboard_on_port("127.0.0.1", port, "000000", "secret").await.is_err());
+        let pushed = push_remote_clipboard_on_port("127.0.0.1", port, "999888", "跨机剪贴板同步测试 ABC")
+            .await
+            .unwrap();
+        assert_eq!(pushed.status, "ok");
+        assert_eq!(pushed.hash, clipboard_text_sha256("跨机剪贴板同步测试 ABC"));
+
+        let pulled = pull_remote_clipboard_on_port("127.0.0.1", port, "999888", 0)
+            .await
+            .unwrap();
+        assert_eq!(pulled.status, "ok");
+
+        // 7. Real-time virtual mic stream endpoint rejects wrong password & accepts valid auth handshake
+        let bad_mic = tokio::task::spawn_blocking(move || {
+            open_remote_mic_tcp_stream("127.0.0.1", port, "000000")
+        })
+        .await
+        .unwrap();
+        assert!(bad_mic.is_err());
+
+        let mut mic_sock = tokio::task::spawn_blocking(move || {
+            open_remote_mic_tcp_stream("127.0.0.1", port, "999888")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        use std::io::Write;
+        mic_sock.write_all(&[0u8; 1920]).unwrap();
+        drop(mic_sock);
 
         server_task.abort();
     }

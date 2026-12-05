@@ -2016,3 +2016,54 @@ pub async fn stop_auth_key_clipboard_watch(app: AppHandle) -> Result<(), String>
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn get_local_audio_status() -> Result<finedesk_core::platform::AudioEnvironmentStatus, String> {
+    tokio::task::spawn_blocking(finedesk_core::platform::probe_audio_environment)
+        .await
+        .map_err(|e| format!("检测本机音频设备失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn open_windows_sound_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:sound"])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("打开 Windows 声音设置失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Download official VB-CABLE free signed Windows virtual audio driver pack to `finedesk-data/drivers/vbcable`
+/// (staying off C: drive), extract it, and launch `VBCABLE_Setup_x64.exe` with standard Windows UAC prompt.
+#[tauri::command]
+pub async fn install_vbcable_virtual_mic() -> Result<String, String> {
+    let base_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let driver_dir = base_dir.join("finedesk-data").join("drivers").join("vbcable");
+    let setup_exe = finedesk_core::platform::download_and_extract_vbcable(&driver_dir).await?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let exe_s = setup_exe.to_string_lossy().replace('\'', "''");
+        let dir_s = driver_dir.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "Start-Process -FilePath '{}' -WorkingDirectory '{}' -Verb RunAs",
+            exe_s, dir_s
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("拉起 VB-CABLE 安装向导失败: {e}"))?;
+    }
+
+    Ok("已拉起 VB-CABLE 官方虚拟麦克风安装程序！请在弹出的窗口中点击「Install Driver」，安装后点「刷新音频状态」并在系统声音设置中将默认麦克风选为 CABLE Output。".to_string())
+}

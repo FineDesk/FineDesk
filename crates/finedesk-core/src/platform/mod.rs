@@ -415,6 +415,29 @@ pub fn read_clipboard_text_readonly() -> Result<Option<String>, ()> {
     }
 }
 
+pub fn read_clipboard_text_sync() -> Result<Option<String>, ()> {
+    #[cfg(windows)]
+    {
+        windows::clipboard::read_clipboard_text_sync()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<u32, String> {
+    #[cfg(windows)]
+    {
+        windows::clipboard::write_clipboard_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("剪贴板同步目前仅支持 Windows。".to_string())
+    }
+}
+
 pub fn extract_tailscale_auth_key(text: &str) -> Option<String> {
     #[cfg(windows)]
     {
@@ -460,6 +483,144 @@ pub fn trigger_windows_voice_typing() -> Result<(), String> {
     {
         Err("系统原生语音键入（Win+H）仅支持 Windows 客户端。".to_string())
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AudioEnvironmentStatus {
+    pub default_playback_name: Option<String>,
+    pub playback_hijacked_by: Option<String>,
+    pub default_capture_name: Option<String>,
+    pub virtual_mic_render_name: Option<String>,
+    pub virtual_mic_capture_name: Option<String>,
+    pub virtual_mic_ready: bool,
+    pub default_mic_is_virtual: bool,
+}
+
+pub const VBCABLE_OFFICIAL_ZIP_URL: &str =
+    "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
+pub const VBCABLE_OFFICIAL_PAGE_URL: &str = "https://vb-audio.com/Cable/";
+
+pub fn probe_audio_environment() -> AudioEnvironmentStatus {
+    #[cfg(windows)]
+    {
+        let st = windows::audio_mic::probe_audio_environment();
+        AudioEnvironmentStatus {
+            default_playback_name: st.default_playback_name,
+            playback_hijacked_by: st.playback_hijacked_by,
+            default_capture_name: st.default_capture_name,
+            virtual_mic_render_name: st.virtual_mic_render_name,
+            virtual_mic_capture_name: st.virtual_mic_capture_name,
+            virtual_mic_ready: st.virtual_mic_ready,
+            default_mic_is_virtual: st.default_mic_is_virtual,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        AudioEnvironmentStatus {
+            default_playback_name: None,
+            playback_hijacked_by: None,
+            default_capture_name: None,
+            virtual_mic_render_name: None,
+            virtual_mic_capture_name: None,
+            virtual_mic_ready: false,
+            default_mic_is_virtual: false,
+        }
+    }
+}
+
+pub fn run_client_mic_capture<F>(
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u8) -> Result<(), String>,
+{
+    #[cfg(windows)]
+    {
+        windows::audio_mic::run_client_mic_capture(stop_flag, on_frame)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stop_flag, on_frame);
+        Err("实时麦克风透传目前仅支持 Windows。".to_string())
+    }
+}
+
+pub fn run_host_virtual_mic_playback(
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::run_host_virtual_mic_playback(rx, stop_flag)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (rx, stop_flag);
+        Err("虚拟麦克风驱动回放目前仅支持 Windows。".to_string())
+    }
+}
+
+pub async fn download_and_extract_vbcable(driver_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(driver_dir).map_err(|e| format!("创建驱动缓存目录失败: {e}"))?;
+    let setup_exe = driver_dir.join("VBCABLE_Setup_x64.exe");
+    if setup_exe.exists() {
+        return Ok(setup_exe);
+    }
+
+    let zip_path = driver_dir.join("VBCABLE_Driver_Pack46.zip");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent("FineDesk/0.1")
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+    let resp = client
+        .get(VBCABLE_OFFICIAL_ZIP_URL)
+        .send()
+        .await
+        .map_err(|e| format!("下载 VB-CABLE 官方驱动失败，请检查网络：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载 VB-CABLE 官方驱动失败：HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取驱动安装包失败: {e}"))?;
+    std::fs::write(&zip_path, &bytes).map_err(|e| format!("保存驱动压缩包失败: {e}"))?;
+
+    let dir_clone = driver_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let file = std::fs::File::open(&zip_path)
+            .map_err(|e| format!("打开 VB-CABLE 压缩包失败: {e}"))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("解压 VB-CABLE 驱动包失败: {e}"))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let target = dir_clone.join(rel);
+            if entry.is_dir() {
+                let _ = std::fs::create_dir_all(&target);
+            } else {
+                if let Some(p) = target.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let mut out = std::fs::File::create(&target)
+                    .map_err(|e| format!("写入驱动文件失败: {e}"))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("解压驱动文件失败: {e}"))?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("解压任务异常: {e}"))??;
+
+    if !setup_exe.exists() {
+        return Err("解压完成但未找到 VBCABLE_Setup_x64.exe，请访问 vb-audio.com/Cable 手动安装".into());
+    }
+    Ok(setup_exe)
 }
 
 pub fn focus_window_by_pid(pid: u32) -> bool {

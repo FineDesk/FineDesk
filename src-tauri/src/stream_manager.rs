@@ -19,9 +19,9 @@ use finedesk_core::engines::moonlight::{
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
-    PairRequestPayload, decode_temp_invite_code, is_rfc1918_lan_v4, poll_remote_pair_status,
-    probe_remote_bridge, send_remote_invite_redeem, send_remote_pair_request,
-    send_remote_session_close, unix_now_secs,
+    PairRequestPayload, clipboard_text_sha256, decode_temp_invite_code, is_rfc1918_lan_v4,
+    poll_remote_pair_status, probe_remote_bridge, pull_remote_clipboard, push_remote_clipboard,
+    send_remote_invite_redeem, send_remote_pair_request, send_remote_session_close, unix_now_secs,
 };
 use finedesk_core::engines::relay::{RelayPayloadKind, claim_short_code, normalize_short_code};
 use finedesk_core::engines::tailscale::{ping_tailscale_peer, query_local_tailscale};
@@ -675,12 +675,27 @@ pub async fn start_managed_stream_with_options(
         },
     );
 
+    // Spawn automatic lock-free bidirectional clipboard sync bound strictly to this stream lifetime
+    let clipboard_stop = Arc::new(AtomicBool::new(false));
+    let clip_pwd = ephemeral_close_password
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::state::load_peer_access_password(&cfg.host));
+    if let Some(sync_pwd) = clip_pwd {
+        let sync_ip = cfg.host.clone();
+        let sync_stop = clipboard_stop.clone();
+        tauri::async_runtime::spawn(async move {
+            run_bidirectional_clipboard_sync(sync_ip, sync_pwd, sync_stop).await;
+        });
+    }
+
     // Spawn lifecycle monitor: exits overlay when remote viewer exits + keeps FineDesk title/icon + refreshes live P2P RTT
     let app_handle = app.clone();
     let host_ip = cfg.host.clone();
     let exit_ephemeral_pwd = ephemeral_close_password;
     let exit_cleanup_ini = cleanup_ini_on_exit;
     let monitor_title = branded_title;
+    let exit_clip_stop = clipboard_stop;
     tauri::async_runtime::spawn(async move {
         let mut tick_count: u32 = 0;
         let mut interval = tokio::time::interval(Duration::from_millis(500));
@@ -719,6 +734,8 @@ pub async fn start_managed_stream_with_options(
             };
 
             if !still_running {
+                exit_clip_stop.store(true, Ordering::SeqCst);
+                crate::commands::overlay::stop_remote_mic_passthrough(&app_handle);
                 let ip_to_close = host_ip.clone();
                 let pwd_override = exit_ephemeral_pwd.clone();
                 let do_clean_ini = exit_cleanup_ini;
@@ -782,6 +799,93 @@ pub async fn start_managed_stream_with_options(
     Ok(cfg)
 }
 
+/// Lock-free bidirectional text clipboard synchronization active ONLY while a remote stream runs.
+/// Uses Win32 `GetClipboardSequenceNumber()` + SHA-256 hash deduplication so neither side enters
+/// a feedback loop or contends with clipboard managers like Snipaste / Ditto.
+async fn run_bidirectional_clipboard_sync(
+    host_ip: String,
+    password: String,
+    stop_flag: Arc<AtomicBool>,
+) {
+    // Capture initial baseline on both ends so pre-existing clipboard text isn't clobbered on connect
+    let mut last_local_seq = platform::clipboard_sequence_number();
+    let mut last_synced_hash = tokio::task::spawn_blocking(platform::read_clipboard_text_sync)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+        .map(|t| clipboard_text_sha256(&t))
+        .unwrap_or_default();
+
+    let mut last_host_seq = pull_remote_clipboard(&host_ip, &password, 0)
+        .await
+        .map(|r| r.seq)
+        .unwrap_or(0);
+
+    let mut tick: u32 = 0;
+    let mut ticker = tokio::time::interval(Duration::from_millis(350));
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        ticker.tick().await;
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        tick = tick.wrapping_add(1);
+
+        // 1. Local -> Remote push (lock-free sequence check first)
+        let cur_local_seq = platform::clipboard_sequence_number();
+        if cur_local_seq != last_local_seq {
+            last_local_seq = cur_local_seq;
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let local_text = tokio::task::spawn_blocking(platform::read_clipboard_text_sync)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            if let Some(txt) = local_text {
+                if !txt.is_empty() {
+                    let h = clipboard_text_sha256(&txt);
+                    if h != last_synced_hash {
+                        if let Ok(resp) = push_remote_clipboard(&host_ip, &password, &txt).await {
+                            last_synced_hash = h;
+                            if resp.seq != 0 {
+                                last_host_seq = resp.seq;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Remote -> Local pull (every ~700ms; remote side is lock-free unless its seq changed)
+        if tick % 2 == 0 {
+            if let Ok(resp) = pull_remote_clipboard(&host_ip, &password, last_host_seq).await {
+                if resp.seq != 0 {
+                    last_host_seq = resp.seq;
+                }
+                if resp.changed {
+                    if let (Some(txt), Some(h)) = (resp.text, resp.hash) {
+                        if !txt.is_empty() && h != last_synced_hash {
+                            let write_txt = txt.clone();
+                            if let Ok(Ok(new_seq)) = tokio::task::spawn_blocking(move || {
+                                platform::write_clipboard_text(&write_txt)
+                            })
+                            .await
+                            {
+                                last_local_seq = new_seq;
+                                last_synced_hash = h;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Best-effort headless notification to the remote FineDesk host (`:47995/v1/session-close`)
 /// so Sunshine closes its paused `Desktop` app immediately without popping up Moonlight's Qt GUI.
 async fn notify_host_session_close(host_ip: &str, ephemeral_password: Option<&str>) {
@@ -797,6 +901,7 @@ async fn notify_host_session_close(host_ip: &str, ephemeral_password: Option<&st
 /// Gracefully terminate the active Moonlight stream and immediately notify the remote FineDesk host
 /// to close its paused Desktop app so the Host never stays stuck in "后台挂起".
 pub async fn stop_managed_stream(app: &AppHandle) -> Result<(), String> {
+    crate::commands::overlay::stop_remote_mic_passthrough(app);
     let target_info: Option<(u32, String, Option<String>, bool)> = {
         let state = app.state::<AppState>();
         let guard = state

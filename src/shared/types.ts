@@ -453,3 +453,19 @@ export interface RemoteTypeTextResponse {
   injected_chars: number;
   message: string;
 }
+
+export interface AudioEnvironmentStatus {
+  default_playback_name: string | null;
+  playback_hijacked_by: string | null;
+  default_capture_name: string | null;
+  virtual_mic_render_name: string | null;
+  virtual_mic_capture_name: string | null;
+  virtual_mic_ready: boolean;
+  default_mic_is_virtual: boolean;
+}
+
+export interface MicPassthroughState {
+  active: boolean;
+  level: number;
+  error: string | null;
+}

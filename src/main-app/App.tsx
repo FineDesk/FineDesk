@@ -29,6 +29,7 @@ import {
   Lock,
   Maximize2,
   MessageSquare,
+  Mic,
   Monitor,
   Moon,
   MoreHorizontal,
@@ -73,6 +74,7 @@ import {
   getHostIncomingSessionStatus,
   getHostPairingStatus,
   getHostSetupOverview,
+  getLocalAudioStatus,
   getMoonlightRuntimeStatus,
   getReceivedFiles,
   getRelaySettings,
@@ -82,6 +84,7 @@ import {
   inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
+  installVbcableVirtualMic,
   isStreamActive,
   joinTailscaleWithAuthKey,
   launchRdpFallback,
@@ -91,6 +94,7 @@ import {
   openExternalUrl,
   openOverlayPreview,
   openReceivedFilesDir,
+  openWindowsSoundSettings,
   pairHostDevice,
   pickLocalFilesToSend,
   pickLocalFolderToSend,
@@ -114,6 +118,7 @@ import {
   updateHostAccessPassword,
 } from "../shared/api";
 import type {
+  AudioEnvironmentStatus,
   CapturedAuthKeyEvent,
   ChatMessage,
   CheckSeverity,
@@ -170,11 +175,11 @@ const QUALITY_PRESETS: Record<
   },
   office: {
     label: "超清",
-    bitrateKbps: 50000,
+    bitrateKbps: 35000,
     yuv444: true,
     maxFps: null,
-    desc: "50M · 4:4:4 · 文字锐利 1:1（推荐）",
-    tooltip: "超清档：50 Mbps · HEVC 4:4:4 · 原生高刷（跨外网文字锐利 1:1 黄金档）",
+    desc: "35M · 4:4:4 · 文字锐利 1:1（推荐）",
+    tooltip: "超清档：35 Mbps · HEVC 4:4:4 · 原生高刷（兼顾跨网文字无损与动态视频不顶穿宽带上行）",
   },
   ultra: {
     label: "极致",
@@ -231,6 +236,8 @@ export default function App() {
   const [runtimeStatus, setRuntimeStatus] = useState<MoonlightRuntimeStatus | null>(null);
   const [hostPairing, setHostPairing] = useState<HostPairingStatusView | null>(null);
   const [hostOverview, setHostOverview] = useState<HostSetupOverview | null>(null);
+  const [audioEnv, setAudioEnv] = useState<AudioEnvironmentStatus | null>(null);
+  const [installingVbCable, setInstallingVbCable] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [connectingIp, setConnectingIp] = useState<string | null>(null);
@@ -426,6 +433,7 @@ export default function App() {
         tempInv,
         traySt,
         relayCfg,
+        audioSt,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -440,12 +448,14 @@ export default function App() {
         getTempInviteStatus().catch(() => null),
         getEngineTrayStatus().catch(() => null),
         getRelaySettings().catch(() => ({ relay_url: "", ttl_secs: 300 })),
+        getLocalAudioStatus().catch(() => null),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
       setRuntimeStatus(rt);
       setHostPairing(pairing);
       setHostOverview(overview);
+      setAudioEnv(audioSt);
       setReceivedFiles(recFiles);
       setSavedPwdHosts(pwdHosts);
       setIncomingSession(incomingSt);
@@ -653,7 +663,7 @@ export default function App() {
           preferred_width: 1920,
           preferred_height: 1080,
           target_fps: 120,
-          bitrate_kbps: 50000,
+          bitrate_kbps: 35000,
           yuv444: true,
           rdp_fallback_enabled: true,
         },
@@ -821,7 +831,7 @@ export default function App() {
           preferred_width: 1920,
           preferred_height: 1080,
           target_fps: hz,
-          bitrate_kbps: 50000,
+          bitrate_kbps: 35000,
           yuv444: true,
           rdp_fallback_enabled: true,
           prefer_windowed: newPreferWindowed,
@@ -1004,7 +1014,7 @@ export default function App() {
       preferred_width: 1920,
       preferred_height: 1080,
       target_fps: activeReport.recommended_client_fps || 120,
-      bitrate_kbps: 50000,
+      bitrate_kbps: 35000,
       yuv444: true,
       rdp_fallback_enabled: activeReport.profile.rdp.enabled_in_registry,
     };
@@ -2433,8 +2443,22 @@ export default function App() {
             </button>
 
             <p className="mt-3.5 text-center text-xs text-slate-400 dark:text-slate-500">
-              点击「连接桌面」自动免密直连，默认同步传输被控机立体声音频。
+              点击「连接桌面」自动免密直连，同步声音、双向剪贴板（Ctrl+C / V）并支持顶边条一键开麦。
             </p>
+            {audioEnv?.playback_hijacked_by && (
+              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-200/90 bg-amber-50/85 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                <span>
+                  检测到本机默认声音输出为「{audioEnv.playback_hijacked_by}」，远程播放视频可能无声，建议切回真实扬声器或显示器音频。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void openWindowsSoundSettings()}
+                  className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+                >
+                  去切换声卡
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           /* Diagnostics Page */
@@ -2470,6 +2494,107 @@ export default function App() {
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
                   重新检测
+                </button>
+              </div>
+            </div>
+
+            {/* Route A: Real Virtual Microphone & Sound Hijack Diagnostics Card */}
+            <div className="rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-sky-400">
+                    <Mic className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      双向音频与实时虚拟麦克风（方案 A）
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      在被控机安装免费微软签名虚拟声卡（VB-CABLE）后，远程开麦直通微信语音、聊天框小话筒与会议软件
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void getLocalAudioStatus().then(setAudioEnv).catch(() => {})}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  刷新音频状态
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    本机默认播放设备（决定远程能否听到声音）
+                  </div>
+                  <div className="mt-1 font-medium text-slate-900 dark:text-white">
+                    {audioEnv?.default_playback_name ?? "未检测到"}
+                  </div>
+                  {audioEnv?.playback_hijacked_by && (
+                    <div className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                      警告：当前被第三方虚拟声卡劫持，可能导致远程看视频无声，建议切换至物理扬声器或显示器音频。
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    虚拟麦克风驱动状态（被控机需安装一次）
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 font-medium text-slate-900 dark:text-white">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        audioEnv?.virtual_mic_ready ? "bg-emerald-500" : "bg-amber-400"
+                      }`}
+                    />
+                    {audioEnv?.virtual_mic_ready
+                      ? `已就绪（${audioEnv.virtual_mic_capture_name ?? "CABLE Output"}）`
+                      : "尚未安装 VB-CABLE 虚拟声卡"}
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    当前默认麦克风：{audioEnv?.default_capture_name ?? "未检测到"}
+                    {audioEnv?.virtual_mic_ready && !audioEnv.default_mic_is_virtual && (
+                      <span className="ml-1 text-amber-600 dark:text-amber-400">
+                        （建议设为 CABLE Output）
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {!audioEnv?.virtual_mic_ready && (
+                  <button
+                    type="button"
+                    disabled={installingVbCable}
+                    onClick={async () => {
+                      setInstallingVbCable(true);
+                      try {
+                        const msg = await installVbcableVirtualMic();
+                        showToast(msg);
+                      } catch (err) {
+                        showToast(String(err), true);
+                      } finally {
+                        setInstallingVbCable(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-60"
+                  >
+                    <Mic className="h-3.5 w-3.5" />
+                    {installingVbCable
+                      ? "正在下载官方 VB-CABLE 驱动..."
+                      : "一键下载并安装免费虚拟麦克风（VB-CABLE）"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void openWindowsSoundSettings()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  打开系统声音设置（切换扬声器/麦克风）
                 </button>
               </div>
             </div>

@@ -314,6 +314,9 @@ pub fn run() {
             commands::host::revoke_relay_short_code,
             commands::host::start_auth_key_clipboard_watch,
             commands::host::stop_auth_key_clipboard_watch,
+            commands::host::get_local_audio_status,
+            commands::host::open_windows_sound_settings,
+            commands::host::install_vbcable_virtual_mic,
             commands::client::set_window_theme,
             commands::client::import_and_pair_share_code,
             commands::client::claim_relay_short_code,
@@ -354,6 +357,8 @@ pub fn run() {
             commands::overlay::close_overlay_voice_input,
             commands::overlay::trigger_local_voice_typing,
             commands::overlay::send_remote_voice_text,
+            commands::overlay::get_remote_mic_state,
+            commands::overlay::toggle_remote_mic_passthrough,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FineDesk application");

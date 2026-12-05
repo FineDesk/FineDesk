@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
     MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_H, VK_HOME, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_Q, VK_RETURN, VK_S, VK_SHIFT, VK_V, VK_X,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_M, VK_MENU, VK_Q, VK_RETURN, VK_S, VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -101,6 +101,9 @@ pub fn poll_physical_stream_hotkey() -> Option<&'static str> {
     }
     if is_vk_down(VK_SHIFT) && is_vk_down(VK_Q) {
         return Some("quit");
+    }
+    if is_vk_down(VK_SHIFT) && is_vk_down(VK_M) {
+        return Some("toggle_mic");
     }
     if is_vk_down(VK_SHIFT) && is_vk_down(VK_V) {
         return Some("voice_input");
