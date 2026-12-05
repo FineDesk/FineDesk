@@ -1135,7 +1135,7 @@ export default function App() {
   const handleSubmitConnectPassword = async (askHostApproval: boolean) => {
     if (!passwordModal) return;
     if (!askHostApproval && !connectPwdInput.trim()) {
-      setConnectModalError("请输入对方 FineDesk 显示的连接密码");
+      setConnectModalError("请输入对方电脑的 8 位专属连接码或 6 位本机密码");
       return;
     }
 
@@ -2932,11 +2932,11 @@ export default function App() {
             {passwordModal.bridgeOnline && passwordModal.bridgeSunshineBound ? (
               <>
                 <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  输入对方电脑 FineDesk 底部显示的<strong>连接密码</strong>，验证一次后以后永远一键直连。
+                  输入对方底栏「生成专属连接码」显示的 <strong>8 位数字码</strong>（或 <strong>6 位本机密码</strong>），验证一次后以后永远一键直连。
                 </p>
 
                 <input
-                  type="password"
+                  type="text"
                   autoFocus
                   disabled={waitingHostApproval}
                   value={connectPwdInput}
@@ -2946,7 +2946,7 @@ export default function App() {
                       void handleSubmitConnectPassword(false);
                     }
                   }}
-                  placeholder="请输入连接密码"
+                  placeholder="8 位连接码（如 4829-7316）或 6 位密码"
                   className="mt-3.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-center font-mono text-base tracking-widest outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
                 />
 

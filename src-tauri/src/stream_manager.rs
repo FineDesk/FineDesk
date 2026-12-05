@@ -257,7 +257,72 @@ fn suppress_pair_child_windows(pid: u32) -> PairWindowSuppressor {
 /// 1) Silently prepares Moonlight Portable (zero modal if local zip present)
 /// 2) Automatically checks if this host is already paired
 /// 3) If paired -> launches stream directly
-/// 4) If unpaired -> uses ToDesk-style password or one-click host approval over Tailscale,
+fn cleanup_aborted_pair_attempt(
+    pair_child: &mut std::process::Child,
+    runtime_dir: &std::path::Path,
+    host_ip: &str,
+) {
+    let _ = pair_child.kill();
+    let _ = pair_child.wait();
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = remove_host_from_moonlight_ini(runtime_dir, host_ip);
+}
+
+/// Accept ANY credential a user might type in the First-Time Connect prompt:
+/// - 8-digit short code (both permanent `share` and temporary `invite`, auto-decrypted via blind mailbox)
+/// - Offline `FD-SHARE:...` or `FD-INVITE:...` code
+/// - Standard 6-digit host access password
+async fn resolve_connect_credential(raw_input: &str) -> Result<String, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("请输入对方的 8 位专属连接码或 6 位本机密码".to_string());
+    }
+
+    if let Some(short_code) = normalize_short_code(trimmed) {
+        let effective_url = crate::state::load_relay_settings().relay_url;
+        if effective_url.trim().is_empty() {
+            return Err("检测到 8 位数字连接码，但未配置盲信箱地址；请改用 6 位固定密码或先在高级诊断配置盲信箱。".into());
+        }
+        let claimed = claim_short_code(&effective_url, &short_code).await?;
+        return match claimed.kind {
+            RelayPayloadKind::Share => {
+                let bundle =
+                    crate::commands::host::decode_portable_share_code(claimed.payload).await?;
+                bundle
+                    .access_password
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| "该 8 位专属码未包含连接密码，请在主机重新生成。".into())
+            }
+            RelayPayloadKind::Invite => {
+                let inv = decode_temp_invite_code(&claimed.payload)?;
+                Ok(inv.temp_password)
+            }
+        };
+    }
+
+    if trimmed.contains("FD-SHARE:") || trimmed.starts_with('{') {
+        let bundle = crate::commands::host::decode_portable_share_code(trimmed.to_string()).await?;
+        return bundle
+            .access_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "该专属连接码未包含连接密码，请在主机重新生成。".into());
+    }
+
+    if trimmed.contains("FD-INVITE:") {
+        let inv = decode_temp_invite_code(trimmed)?;
+        return Ok(inv.temp_password);
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// 4) If unpaired -> uses ToDesk-style password, 8-digit short code, or one-click host approval over Tailscale,
 ///    waits for pairing completion, then seamlessly enters fullscreen desktop!
 pub async fn smart_connect_flow(
     app: &AppHandle,
@@ -268,35 +333,32 @@ pub async fn smart_connect_flow(
     let runtime_dir = ensure_moonlight_silently(app).await?;
     let host_ip = card.tailscale_ip.trim().to_string();
 
-    if is_host_paired_in_ini(&runtime_dir, &host_ip) {
-        if let Some(pwd) = access_password
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if crate::state::save_peer_access_password(&host_ip, pwd).is_ok() {
-                let _ = app.emit(
-                    "client://peer-passwords-updated",
-                    crate::state::list_saved_peer_password_hosts(),
-                );
-            }
-        }
+    let explicit_secret = match access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_connect_credential(raw).await?),
+        None => None,
+    };
+
+    if explicit_secret.is_none() && !ask_host_approval && is_host_paired_in_ini(&runtime_dir, &host_ip) {
         let cfg = start_managed_stream(app, card).await?;
         return Ok(SmartConnectResult::Connected { config: cfg });
+    }
+    if explicit_secret.is_some() || ask_host_approval {
+        // Explicit re-auth or fresh pairing: scrub any stale/dirty host entry from Moonlight.ini first
+        let _ = remove_host_from_moonlight_ini(&runtime_dir, &host_ip);
     }
 
     // Auto-use previously saved DPAPI password (e.g. from imported FD-SHARE exclusive code)
     // so users never get asked for a password or 4-digit PIN again!
-    let effective_password = access_password
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    let effective_password = explicit_secret
         .or_else(|| crate::state::load_peer_access_password(&host_ip));
 
     let has_pwd = effective_password.is_some();
 
-    // First click on an unpaired host: probe remote FineDesk bridge and ask user for ToDesk password / one-click allow
+    // First click on an unpaired host: probe remote FineDesk bridge and ask user for 8-digit code / 6-digit password / one-click allow
     if !has_pwd && !ask_host_approval {
         if is_tailscale_cgnat_v4(&host_ip) {
             verify_host_reachable_before_launch(&host_ip, false).await?;
@@ -369,12 +431,15 @@ pub async fn smart_connect_flow(
         Ok(resp) if resp.status == "pending_approval" => {
             let req_id = resp
                 .request_id
-                .ok_or_else(|| "对方未返回配对审批编号".to_string())?;
+                .ok_or_else(|| {
+                    cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &host_ip);
+                    "对方未返回配对审批编号".to_string()
+                })?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             loop {
                 if tokio::time::Instant::now() >= deadline {
-                    let _ = pair_child.kill();
-                    return Err("等待对方点击「一键允许」超时，请重试或改用连接密码。".to_string());
+                    cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &host_ip);
+                    return Err("等待对方点击「一键允许」超时，请重试或改用 8 位连接码 / 6 位密码。".to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 if let Ok(st) = poll_remote_pair_status(&host_ip, &req_id).await {
@@ -384,7 +449,7 @@ pub async fn smart_connect_flow(
                                 .await;
                         }
                         "rejected" | "failed" | "error" => {
-                            let _ = pair_child.kill();
+                            cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &host_ip);
                             return Err(st.message);
                         }
                         _ => {}
@@ -393,12 +458,12 @@ pub async fn smart_connect_flow(
             }
         }
         Ok(resp) => {
-            let _ = pair_child.kill();
+            cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &host_ip);
             Err(resp.message)
         }
         Err(bridge_err) => {
-            // Never dump users into a confusing 4-digit legacy PIN popup; surface exact reachability cause cleanly.
-            let _ = pair_child.kill();
+            // Never leave partial srvcert= entries in Moonlight.ini on aborted pairing attempts!
+            cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &host_ip);
             Err(format!(
                 "自动配对暂未连通对方主机（{host_ip}），请确认办公室主机已保持 FineDesk 运行且双方网络畅通。详情：{bridge_err}"
             ))
@@ -434,7 +499,7 @@ async fn wait_for_pair_child_and_connect(
             }
             Ok(None) => {
                 if tokio::time::Instant::now() >= deadline {
-                    let _ = pair_child.kill();
+                    cleanup_aborted_pair_attempt(pair_child, &runtime_dir, &host_ip);
                     return Err("等待本地完成安全配对超时，请重试。".to_string());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -972,6 +1037,7 @@ pub async fn connect_via_temp_invite_flow(
 
     // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
     verify_host_reachable_before_launch(&best_ip, true).await?;
+    let _ = remove_host_from_moonlight_ini(&runtime_dir, &best_ip);
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -1074,6 +1140,7 @@ pub fn start_pairing_session(host: &str) -> Result<PairLaunchInfo, String> {
         return Err("MOONLIGHT_NOT_READY".to_string());
     }
 
+    let _ = remove_host_from_moonlight_ini(&runtime_dir, host.trim());
     let pin = generate_four_digit_pin();
     let spec = build_pair_launch_spec(&runtime_dir, host, Some(&pin));
     Command::new(&spec.executable)
@@ -1110,16 +1177,21 @@ fn emit_import_progress(app: &AppHandle, stage: &str, message: impl Into<String>
 }
 
 /// Headless one-shot silent pairing using the host's 6-digit password (no stream launch yet).
+/// When `force_repair` is true (e.g. fresh 8-digit share-code import), strips any stale/dirty
+/// `Moonlight.ini` host entry first so a previously broken pairing is automatically healed.
 pub async fn silent_pair_with_password(
     app: &AppHandle,
     host_ip: &str,
     access_password: &str,
+    force_repair: bool,
 ) -> Result<(), String> {
     let runtime_dir = ensure_moonlight_silently(app).await?;
     let clean_ip = host_ip.trim().to_string();
     let clean_pwd = access_password.trim().to_string();
 
-    if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+    if force_repair {
+        let _ = remove_host_from_moonlight_ini(&runtime_dir, &clean_ip);
+    } else if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
         return Ok(());
     }
 
@@ -1177,18 +1249,18 @@ pub async fn silent_pair_with_password(
                     return Err("对方已批准配对，但本地保存配对证书失败".into());
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    let _ = pair_child.kill();
+                    cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &clean_ip);
                     return Err("等待本地保存配对证书超时".into());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         Ok(r) => {
-            let _ = pair_child.kill();
+            cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &clean_ip);
             Err(r.message)
         }
         Err(e) => {
-            let _ = pair_child.kill();
+            cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &clean_ip);
             Err(e)
         }
     }
@@ -1341,12 +1413,12 @@ pub async fn import_and_pair_share_code_flow(
                 "已连接主机，正在自动完成加密配对（免输密码、免输 4 位码）...",
                 88,
             );
-            match silent_pair_with_password(app, best, pwd).await {
+            match silent_pair_with_password(app, best, pwd, true).await {
                 Ok(()) => paired = true,
                 Err(e) => {
                     // Retry once in case remote Sunshine was still waking up
                     tokio::time::sleep(Duration::from_millis(900)).await;
-                    match silent_pair_with_password(app, best, pwd).await {
+                    match silent_pair_with_password(app, best, pwd, true).await {
                         Ok(()) => paired = true,
                         Err(_) => pair_note = Some(e),
                     }
