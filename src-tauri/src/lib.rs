@@ -128,6 +128,12 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let Some(_single_instance_guard) =
+        finedesk_core::platform::acquire_single_instance_or_focus_existing()
+    else {
+        return;
+    };
+
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {

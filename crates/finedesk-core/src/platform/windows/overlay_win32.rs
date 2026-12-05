@@ -4,7 +4,10 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, WPARAM,
+};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
@@ -16,7 +19,8 @@ use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetCursorPos, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_SETICON,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -495,6 +499,142 @@ pub fn inject_unicode_text(text: &str, press_enter: bool) -> Result<usize, Strin
         }
     }
     Ok(char_count)
+}
+
+pub struct SingleInstanceGuard {
+    handle: isize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+struct FindFineDeskWinCtx {
+    self_pid: u32,
+    found_hwnd: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_finedesk_main_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut FindFineDeskWinCtx) };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == ctx.self_pid {
+        return BOOL(1);
+    }
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }
+        .ok()
+        .is_some_and(|h| !h.0.is_null());
+    if has_owner {
+        return BOOL(1);
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    if len == 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..len]);
+    if title == "FineDesk" {
+        ctx.found_hwnd = Some(hwnd);
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn focus_existing_finedesk_window() -> bool {
+    let mut ctx = FindFineDeskWinCtx {
+        self_pid: std::process::id(),
+        found_hwnd: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_finedesk_main_window),
+            LPARAM(&mut ctx as *mut FindFineDeskWinCtx as isize),
+        );
+    }
+    let Some(hwnd) = ctx.found_hwnd else {
+        return false;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+/// Ensure only one interactive FineDesk GUI instance holds the WebView2 `EBWebView` data directory:
+/// - If no other instance exists -> acquires named mutex and returns `Some(guard)`.
+/// - If another instance has a live window -> restores & focuses it, returns `None` (caller exits 0).
+/// - If a headless zombie process is stuck holding the mutex/WebView2 lock with 0 windows ->
+///   cleans up the zombie after a short startup grace period so the new launch succeeds cleanly.
+pub fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard> {
+    let mutex_name: Vec<u16> = "Local\\FineDesk_SingleInstance_v1\0"
+        .encode_utf16()
+        .collect();
+
+    let try_create = || -> (HANDLE, bool) {
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }
+            .unwrap_or(HANDLE::default());
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        (handle, existed)
+    };
+
+    let (handle, existed) = try_create();
+    if handle.0.is_null() {
+        return Some(SingleInstanceGuard { handle: 0 });
+    }
+    if !existed {
+        return Some(SingleInstanceGuard {
+            handle: handle.0 as isize,
+        });
+    }
+
+    // Another instance holds the mutex. Try focusing its live window (allow brief startup grace).
+    for attempt in 0..3 {
+        if focus_existing_finedesk_window() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    // No visible/minimized FineDesk window exists after grace period -> headless zombie detected!
+    // Clean up same-named zombie process(es) other than self so WebView2 `0x800700AA` cannot block launch.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) {
+            use std::os::windows::process::CommandExt;
+            let my_pid = std::process::id();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/FI", &format!("PID ne {my_pid}"), "/IM", exe_name])
+                .creation_flags(0x0800_0000)
+                .output();
+            thread::sleep(Duration::from_millis(450));
+        }
+    }
+
+    let (retry_handle, _) = try_create();
+    Some(SingleInstanceGuard {
+        handle: retry_handle.0 as isize,
+    })
 }
 
 /// Trigger the local client PC's native Windows 10/11 Voice Typing (`Win + H`) popover

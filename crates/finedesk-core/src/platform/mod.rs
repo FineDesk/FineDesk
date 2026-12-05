@@ -685,6 +685,23 @@ pub async fn download_and_extract_vbcable(driver_dir: &std::path::Path) -> Resul
     Ok(setup_exe)
 }
 
+#[cfg(windows)]
+pub type SingleInstanceGuard = windows::overlay_win32::SingleInstanceGuard;
+
+#[cfg(not(windows))]
+pub struct SingleInstanceGuard;
+
+pub fn acquire_single_instance_or_focus_existing() -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::acquire_single_instance_or_focus_existing()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(SingleInstanceGuard)
+    }
+}
+
 pub fn focus_window_by_pid(pid: u32) -> bool {
     #[cfg(windows)]
     {
