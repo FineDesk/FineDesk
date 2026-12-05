@@ -386,6 +386,56 @@ pub fn save_relay_settings(settings: &RelaySettings) -> Result<(), String> {
     save_relay_settings_at(&relay_settings_path(), settings)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientPreferences {
+    #[serde(default = "default_true")]
+    pub auto_enable_mic_on_connect: bool,
+}
+
+impl Default for ClientPreferences {
+    fn default() -> Self {
+        Self {
+            auto_enable_mic_on_connect: true,
+        }
+    }
+}
+
+pub fn client_preferences_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("finedesk-data").join("client-prefs.json")
+}
+
+pub fn load_client_preferences_at(path: &Path) -> ClientPreferences {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ClientPreferences>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_client_preferences_at(path: &Path, prefs: &ClientPreferences) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建客户端偏好目录失败: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("序列化客户端偏好失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("保存客户端偏好失败: {e}"))
+}
+
+pub fn load_client_preferences() -> ClientPreferences {
+    load_client_preferences_at(&client_preferences_path())
+}
+
+pub fn save_client_preferences(prefs: &ClientPreferences) -> Result<(), String> {
+    save_client_preferences_at(&client_preferences_path(), prefs)
+}
+
 pub struct AppState {
     pub active_session: Mutex<Option<ActiveOverlaySession>>,
     pub managed_stream: Mutex<Option<ManagedStreamProcess>>,
@@ -476,6 +526,27 @@ mod tests {
         let reloaded = load_relay_settings_at(&tmp);
         assert_eq!(reloaded.relay_url, "https://relay.example.com");
         assert_eq!(reloaded.ttl_secs, 180);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn client_preferences_default_auto_mic_on_and_persist() {
+        let tmp = std::env::temp_dir().join(format!(
+            "finedesk_client_prefs_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let initial = load_client_preferences_at(&tmp);
+        assert!(initial.auto_enable_mic_on_connect);
+
+        let disabled = ClientPreferences {
+            auto_enable_mic_on_connect: false,
+        };
+        save_client_preferences_at(&tmp, &disabled).unwrap();
+        let reloaded = load_client_preferences_at(&tmp);
+        assert!(!reloaded.auto_enable_mic_on_connect);
 
         let _ = fs::remove_file(&tmp);
     }

@@ -469,3 +469,7 @@ export interface MicPassthroughState {
   level: number;
   error: string | null;
 }
+
+export interface ClientPreferences {
+  auto_enable_mic_on_connect: boolean;
+}

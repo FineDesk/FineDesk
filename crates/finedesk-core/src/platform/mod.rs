@@ -561,6 +561,53 @@ pub fn run_host_virtual_mic_playback(
     }
 }
 
+#[cfg(windows)]
+pub use windows::audio_mic::HostVirtualMicSwitchState;
+
+#[cfg(not(windows))]
+pub struct HostVirtualMicSwitchState {
+    pub prev_console_id: Option<String>,
+    pub prev_comm_id: Option<String>,
+    pub switched_to_virtual: bool,
+}
+
+pub fn activate_host_virtual_mic_default() -> HostVirtualMicSwitchState {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::activate_host_virtual_mic_default()
+    }
+    #[cfg(not(windows))]
+    {
+        HostVirtualMicSwitchState {
+            prev_console_id: None,
+            prev_comm_id: None,
+            switched_to_virtual: false,
+        }
+    }
+}
+
+pub fn restore_host_previous_mic_default(state: &HostVirtualMicSwitchState) {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::restore_host_previous_mic_default(state);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+}
+
+pub fn auto_fix_audio_routing_for_remote() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::audio_mic::auto_fix_audio_routing_for_remote()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("一键音频路由修正目前仅支持 Windows。".to_string())
+    }
+}
+
 pub async fn download_and_extract_vbcable(driver_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(driver_dir).map_err(|e| format!("创建驱动缓存目录失败: {e}"))?;
     let setup_exe = driver_dir.join("VBCABLE_Setup_x64.exe");

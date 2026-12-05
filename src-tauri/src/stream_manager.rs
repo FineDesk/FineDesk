@@ -20,8 +20,9 @@ use finedesk_core::engines::moonlight::{
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
     PairRequestPayload, clipboard_text_sha256, decode_temp_invite_code, is_rfc1918_lan_v4,
-    poll_remote_pair_status, probe_remote_bridge, pull_remote_clipboard, push_remote_clipboard,
-    send_remote_invite_redeem, send_remote_pair_request, send_remote_session_close, unix_now_secs,
+    poll_remote_pair_status, probe_remote_audio_status, probe_remote_bridge, pull_remote_clipboard,
+    push_remote_clipboard, send_remote_invite_redeem, send_remote_pair_request,
+    send_remote_session_close, unix_now_secs,
 };
 use finedesk_core::engines::relay::{RelayPayloadKind, claim_short_code, normalize_short_code};
 use finedesk_core::engines::tailscale::{ping_tailscale_peer, query_local_tailscale};
@@ -687,6 +688,26 @@ pub async fn start_managed_stream_with_options(
         tauri::async_runtime::spawn(async move {
             run_bidirectional_clipboard_sync(sync_ip, sync_pwd, sync_stop).await;
         });
+
+        // Auto-enable real virtual microphone passthrough on connect when preference is ON
+        // and the remote host has VB-CABLE ready (silently skipped if host has no virtual mic).
+        if crate::state::load_client_preferences().auto_enable_mic_on_connect {
+            let app_mic = app.clone();
+            let mic_ip = cfg.host.clone();
+            let mic_stop = clipboard_stop.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                if mic_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(audio) = probe_remote_audio_status(&mic_ip).await {
+                    if audio.virtual_mic_ready && !mic_stop.load(Ordering::Relaxed) {
+                        crate::commands::overlay::start_remote_mic_passthrough_auto(app_mic, pid)
+                            .await;
+                    }
+                }
+            });
+        }
     }
 
     // Spawn lifecycle monitor: exits overlay when remote viewer exits + keeps FineDesk title/icon + refreshes live P2P RTT

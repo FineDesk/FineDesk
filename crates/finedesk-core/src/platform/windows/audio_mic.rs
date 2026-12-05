@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, ERole,
     IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
-    eRender,
+    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture,
+    eCommunications, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{
     KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -19,6 +19,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
+use windows::core::{GUID, HRESULT, PCWSTR};
 
 pub const MIC_WIRE_SAMPLE_RATE: u32 = 48_000;
 pub const MIC_WIRE_CHANNELS: u16 = 1;
@@ -99,6 +100,10 @@ fn is_third_party_remote_playback_hijack(name: &str) -> bool {
         || lower.contains("anydesk")
 }
 
+fn is_playback_hijack_or_virtual_loopback(name: &str) -> bool {
+    is_third_party_remote_playback_hijack(name) || is_virtual_mic_render_sink(name)
+}
+
 fn is_virtual_mic_render_sink(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.contains("cable input") && lower.contains("vb-audio"))
@@ -113,6 +118,236 @@ fn is_virtual_mic_capture_source(name: &str) -> bool {
         || (lower.contains("vb-audio") && lower.contains("cable"))
         || (lower.contains("virtual audio cable") && lower.contains("line"))
         || lower.contains("voicemeeter output")
+}
+
+fn read_device_id(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let pwstr = device.GetId().ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.filter(|id| !id.trim().is_empty())
+    }
+}
+
+// Undocumented-but-universal Windows Vista/7/8/10/11 COM interface for setting default audio endpoints
+// (`CPolicyConfigClient` / `IPolicyConfig`), used cleanly with strict null/HRESULT checks.
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+#[repr(C)]
+struct IPolicyConfigVtbl {
+    query_interface: unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID, *mut *mut std::ffi::c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    _get_mix_format: *const std::ffi::c_void,
+    _get_device_format: *const std::ffi::c_void,
+    _reset_device_format: *const std::ffi::c_void,
+    _set_device_format: *const std::ffi::c_void,
+    _get_processing_period: *const std::ffi::c_void,
+    _set_processing_period: *const std::ffi::c_void,
+    _get_share_mode: *const std::ffi::c_void,
+    _set_share_mode: *const std::ffi::c_void,
+    _get_property_value: *const std::ffi::c_void,
+    _set_property_value: *const std::ffi::c_void,
+    set_default_endpoint: unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, ERole) -> HRESULT,
+}
+
+#[repr(C)]
+struct IPolicyConfigRaw {
+    vtbl: *const IPolicyConfigVtbl,
+}
+
+pub fn set_windows_default_audio_endpoint(device_id: &str) -> Result<(), String> {
+    if device_id.trim().is_empty() {
+        return Err("音频设备 ID 为空".to_string());
+    }
+    let _com = ComGuard::init_mta();
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            None,
+            CLSCTX_ALL,
+        )
+        .and_then(|unk: windows::core::IUnknown| {
+            let vtbl_qi = windows::core::Interface::as_raw(&unk);
+            let unk_vtbl = *(vtbl_qi as *const *const IPolicyConfigVtbl);
+            let qi_hr = ((*unk_vtbl).query_interface)(vtbl_qi, &IID_POLICY_CONFIG, &mut raw_ptr);
+            qi_hr.ok()
+        });
+        if let Err(e) = hr {
+            return Err(format!("初始化系统音频策略接口失败: {e}"));
+        }
+        if raw_ptr.is_null() {
+            return Err("系统音频策略接口返回空指针".to_string());
+        }
+        let cfg = raw_ptr as *mut IPolicyConfigRaw;
+        let vtbl = (*cfg).vtbl;
+        let hr_console = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
+        let hr_comm =
+            ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
+        ((*vtbl).release)(raw_ptr);
+        if hr_console.is_err() {
+            return Err(format!("切换系统默认音频设备失败: {hr_console:?}"));
+        }
+        if hr_comm.is_err() {
+            return Err(format!("切换系统默认通信音频设备失败: {hr_comm:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Captures the host's previous default recording device, switches to `CABLE Output` while
+/// remote mic passthrough is live, and restores the physical mic cleanly when dropped.
+pub struct HostVirtualMicSwitchState {
+    pub prev_console_id: Option<String>,
+    pub prev_comm_id: Option<String>,
+    pub switched_to_virtual: bool,
+}
+
+pub fn activate_host_virtual_mic_default() -> HostVirtualMicSwitchState {
+    let _com = ComGuard::init_mta();
+    let Ok(en) = create_enumerator() else {
+        return HostVirtualMicSwitchState {
+            prev_console_id: None,
+            prev_comm_id: None,
+            switched_to_virtual: false,
+        };
+    };
+
+    let prev_console_dev = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole).ok() };
+    let prev_console_id = prev_console_dev.as_ref().and_then(read_device_id);
+    let prev_console_name = prev_console_dev
+        .as_ref()
+        .and_then(read_device_friendly_name);
+    let prev_comm_id = unsafe { en.GetDefaultAudioEndpoint(eCapture, eCommunications).ok() }
+        .and_then(|d| read_device_id(&d));
+
+    // If default mic is already CABLE Output, leave user's explicit choice untouched on start & exit
+    if prev_console_name
+        .as_deref()
+        .is_some_and(is_virtual_mic_capture_source)
+    {
+        return HostVirtualMicSwitchState {
+            prev_console_id: None,
+            prev_comm_id: None,
+            switched_to_virtual: false,
+        };
+    }
+
+    let mut cable_capture_id: Option<String> = None;
+    if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) } {
+        let count = unsafe { coll.GetCount().unwrap_or(0) };
+        for i in 0..count {
+            if let Ok(dev) = unsafe { coll.Item(i) } {
+                if let Some(name) = read_device_friendly_name(&dev) {
+                    if is_virtual_mic_capture_source(&name) {
+                        cable_capture_id = read_device_id(&dev);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref target_id) = cable_capture_id {
+        if set_windows_default_audio_endpoint(target_id).is_ok() {
+            return HostVirtualMicSwitchState {
+                prev_console_id,
+                prev_comm_id,
+                switched_to_virtual: true,
+            };
+        }
+    }
+
+    HostVirtualMicSwitchState {
+        prev_console_id: None,
+        prev_comm_id: None,
+        switched_to_virtual: false,
+    }
+}
+
+pub fn restore_host_previous_mic_default(state: &HostVirtualMicSwitchState) {
+    if !state.switched_to_virtual {
+        return;
+    }
+    if let Some(ref id) = state.prev_console_id {
+        let _ = set_windows_default_audio_endpoint(id);
+    } else if let Some(ref id) = state.prev_comm_id {
+        let _ = set_windows_default_audio_endpoint(id);
+    }
+}
+
+/// One-click audio routing healer:
+/// 1) If default playback is hijacked by `CABLE Input` / `ToDesk Virtual Audio`, switches back to the first physical speaker.
+/// 2) If VB-CABLE is installed and default capture is not `CABLE Output`, switches default mic to `CABLE Output`.
+pub fn auto_fix_audio_routing_for_remote() -> Result<String, String> {
+    let _com = ComGuard::init_mta();
+    let en = create_enumerator()?;
+    let mut actions: Vec<String> = Vec::new();
+
+    // 1. Heal playback if hijacked by virtual loopback / third-party remote audio driver
+    let cur_playback_name = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole).ok() }
+        .and_then(|d| read_device_friendly_name(&d));
+    if cur_playback_name
+        .as_deref()
+        .is_some_and(is_playback_hijack_or_virtual_loopback)
+    {
+        let mut best_speaker: Option<(String, String)> = None;
+        if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) } {
+            let count = unsafe { coll.GetCount().unwrap_or(0) };
+            for i in 0..count {
+                if let Ok(dev) = unsafe { coll.Item(i) } {
+                    if let (Some(name), Some(id)) =
+                        (read_device_friendly_name(&dev), read_device_id(&dev))
+                    {
+                        if !is_playback_hijack_or_virtual_loopback(&name) {
+                            best_speaker = Some((id, name));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((id, name)) = best_speaker {
+            set_windows_default_audio_endpoint(&id)?;
+            actions.push(format!("已将默认播放设备切回物理扬声器「{name}」"));
+        } else {
+            return Err("未找到可用的物理扬声器，请点击「打开系统声音设置」手动选择播放设备。".into());
+        }
+    }
+
+    // 2. If VB-CABLE is ready and default capture is not CABLE Output, switch capture to CABLE Output
+    let cur_capture_name = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole).ok() }
+        .and_then(|d| read_device_friendly_name(&d));
+    if !cur_capture_name
+        .as_deref()
+        .is_some_and(is_virtual_mic_capture_source)
+    {
+        if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) } {
+            let count = unsafe { coll.GetCount().unwrap_or(0) };
+            for i in 0..count {
+                if let Ok(dev) = unsafe { coll.Item(i) } {
+                    if let (Some(name), Some(id)) =
+                        (read_device_friendly_name(&dev), read_device_id(&dev))
+                    {
+                        if is_virtual_mic_capture_source(&name) {
+                            set_windows_default_audio_endpoint(&id)?;
+                            actions.push(format!("已将默认麦克风切换为「{name}」"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if actions.is_empty() {
+        Ok("当前扬声器与虚拟麦克风配置已正确，无需修改。".to_string())
+    } else {
+        Ok(actions.join("；"))
+    }
 }
 
 fn create_enumerator() -> Result<IMMDeviceEnumerator, String> {
@@ -143,7 +378,7 @@ pub fn probe_audio_environment() -> AudioEnvironmentStatus {
         .and_then(|d| read_device_friendly_name(&d));
     let playback_hijacked_by = default_playback_name
         .as_ref()
-        .filter(|n| is_third_party_remote_playback_hijack(n))
+        .filter(|n| is_playback_hijack_or_virtual_loopback(n))
         .cloned();
 
     let default_capture_name = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole).ok() }
@@ -282,6 +517,29 @@ pub fn pcm16_le_to_f32(bytes: &[u8]) -> Vec<f32> {
     for chunk in bytes.chunks_exact(2) {
         let q = i16::from_le_bytes([chunk[0], chunk[1]]);
         out.push(q as f32 / 32768.0);
+    }
+    out
+}
+
+/// Decode an arbitrarily chunked TCP byte stream of 16-bit LE PCM samples without ever losing
+/// alignment when a TCP segment boundary splits a 2-byte sample in half.
+pub fn decode_pcm16_stream_chunk(chunk: &[u8], carry: &mut Option<u8>) -> Vec<f32> {
+    if chunk.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((chunk.len() + 1) / 2);
+    let mut slice = chunk;
+    if let Some(prev) = carry.take() {
+        let q = i16::from_le_bytes([prev, slice[0]]);
+        out.push(q as f32 / 32768.0);
+        slice = &slice[1..];
+    }
+    for pair in slice.chunks_exact(2) {
+        let q = i16::from_le_bytes([pair[0], pair[1]]);
+        out.push(q as f32 / 32768.0);
+    }
+    if slice.len() % 2 == 1 {
+        *carry = Some(slice[slice.len() - 1]);
     }
     out
 }
@@ -460,6 +718,7 @@ pub fn run_host_virtual_mic_playback(
     let mut queue: Vec<f32> = Vec::with_capacity(parsed.sample_rate as usize / 4);
     let max_queue_samples = (parsed.sample_rate as usize * 90) / 1000; // cap latency <= 90ms
     let mut last_rx = Instant::now();
+    let mut pcm_carry: Option<u8> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Drain all available network packets quickly
@@ -467,7 +726,7 @@ pub fn run_host_virtual_mic_playback(
             match rx.try_recv() {
                 Ok(chunk) => {
                     last_rx = Instant::now();
-                    let mono_48k = pcm16_le_to_f32(&chunk);
+                    let mono_48k = decode_pcm16_stream_chunk(&chunk, &mut pcm_carry);
                     let dst_mono =
                         resample_mono_f32(&mono_48k, MIC_WIRE_SAMPLE_RATE, parsed.sample_rate);
                     queue.extend_from_slice(&dst_mono);
@@ -583,7 +842,34 @@ mod tests {
         assert!(is_virtual_mic_render_sink("CABLE Input (VB-Audio Virtual Cable)"));
         assert!(is_virtual_mic_capture_source("CABLE Output (VB-Audio Virtual Cable)"));
         assert!(is_third_party_remote_playback_hijack("扬声器 (ToDesk Virtual Audio)"));
-        assert!(!is_third_party_remote_playback_hijack("扬声器 (UGREEN CM564 USB Audio )"));
+        assert!(is_playback_hijack_or_virtual_loopback("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_playback_hijack_or_virtual_loopback("扬声器 (ToDesk Virtual Audio)"));
+        assert!(!is_playback_hijack_or_virtual_loopback("扬声器 (UGREEN CM564 USB Audio )"));
+    }
+
+    #[test]
+    fn decodes_pcm16_stream_cleanly_across_odd_tcp_splits() {
+        let src: Vec<f32> = vec![0.0, 0.25, -0.5, 0.75, -0.125, 0.5];
+        let mut raw = Vec::new();
+        f32_to_pcm16_le(&src, &mut raw);
+        assert_eq!(raw.len(), 12);
+
+        // Split at odd byte boundaries: [0..3], [3..4], [4..9], [9..12]
+        let mut carry = None;
+        let mut decoded = Vec::new();
+        decoded.extend(decode_pcm16_stream_chunk(&raw[0..3], &mut carry));
+        assert!(carry.is_some());
+        decoded.extend(decode_pcm16_stream_chunk(&raw[3..4], &mut carry));
+        assert!(carry.is_none());
+        decoded.extend(decode_pcm16_stream_chunk(&raw[4..9], &mut carry));
+        assert!(carry.is_some());
+        decoded.extend(decode_pcm16_stream_chunk(&raw[9..12], &mut carry));
+        assert!(carry.is_none());
+
+        assert_eq!(decoded.len(), src.len());
+        for (a, b) in decoded.iter().zip(src.iter()) {
+            assert!((a - b).abs() < 0.001, "expected {b}, got {a}");
+        }
     }
 
     #[test]
@@ -591,5 +877,121 @@ mod tests {
         let st = probe_audio_environment();
         // Should return cleanly without panicking even if no virtual driver is installed yet
         assert_eq!(st.virtual_mic_ready, st.virtual_mic_render_name.is_some());
+    }
+
+    #[test]
+    #[ignore = "Real Windows hardware test: requires VB-CABLE installed on test host"]
+    fn live_hardware_audio_loopback_and_policy_switch() {
+        let before = probe_audio_environment();
+        println!("BEFORE audio env: {before:?}");
+        assert!(
+            before.virtual_mic_ready,
+            "VB-CABLE must be installed to run live hardware loopback test"
+        );
+
+        // 1. Verify IPolicyConfig switching to another mic and auto-switching back to CABLE Output
+        let _com = ComGuard::init_mta();
+        let en = create_enumerator().unwrap();
+        let original_cap_id = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole).ok() }
+            .and_then(|d| read_device_id(&d));
+        let mut alt_mic: Option<(String, String)> = None;
+        if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) } {
+            let count = unsafe { coll.GetCount().unwrap_or(0) };
+            for i in 0..count {
+                if let Ok(dev) = unsafe { coll.Item(i) } {
+                    if let (Some(name), Some(id)) =
+                        (read_device_friendly_name(&dev), read_device_id(&dev))
+                    {
+                        if !is_virtual_mic_capture_source(&name) {
+                            alt_mic = Some((id, name));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((alt_id, alt_name)) = alt_mic {
+            set_windows_default_audio_endpoint(&alt_id).expect("switch default mic to physical");
+            let mid = probe_audio_environment();
+            println!("SWITCHED to physical: {:?}", mid.default_capture_name);
+            assert_eq!(mid.default_capture_name.as_deref(), Some(alt_name.as_str()));
+
+            let sw = activate_host_virtual_mic_default();
+            assert!(sw.switched_to_virtual, "expected auto-switch to CABLE Output");
+            let during = probe_audio_environment();
+            println!("AUTO-SWITCHED to virtual: {:?}", during.default_capture_name);
+            assert!(during.default_mic_is_virtual);
+
+            restore_host_previous_mic_default(&sw);
+            let restored = probe_audio_environment();
+            println!("RESTORED to physical: {:?}", restored.default_capture_name);
+            assert_eq!(restored.default_capture_name.as_deref(), Some(alt_name.as_str()));
+
+            // Put back exact original user device
+            if let Some(ref orig_id) = original_cap_id {
+                set_windows_default_audio_endpoint(orig_id).expect("restore original user mic");
+            }
+        }
+
+        // Ensure default capture is CABLE Output during loopback measurement
+        let loop_guard = activate_host_virtual_mic_default();
+
+        // 2. Verify real WASAPI render -> CABLE Input -> kernel loopback -> CABLE Output -> WASAPI capture
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let stop_play = Arc::new(AtomicBool::new(false));
+        let sp_clone = stop_play.clone();
+        let play_handle =
+            std::thread::spawn(move || run_host_virtual_mic_playback(rx, sp_clone));
+
+        let stop_cap = Arc::new(AtomicBool::new(false));
+        let sc_clone = stop_cap.clone();
+        let max_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let ml_clone = max_level.clone();
+        let frames_seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let fs_clone = frames_seen.clone();
+
+        let cap_handle = std::thread::spawn(move || {
+            run_client_mic_capture(sc_clone, |_frame, level| {
+                fs_clone.fetch_add(1, Ordering::Relaxed);
+                ml_clone.fetch_max(level, Ordering::Relaxed);
+                Ok(())
+            })
+        });
+
+        // Stream 600ms of 440Hz sine tone with intentional odd-byte TCP chunking (959 + 961 bytes)
+        let mut phase = 0.0f32;
+        let phase_step = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+        for _ in 0..30 {
+            let mut samples = Vec::with_capacity(MIC_FRAME_SAMPLES);
+            for _ in 0..MIC_FRAME_SAMPLES {
+                samples.push((phase).sin() * 0.45);
+                phase += phase_step;
+            }
+            let mut raw = Vec::with_capacity(MIC_FRAME_BYTES);
+            f32_to_pcm16_le(&samples, &mut raw);
+            let _ = tx.send(raw[..959].to_vec());
+            let _ = tx.send(raw[959..].to_vec());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        std::thread::sleep(Duration::from_millis(120));
+        stop_play.store(true, Ordering::SeqCst);
+        stop_cap.store(true, Ordering::SeqCst);
+        drop(tx);
+
+        let play_res = play_handle.join().expect("play thread joined");
+        let cap_res = cap_handle.join().expect("cap thread joined");
+        restore_host_previous_mic_default(&loop_guard);
+
+        let peak = max_level.load(Ordering::Relaxed);
+        let frames = frames_seen.load(Ordering::Relaxed);
+        println!("LIVE LOOPBACK RESULT: play={play_res:?}, cap={cap_res:?}, frames={frames}, peak_level={peak}");
+        assert!(play_res.is_ok(), "virtual mic playback failed: {play_res:?}");
+        assert!(cap_res.is_ok(), "mic capture failed: {cap_res:?}");
+        assert!(frames >= 10, "expected >= 10 captured 20ms frames, got {frames}");
+        assert!(
+            peak >= 15,
+            "expected live 440Hz audio peak >= 15 on CABLE Output, got {peak}"
+        );
     }
 }

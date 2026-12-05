@@ -315,6 +315,9 @@ pub fn run() {
             commands::host::start_auth_key_clipboard_watch,
             commands::host::stop_auth_key_clipboard_watch,
             commands::host::get_local_audio_status,
+            commands::host::fix_local_audio_routing,
+            commands::host::get_client_preferences,
+            commands::host::set_auto_enable_mic_on_connect,
             commands::host::open_windows_sound_settings,
             commands::host::install_vbcable_virtual_mic,
             commands::client::set_window_theme,
@@ -360,6 +363,14 @@ pub fn run() {
             commands::overlay::get_remote_mic_state,
             commands::overlay::toggle_remote_mic_passthrough,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FineDesk application");
+        .build(tauri::generate_context!())
+        .expect("error while building FineDesk application")
+        .run(|app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                commands::overlay::stop_remote_mic_passthrough(app_handle);
+            }
+        });
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ const MAX_JSON_BODY_BYTES: usize = 512 * 1024;
 const MAX_CLIPBOARD_SYNC_BYTES: usize = 384 * 1024;
 
 static ACTIVE_HOST_MIC_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static ACTIVE_HOST_MIC_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
+static ACTIVE_HOST_MIC_RESTORE: Mutex<Option<crate::platform::HostVirtualMicSwitchState>> =
+    Mutex::new(None);
 
 pub fn clipboard_text_sha256(text: &str) -> String {
     let mut hasher = Sha256::new();
@@ -2112,11 +2116,37 @@ async fn handle_streaming_mic_passthrough(
         return;
     }
 
-    // Preempt any previous active mic stream cleanly
+    // Preempt any previous active mic stream cleanly and advance generation token
+    #[allow(unused_variables)]
+    let my_gen = ACTIVE_HOST_MIC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let stop_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut g) = ACTIVE_HOST_MIC_STOP.lock() {
         if let Some(prev) = g.replace(stop_flag.clone()) {
             prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Automatically switch host default mic to CABLE Output during active remote mic session
+    // (preserving previous physical mic ID so we restore it automatically when remote disconnects).
+    #[cfg(not(test))]
+    {
+        let needs_switch = ACTIVE_HOST_MIC_RESTORE
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_none());
+        if needs_switch {
+            if let Ok(sw) =
+                tokio::task::spawn_blocking(crate::platform::activate_host_virtual_mic_default)
+                    .await
+            {
+                if sw.switched_to_virtual {
+                    if let Ok(mut g) = ACTIVE_HOST_MIC_RESTORE.lock() {
+                        if g.is_none() {
+                            *g = Some(sw);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2135,6 +2165,16 @@ async fn handle_streaming_mic_passthrough(
     let ready_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nREADY\n";
     if stream.write_all(ready_resp.as_bytes()).await.is_err() {
         stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(not(test))]
+        if ACTIVE_HOST_MIC_GEN.load(Ordering::SeqCst) == my_gen {
+            let prev = ACTIVE_HOST_MIC_RESTORE.lock().ok().and_then(|mut g| g.take());
+            if let Some(sw) = prev {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::platform::restore_host_previous_mic_default(&sw);
+                })
+                .await;
+            }
+        }
         return;
     }
     let _ = stream.flush().await;
@@ -2158,6 +2198,18 @@ async fn handle_streaming_mic_passthrough(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+
+    // Restore host's previous physical microphone automatically once the last active remote mic ends
+    #[cfg(not(test))]
+    if ACTIVE_HOST_MIC_GEN.load(Ordering::SeqCst) == my_gen {
+        let prev = ACTIVE_HOST_MIC_RESTORE.lock().ok().and_then(|mut g| g.take());
+        if let Some(sw) = prev {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::platform::restore_host_previous_mic_default(&sw);
+            })
+            .await;
+        }
+    }
 }
 
 async fn write_simple_http_json(stream: &mut TcpStream, status_line: &str, json_body: &str) {

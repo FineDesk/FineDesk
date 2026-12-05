@@ -69,7 +69,9 @@ import {
   encodePortableShareCode,
   exportDiagnosticsZip,
   exportPortableBundle,
+  fixLocalAudioRouting,
   getAllChatHistories,
+  getClientPreferences,
   getEngineTrayStatus,
   getHostIncomingSessionStatus,
   getHostPairingStatus,
@@ -109,6 +111,7 @@ import {
   saveRelaySettings,
   sendFileToDevice,
   setAllowLanPairing,
+  setAutoEnableMicOnConnect,
   setWindowTheme,
   smartConnectDevice,
   startAuthKeyClipboardWatch,
@@ -238,6 +241,8 @@ export default function App() {
   const [hostOverview, setHostOverview] = useState<HostSetupOverview | null>(null);
   const [audioEnv, setAudioEnv] = useState<AudioEnvironmentStatus | null>(null);
   const [installingVbCable, setInstallingVbCable] = useState(false);
+  const [fixingAudioRouting, setFixingAudioRouting] = useState(false);
+  const [autoEnableMicOnConnect, setAutoEnableMicOnConnectState] = useState(true);
   const [loading, setLoading] = useState(true);
 
   const [connectingIp, setConnectingIp] = useState<string | null>(null);
@@ -434,6 +439,7 @@ export default function App() {
         traySt,
         relayCfg,
         audioSt,
+        clientPrefs,
       ] = await Promise.all([
         runPreflight(),
         loadSavedDevices().catch(() => [] as DeviceCard[]),
@@ -449,6 +455,7 @@ export default function App() {
         getEngineTrayStatus().catch(() => null),
         getRelaySettings().catch(() => ({ relay_url: "", ttl_secs: 300 })),
         getLocalAudioStatus().catch(() => null),
+        getClientPreferences().catch(() => ({ auto_enable_mic_on_connect: true })),
       ]);
       setReport(preflightRes);
       setSavedCards(stored);
@@ -456,6 +463,7 @@ export default function App() {
       setHostPairing(pairing);
       setHostOverview(overview);
       setAudioEnv(audioSt);
+      setAutoEnableMicOnConnectState(clientPrefs.auto_enable_mic_on_connect);
       setReceivedFiles(recFiles);
       setSavedPwdHosts(pwdHosts);
       setIncomingSession(incomingSt);
@@ -2443,28 +2451,52 @@ export default function App() {
             </button>
 
             <p className="mt-3.5 text-center text-xs text-slate-400 dark:text-slate-500">
-              点击「连接桌面」自动免密直连，同步声音、双向剪贴板（Ctrl+C / V）并支持顶边条一键开麦。
+              点击「连接桌面」自动免密直连，同步声音、双向剪贴板（Ctrl+C / V），并在对端就绪时自动开麦、断开自动关麦。
             </p>
             {audioEnv?.playback_hijacked_by && (
               <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-amber-200/90 bg-amber-50/85 px-3.5 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
                 <span>
-                  检测到本机默认声音输出为「{audioEnv.playback_hijacked_by}」，远程播放视频可能无声，建议切回真实扬声器或显示器音频。
+                  {audioEnv.playback_hijacked_by.toLowerCase().includes("cable")
+                    ? `检测到本机默认扬声器被设为「${audioEnv.playback_hijacked_by}」，这会导致远程回声或串音，请切回真实扬声器。`
+                    : `检测到本机默认声音输出为「${audioEnv.playback_hijacked_by}」，远程播放视频可能无声，建议切回真实扬声器或显示器音频。`}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void openWindowsSoundSettings()}
-                  className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
-                >
-                  去切换声卡
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={fixingAudioRouting}
+                    onClick={async () => {
+                      setFixingAudioRouting(true);
+                      try {
+                        const msg = await fixLocalAudioRouting();
+                        const refreshed = await getLocalAudioStatus().catch(() => null);
+                        if (refreshed) setAudioEnv(refreshed);
+                        showToast(msg);
+                      } catch (err) {
+                        showToast(String(err), true);
+                      } finally {
+                        setFixingAudioRouting(false);
+                      }
+                    }}
+                    className="whitespace-nowrap rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500 disabled:opacity-60"
+                  >
+                    {fixingAudioRouting ? "修正中..." : "一键修正"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openWindowsSoundSettings()}
+                    className="whitespace-nowrap rounded-lg border border-amber-300 bg-white/80 px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-white dark:border-amber-500/40 dark:bg-transparent dark:text-amber-200"
+                  >
+                    手动切换
+                  </button>
+                </div>
               </div>
             )}
           </div>
         ) : (
           /* Diagnostics Page */
           <div className="mx-auto max-w-3xl space-y-5 px-6 py-6">
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
                 <h1 className="text-lg font-semibold text-slate-900 dark:text-white">
                   高级诊断与底层配置
                 </h1>
@@ -2472,27 +2504,27 @@ export default function App() {
                   以下底层防坑参数均由系统自动维护，仅在排查网络或画质异常时查看即可
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   onClick={handleToggleOverlay}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                 >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
                   {overlayVisible ? "关闭顶边条预览" : "顶边条样式预览"}
                 </button>
                 <button
                   onClick={handleExportDiagZip}
                   disabled={exportingDiag}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-60"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500 disabled:opacity-60"
                 >
-                  <FolderArchive className="h-3.5 w-3.5" />
+                  <FolderArchive className="h-3.5 w-3.5 shrink-0" />
                   {exportingDiag ? "打包脱敏中..." : "导出脱敏诊断 ZIP"}
                 </button>
                 <button
                   onClick={refreshAll}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${loading ? "animate-spin" : ""}`} />
                   重新检测
                 </button>
               </div>
@@ -2502,7 +2534,7 @@ export default function App() {
             <div className="rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
               <div className="mb-3 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-sky-400">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-sky-400">
                     <Mic className="h-4 w-4" />
                   </div>
                   <div>
@@ -2510,14 +2542,14 @@ export default function App() {
                       双向音频与实时虚拟麦克风（方案 A）
                     </h2>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      在被控机安装免费微软签名虚拟声卡（VB-CABLE）后，远程开麦直通微信语音、聊天框小话筒与会议软件
+                      在被控机安装免费微软签名虚拟声卡（VB-CABLE）后，远程连上自动开麦直通聊天框小话筒与微信语音，断开自动关麦
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => void getLocalAudioStatus().then(setAudioEnv).catch(() => {})}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                 >
                   <RefreshCw className="h-3 w-3" />
                   刷新音频状态
@@ -2534,7 +2566,9 @@ export default function App() {
                   </div>
                   {audioEnv?.playback_hijacked_by && (
                     <div className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
-                      警告：当前被第三方虚拟声卡劫持，可能导致远程看视频无声，建议切换至物理扬声器或显示器音频。
+                      {audioEnv.playback_hijacked_by.toLowerCase().includes("cable")
+                        ? "警告：默认扬声器不能设为 CABLE Input（会导致回声和串音），请点下方「一键修正」切回物理扬声器。"
+                        : "警告：当前被第三方虚拟声卡劫持，可能导致远程看视频无声，建议切回物理扬声器或显示器音频。"}
                     </div>
                   )}
                 </div>
@@ -2556,12 +2590,56 @@ export default function App() {
                   <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                     当前默认麦克风：{audioEnv?.default_capture_name ?? "未检测到"}
                     {audioEnv?.virtual_mic_ready && !audioEnv.default_mic_is_virtual && (
-                      <span className="ml-1 text-amber-600 dark:text-amber-400">
-                        （建议设为 CABLE Output）
+                      <span className="ml-1 text-emerald-600 dark:text-emerald-400">
+                        （远程开麦时将自动临时切至 CABLE Output，断开自动恢复）
                       </span>
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* Auto-Enable Mic on Connect Preference Toggle */}
+              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+                <div>
+                  <div className="font-medium text-slate-800 dark:text-slate-100">
+                    连上自动开麦、断开自动关麦（主控端默认生效）
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    连接到已安装 VB-CABLE 的被控机时自动打通本机麦克风，可直接点击远程聊天框小话筒说话；若对端未装驱动则静默跳过。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoEnableMicOnConnect}
+                  onClick={async () => {
+                    const next = !autoEnableMicOnConnect;
+                    setAutoEnableMicOnConnectState(next);
+                    try {
+                      const saved = await setAutoEnableMicOnConnect(next);
+                      setAutoEnableMicOnConnectState(saved.auto_enable_mic_on_connect);
+                      showToast(
+                        saved.auto_enable_mic_on_connect
+                          ? "已开启：连上远程自动开麦、断开自动关麦"
+                          : "已关闭自动开麦（仍可随时在顶边条或按 Ctrl+Alt+Shift+M 手动开麦）",
+                      );
+                    } catch (err) {
+                      setAutoEnableMicOnConnectState(!next);
+                      showToast(String(err), true);
+                    }
+                  }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                    autoEnableMicOnConnect
+                      ? "bg-emerald-500"
+                      : "bg-slate-300 dark:bg-slate-700"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                      autoEnableMicOnConnect ? "translate-x-6" : "translate-x-1"
+                    }`}
+                  />
+                </button>
               </div>
 
               <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -2586,6 +2664,30 @@ export default function App() {
                     {installingVbCable
                       ? "正在下载官方 VB-CABLE 驱动..."
                       : "一键下载并安装免费虚拟麦克风（VB-CABLE）"}
+                  </button>
+                )}
+                {(audioEnv?.playback_hijacked_by ||
+                  (audioEnv?.virtual_mic_ready && !audioEnv.default_mic_is_virtual)) && (
+                  <button
+                    type="button"
+                    disabled={fixingAudioRouting}
+                    onClick={async () => {
+                      setFixingAudioRouting(true);
+                      try {
+                        const msg = await fixLocalAudioRouting();
+                        const refreshed = await getLocalAudioStatus().catch(() => null);
+                        if (refreshed) setAudioEnv(refreshed);
+                        showToast(msg);
+                      } catch (err) {
+                        showToast(String(err), true);
+                      } finally {
+                        setFixingAudioRouting(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-amber-500 disabled:opacity-60"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {fixingAudioRouting ? "正在自动修正..." : "一键修正扬声器 / 麦克风"}
                   </button>
                 )}
                 <button

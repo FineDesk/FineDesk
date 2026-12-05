@@ -3,6 +3,7 @@ import type {
   ActiveOverlaySession,
   AudioEnvironmentStatus,
   ChatMessage,
+  ClientPreferences,
   DeviceCard,
   DiagnosticExportResult,
   EngineTrayStatusView,
@@ -505,6 +506,18 @@ export function toggleRemoteMicPassthrough(enabled: boolean): Promise<MicPassthr
 
 export function getLocalAudioStatus(): Promise<AudioEnvironmentStatus> {
   return invoke<AudioEnvironmentStatus>("get_local_audio_status");
+}
+
+export function fixLocalAudioRouting(): Promise<string> {
+  return invoke<string>("fix_local_audio_routing");
+}
+
+export function getClientPreferences(): Promise<ClientPreferences> {
+  return invoke<ClientPreferences>("get_client_preferences");
+}
+
+export function setAutoEnableMicOnConnect(enabled: boolean): Promise<ClientPreferences> {
+  return invoke<ClientPreferences>("set_auto_enable_mic_on_connect", { enabled });
 }
 
 export function openWindowsSoundSettings(): Promise<void> {

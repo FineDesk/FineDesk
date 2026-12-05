@@ -261,6 +261,37 @@ pub async fn toggle_remote_mic_passthrough(
         });
     }
 
+    start_remote_mic_passthrough_inner(app, None, false).await
+}
+
+/// Silent auto-start invoked right after a remote stream connects when
+/// `auto_enable_mic_on_connect` is enabled and the host reports `virtual_mic_ready == true`.
+/// Checks `expected_pid` before and after connecting so a rapid disconnect never leaves mic open.
+pub async fn start_remote_mic_passthrough_auto(app: AppHandle, expected_pid: u32) {
+    let _ = start_remote_mic_passthrough_inner(app, Some(expected_pid), true).await;
+}
+
+fn is_expected_stream_alive(app: &AppHandle, expected_pid: Option<u32>) -> bool {
+    let Some(target) = expected_pid else {
+        return true;
+    };
+    app.state::<AppState>()
+        .managed_stream
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|p| p.pid == target))
+        .unwrap_or(false)
+}
+
+async fn start_remote_mic_passthrough_inner(
+    app: AppHandle,
+    expected_pid: Option<u32>,
+    silent_auto: bool,
+) -> Result<MicPassthroughState, String> {
+    if !is_expected_stream_alive(&app, expected_pid) {
+        return Err("远程会话已结束".to_string());
+    }
+
     // Stop any previous capture cleanly first
     stop_remote_mic_passthrough(&app);
 
@@ -303,6 +334,11 @@ pub async fn toggle_remote_mic_passthrough(
     .await
     .map_err(|e| format!("建立麦克风通道任务异常: {e}"))??;
 
+    // Re-check stream liveness after network handshake to prevent race on rapid disconnect
+    if !is_expected_stream_alive(&app, expected_pid) {
+        return Err("远程会话已结束".to_string());
+    }
+
     let stop_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
         *g = Some(stop_flag.clone());
@@ -315,9 +351,11 @@ pub async fn toggle_remote_mic_passthrough(
     };
     let _ = app.emit_to(OVERLAY_LABEL, "overlay://mic-state", initial_state.clone());
 
-    // Return keyboard/mouse focus immediately to Moonlight stream so user can click remote mic icon right away
-    if let Some(pid) = stream_pid {
-        let _ = platform::focus_window_by_pid(pid);
+    // When user clicked the overlay button manually, immediately return focus to Moonlight
+    if !silent_auto {
+        if let Some(pid) = stream_pid {
+            let _ = platform::focus_window_by_pid(pid);
+        }
     }
 
     let app_bg = app.clone();
@@ -342,19 +380,24 @@ pub async fn toggle_remote_mic_passthrough(
             Ok(())
         });
 
-        worker_stop.store(true, Ordering::SeqCst);
+        let stopped_intentionally = worker_stop.swap(true, Ordering::SeqCst);
         if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
             if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &worker_stop)) {
                 *g = None;
             }
         }
+        let err_msg = if stopped_intentionally {
+            None
+        } else {
+            res.err()
+        };
         let _ = app_bg.emit_to(
             OVERLAY_LABEL,
             "overlay://mic-state",
             MicPassthroughState {
                 active: false,
                 level: 0,
-                error: res.err(),
+                error: err_msg,
             },
         );
     });

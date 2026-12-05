@@ -2025,6 +2025,28 @@ pub async fn get_local_audio_status() -> Result<finedesk_core::platform::AudioEn
 }
 
 #[tauri::command]
+pub async fn fix_local_audio_routing() -> Result<String, String> {
+    tokio::task::spawn_blocking(finedesk_core::platform::auto_fix_audio_routing_for_remote)
+        .await
+        .map_err(|e| format!("自动修正音频设备任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_client_preferences() -> Result<crate::state::ClientPreferences, String> {
+    Ok(crate::state::load_client_preferences())
+}
+
+#[tauri::command]
+pub async fn set_auto_enable_mic_on_connect(
+    enabled: bool,
+) -> Result<crate::state::ClientPreferences, String> {
+    let mut prefs = crate::state::load_client_preferences();
+    prefs.auto_enable_mic_on_connect = enabled;
+    crate::state::save_client_preferences(&prefs)?;
+    Ok(prefs)
+}
+
+#[tauri::command]
 pub async fn open_windows_sound_settings() -> Result<(), String> {
     #[cfg(windows)]
     {

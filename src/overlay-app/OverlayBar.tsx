@@ -42,6 +42,12 @@ export default function OverlayBar() {
     void getRemoteMicState()
       .then(setMicState)
       .catch(() => {});
+    // Catch auto-enabled mic state if it activated just after initial overlay mount
+    const syncMicTimer = window.setTimeout(() => {
+      void getRemoteMicState()
+        .then((st) => setMicState((prev) => (prev.active === st.active ? prev : st)))
+        .catch(() => {});
+    }, 1000);
 
     const win = getCurrentWebviewWindow();
     const unlistenHover = win.listen<boolean>("overlay://hover-state", (event) => {
@@ -62,6 +68,7 @@ export default function OverlayBar() {
     });
 
     return () => {
+      window.clearTimeout(syncMicTimer);
       void unlistenHover.then((fn) => fn());
       void unlistenSession.then((fn) => fn());
       void unlistenMic.then((fn) => fn());
