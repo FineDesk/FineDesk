@@ -315,10 +315,10 @@ export default function ChatDrawer({
           ) : (
             <div className="flex items-center gap-2">
               <input
-                type="password"
+                type="text"
                 value={pwdInput}
                 onChange={(e) => setPwdInput(e.target.value)}
-                placeholder="首次发消息/文件请输入对方 6 位连接密码（记住后永久免密）"
+                placeholder="首次发消息/文件请输入对方 8 位专属码或 6 位密码（互绑后自动双向免密）"
                 className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs tracking-wider outline-none placeholder:font-sans placeholder:text-[11px] placeholder:tracking-normal focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800"
               />
               {hasSavedPwd && (

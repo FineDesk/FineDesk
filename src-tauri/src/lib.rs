@@ -157,12 +157,94 @@ pub fn run() {
 
             // 2. Start Tailscale-scoped pairing bridge listener (`<tailscale_ip>:47995`)
             let h_inv = handle.clone();
+            let h_trust = handle.clone();
             {
                 let st = handle.state::<AppState>();
                 st.pairing_bridge.set_invite_change_listener(move |session| {
                     let app_st = h_inv.state::<AppState>();
                     let view = commands::host::build_temp_invite_view(&app_st, session);
                     let _ = h_inv.emit("host://invite-updated", view);
+                });
+                st.pairing_bridge.set_mutual_trust_listener(move |ev| {
+                    let local_lans = finedesk_core::platform::detect_local_lan_ipv4s();
+                    let self_ts = finedesk_core::engines::tailscale::query_local_tailscale()
+                        .self_ipv4
+                        .unwrap_or_default();
+
+                    let mut saved_ips: Vec<String> = Vec::new();
+                    for ip in &ev.peer_ips {
+                        let clean = ip.trim();
+                        if clean.is_empty()
+                            || clean == "127.0.0.1"
+                            || clean.eq_ignore_ascii_case("localhost")
+                            || clean == "::1"
+                            || (!self_ts.is_empty() && clean.eq_ignore_ascii_case(&self_ts))
+                            || local_lans.iter().any(|l| l.eq_ignore_ascii_case(clean))
+                        {
+                            continue;
+                        }
+                        if state::save_peer_access_password(clean, &ev.peer_access_password).is_ok()
+                        {
+                            saved_ips.push(clean.to_string());
+                        }
+                    }
+
+                    if !saved_ips.is_empty() {
+                        let _ = h_trust.emit(
+                            "client://peer-passwords-updated",
+                            state::list_saved_peer_password_hosts(),
+                        );
+
+                        // For pure-LAN peers (no Tailscale CGNAT IP in peer_ips), auto-save a device card
+                        // if not already present so the host can immediately chat/send files/connect back.
+                        let has_ts_ip = saved_ips.iter().any(|ip| {
+                            ip.parse::<std::net::Ipv4Addr>()
+                                .ok()
+                                .is_some_and(finedesk_core::engines::pairing_bridge::is_tailscale_cgnat_v4)
+                        });
+                        if !has_ts_ip {
+                            let existing = commands::client::load_saved_devices_sync();
+                            let already_known = existing.iter().any(|d| {
+                                saved_ips
+                                    .iter()
+                                    .any(|ip| d.tailscale_ip.trim().eq_ignore_ascii_case(ip))
+                            });
+                            if !already_known {
+                                if let Some(primary_ip) = saved_ips.first() {
+                                    let card = finedesk_core::model::DeviceCard {
+                                        id: format!("trusted-{}", primary_ip.replace('.', "-")),
+                                        name: ev.peer_name.clone(),
+                                        tailscale_ip: primary_ip.clone(),
+                                        app_name: "Desktop".into(),
+                                        host_max_refresh_hz: ev.peer_max_refresh_hz.clamp(60, 240),
+                                        preferred_width: 1920,
+                                        preferred_height: 1080,
+                                        target_fps: ev.peer_max_refresh_hz.clamp(60, 240),
+                                        bitrate_kbps: 35_000,
+                                        yuv444: true,
+                                        rdp_fallback_enabled: false,
+                                        prefer_windowed: false,
+                                    };
+                                    if let Ok(all) = commands::client::upsert_saved_device(card) {
+                                        let _ = h_trust.emit("client://devices-updated", all);
+                                    }
+                                }
+                            }
+                        }
+
+                        #[derive(serde::Serialize, Clone)]
+                        struct MutualTrustEvent {
+                            peer_name: String,
+                            trusted_ips: Vec<String>,
+                        }
+                        let _ = h_trust.emit(
+                            "host://mutual-trust-established",
+                            MutualTrustEvent {
+                                peer_name: ev.peer_name,
+                                trusted_ips: saved_ips,
+                            },
+                        );
+                    }
                 });
             }
             ensure_tailscale_bridge_started(handle.clone());

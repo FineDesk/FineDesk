@@ -55,6 +55,14 @@ pub async fn set_window_theme(app: AppHandle, dark: bool) -> Result<(), String> 
     Ok(())
 }
 
+pub fn load_saved_devices_sync() -> Vec<DeviceCard> {
+    let path = devices_store_path();
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<DeviceCard>>(&raw).ok())
+        .unwrap_or_default()
+}
+
 pub fn upsert_saved_device(card: DeviceCard) -> Result<Vec<DeviceCard>, String> {
     let path = devices_store_path();
     let mut list: Vec<DeviceCard> = fs::read_to_string(&path)
@@ -353,11 +361,14 @@ pub async fn send_file_to_device(
     local_file_path: String,
 ) -> Result<FileUploadResponse, String> {
     let clean_ip = host_ip.trim().to_string();
-    let explicit_pwd = access_password
+    let explicit_pwd = match access_password
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    {
+        Some(raw) => Some(crate::stream_manager::resolve_connect_credential(raw).await?),
+        None => None,
+    };
 
     let (effective_pwd, used_saved_pwd) = match explicit_pwd {
         Some(p) => (p, false),
@@ -365,7 +376,7 @@ pub async fn send_file_to_device(
             Some(saved) => (saved, true),
             None => {
                 return Err(
-                    "NEEDS_PASSWORD: 首次向该设备发送内容请输入对方 6 位连接密码（验证通过后本机将自动加密记住，后续免密直传）"
+                    "NEEDS_PASSWORD: 首次向该设备发送内容请输入对方 8 位专属连接码或 6 位本机密码（互绑或验证一次后自动双向免密）"
                         .to_string(),
                 );
             }
@@ -398,6 +409,15 @@ pub async fn send_file_to_device(
                         "client://peer-passwords-updated",
                         crate::state::list_saved_peer_password_hosts(),
                     );
+                    let app_trust = app.clone();
+                    let trust_ip = clean_ip.clone();
+                    let trust_pwd = effective_pwd.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::stream_manager::announce_mutual_trust_to_host(
+                            &app_trust, &trust_ip, &trust_pwd,
+                        )
+                        .await;
+                    });
                 }
 
                 // Also append an outgoing file/folder bubble to the P2P chat timeline with this peer
@@ -468,11 +488,14 @@ pub async fn send_chat_text(
         return Err("消息内容不能为空".into());
     }
 
-    let explicit_pwd = access_password
+    let explicit_pwd = match access_password
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    {
+        Some(raw) => Some(crate::stream_manager::resolve_connect_credential(raw).await?),
+        None => None,
+    };
 
     let (effective_pwd, used_saved_pwd) = match explicit_pwd {
         Some(p) => (p, false),
@@ -480,7 +503,7 @@ pub async fn send_chat_text(
             Some(saved) => (saved, true),
             None => {
                 return Err(
-                    "NEEDS_PASSWORD: 首次向该设备发消息请输入对方 6 位连接密码（验证一次后将自动加密记住，聊天与传文件永久免密）"
+                    "NEEDS_PASSWORD: 首次向该设备发消息请输入对方 8 位专属连接码或 6 位本机密码（互绑或验证一次后自动双向免密）"
                         .to_string(),
                 );
             }
@@ -507,6 +530,15 @@ pub async fn send_chat_text(
                     "client://peer-passwords-updated",
                     crate::state::list_saved_peer_password_hosts(),
                 );
+                let app_trust = app.clone();
+                let trust_ip = clean_ip.clone();
+                let trust_pwd = effective_pwd.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::stream_manager::announce_mutual_trust_to_host(
+                        &app_trust, &trust_ip, &trust_pwd,
+                    )
+                    .await;
+                });
             }
             let chat_msg = ChatMessage {
                 id: msg_id,

@@ -576,6 +576,20 @@ export default function App() {
     const unlistenPeerPwds = listen<string[]>("client://peer-passwords-updated", (ev) => {
       setSavedPwdHosts(ev.payload);
     });
+    const unlistenDevicesUpdated = listen<DeviceCard[]>("client://devices-updated", (ev) => {
+      setSavedCards(ev.payload);
+    });
+    const unlistenMutualTrust = listen<{ peer_name: string; trusted_ips: string[] }>(
+      "host://mutual-trust-established",
+      (ev) => {
+        showToast(
+          `「${ev.payload.peer_name}」已通过专属连接码绑定本机，自动建立双向信任（聊天与传文件免密）`,
+        );
+        void getSavedPeerPasswordHosts()
+          .then(setSavedPwdHosts)
+          .catch(() => {});
+      },
+    );
     const unlistenInviteUpdated = listen<TempInviteView | null>("host://invite-updated", (ev) => {
       setActiveTempInvite(ev.payload);
     });
@@ -632,6 +646,8 @@ export default function App() {
       void unlistenChatUpdated.then((fn) => fn());
       void unlistenFileProgress.then((fn) => fn());
       void unlistenPeerPwds.then((fn) => fn());
+      void unlistenDevicesUpdated.then((fn) => fn());
+      void unlistenMutualTrust.then((fn) => fn());
       void unlistenInviteUpdated.then((fn) => fn());
       void unlistenDragDrop.then((fn) => fn());
     };

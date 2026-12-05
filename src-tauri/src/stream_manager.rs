@@ -19,10 +19,10 @@ use finedesk_core::engines::moonlight::{
 };
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::pairing_bridge::{
-    PairRequestPayload, clipboard_text_sha256, decode_temp_invite_code, is_rfc1918_lan_v4,
-    poll_remote_pair_status, probe_remote_audio_status, probe_remote_bridge, pull_remote_clipboard,
-    push_remote_clipboard, send_remote_invite_redeem, send_remote_pair_request,
-    send_remote_session_close, unix_now_secs,
+    MutualTrustPayload, PairRequestPayload, clipboard_text_sha256, decode_temp_invite_code,
+    is_rfc1918_lan_v4, poll_remote_pair_status, probe_remote_audio_status, probe_remote_bridge,
+    pull_remote_clipboard, push_remote_clipboard, send_remote_invite_redeem,
+    send_remote_mutual_trust, send_remote_pair_request, send_remote_session_close, unix_now_secs,
 };
 use finedesk_core::engines::relay::{RelayPayloadKind, claim_short_code, normalize_short_code};
 use finedesk_core::engines::tailscale::{ping_tailscale_peer, query_local_tailscale};
@@ -269,11 +269,75 @@ fn cleanup_aborted_pair_attempt(
     let _ = remove_host_from_moonlight_ini(runtime_dir, host_ip);
 }
 
-/// Accept ANY credential a user might type in the First-Time Connect prompt:
+/// Announce this PC's own FineDesk access password & reachable private/Tailscale IPs back to a
+/// permanently bound host so BOTH PCs immediately trust each other (chat / file transfer / reverse
+/// connect with zero extra password prompts). Never called for temporary assistance invites!
+pub(crate) async fn announce_mutual_trust_to_host(
+    app: &AppHandle,
+    host_ip: &str,
+    host_permanent_password: &str,
+) -> bool {
+    let host_pwd = host_permanent_password.trim().to_string();
+    if host_pwd.is_empty() || host_ip.trim().is_empty() {
+        return false;
+    }
+    let my_access_password = app
+        .state::<AppState>()
+        .pairing_bridge
+        .get_config()
+        .access_password
+        .trim()
+        .to_string();
+    if my_access_password.is_empty() {
+        return false;
+    }
+
+    let (peer_name, peer_ips, peer_max_refresh_hz) = tokio::task::spawn_blocking(|| {
+        let ts = query_local_tailscale();
+        let name = ts
+            .self_hostname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("COMPUTERNAME").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "FineDesk-Client".to_string());
+
+        let mut ips: Vec<String> = Vec::new();
+        if let Some(ts_ip) = ts.self_ipv4.filter(|s| !s.trim().is_empty()) {
+            ips.push(ts_ip);
+        }
+        for lan in platform::detect_local_lan_ipv4s() {
+            if !ips.iter().any(|x| x == &lan) {
+                ips.push(lan);
+            }
+        }
+        let max_hz = platform::probe_displays()
+            .into_iter()
+            .find(|d| d.is_primary)
+            .map(|d| d.max_refresh_hz.clamp(60, 240))
+            .unwrap_or(120);
+        (name, ips, max_hz)
+    })
+    .await
+    .unwrap_or_else(|_| ("FineDesk-Client".into(), vec![], 120));
+
+    let payload = MutualTrustPayload {
+        host_access_password: host_pwd,
+        peer_access_password: my_access_password,
+        peer_name,
+        peer_ips,
+        peer_max_refresh_hz,
+    };
+    send_remote_mutual_trust(host_ip, &payload).await.is_ok()
+}
+
+/// Accept ANY credential a user might type in the First-Time Connect or Chat/File prompt:
 /// - 8-digit short code (both permanent `share` and temporary `invite`, auto-decrypted via blind mailbox)
 /// - Offline `FD-SHARE:...` or `FD-INVITE:...` code
 /// - Standard 6-digit host access password
-async fn resolve_connect_credential(raw_input: &str) -> Result<String, String> {
+pub(crate) async fn resolve_connect_credential(raw_input: &str) -> Result<String, String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return Err("请输入对方的 8 位专属连接码或 6 位本机密码".to_string());
@@ -425,6 +489,12 @@ pub async fn smart_connect_flow(
                         crate::state::list_saved_peer_password_hosts(),
                     );
                 }
+                let app_trust = app.clone();
+                let trust_ip = host_ip.clone();
+                let trust_pwd = pwd.to_string();
+                tauri::async_runtime::spawn(async move {
+                    let _ = announce_mutual_trust_to_host(&app_trust, &trust_ip, &trust_pwd).await;
+                });
             }
             // Wait for Moonlight.exe pair process to exit cleanly and save host cert into Moonlight.ini
             wait_for_pair_child_and_connect(app, &mut pair_child, card).await
@@ -688,6 +758,18 @@ pub async fn start_managed_stream_with_options(
         tauri::async_runtime::spawn(async move {
             run_bidirectional_clipboard_sync(sync_ip, sync_pwd, sync_stop).await;
         });
+
+        // For permanent connections (never temporary invites!), ensure the host also holds
+        // mutual trust so reverse chat / file transfer / connect needs zero password prompts.
+        if ephemeral_close_password.is_none() {
+            if let Some(perm_pwd) = crate::state::load_peer_access_password(&cfg.host) {
+                let app_trust = app.clone();
+                let trust_ip = cfg.host.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = announce_mutual_trust_to_host(&app_trust, &trust_ip, &perm_pwd).await;
+                });
+            }
+        }
 
         // Auto-enable real virtual microphone passthrough on connect when preference is ON
         // and the remote host has VB-CABLE ready (silently skipped if host has no virtual mic).
@@ -1528,17 +1610,19 @@ pub async fn import_and_pair_share_code_flow(
         );
     }
 
-    // Step 4: Silently complete pairing right away so clicking "连接桌面" is 1-click zero-prompt!
+    // Step 4: Silently complete pairing & establish mutual trust so BOTH PCs can chat/transfer/connect with zero prompts!
     let mut paired = false;
+    let mut mutual_trusted = false;
     let mut pair_note: Option<String> = None;
     if let Some(ref pwd) = embedded_pwd {
         if let Some(ref best) = reachable_ip {
             emit_import_progress(
                 app,
                 "pair",
-                "已连接主机，正在自动完成加密配对（免输密码、免输 4 位码）...",
+                "已连接主机，正在自动完成加密配对并建立双向信任...",
                 88,
             );
+            mutual_trusted = announce_mutual_trust_to_host(app, best, pwd).await;
             match silent_pair_with_password(app, best, pwd, true).await {
                 Ok(()) => paired = true,
                 Err(e) => {
@@ -1555,7 +1639,9 @@ pub async fn import_and_pair_share_code_flow(
 
     emit_import_progress(app, "done", "全部完成！点击「连接桌面」即可一键免密直连。", 100);
 
-    let message = if paired {
+    let message = if paired && mutual_trusted {
+        format!("已成功添加「{}」并建立双向信任！两台电脑互连、对话与传文件均已永久免密。", card.name)
+    } else if paired {
         format!("已成功添加「{}」并自动完成配对！现在直接点「连接桌面」即可一键免密直连。", card.name)
     } else if reachable_ip.is_none()
         && is_tailscale_cgnat_v4(&card.tailscale_ip)

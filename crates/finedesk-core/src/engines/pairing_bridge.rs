@@ -332,7 +332,42 @@ pub struct PairRequestResponse {
     pub message: String,
 }
 
+fn default_peer_refresh_hz() -> u32 {
+    120
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutualTrustPayload {
+    /// Proves caller holds THIS host's permanent access password (temp invite is strictly rejected)
+    pub host_access_password: String,
+    /// Caller's own FineDesk 6-digit password so this host can chat/send files/connect back with zero prompts
+    pub peer_access_password: String,
+    pub peer_name: String,
+    #[serde(default)]
+    pub peer_ips: Vec<String>,
+    #[serde(default = "default_peer_refresh_hz")]
+    pub peer_max_refresh_hz: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutualTrustResponse {
+    pub status: String, // "ok" | "rejected" | "error"
+    #[serde(default)]
+    pub trusted_ips: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingMutualTrust {
+    pub peer_name: String,
+    pub observed_ip: String,
+    pub peer_ips: Vec<String>,
+    pub peer_access_password: String,
+    pub peer_max_refresh_hz: u32,
+}
+
 type InviteListener = Arc<dyn Fn(Option<TempInviteSession>) + Send + Sync>;
+type MutualTrustListener = Arc<dyn Fn(IncomingMutualTrust) + Send + Sync>;
 
 pub struct PairingBridgeState {
     pub config: Mutex<HostPairingConfig>,
@@ -342,6 +377,7 @@ pub struct PairingBridgeState {
     pub receive_dir: Mutex<PathBuf>,
     pub temp_invite: Mutex<Option<TempInviteSession>>,
     invite_listener: Mutex<Option<InviteListener>>,
+    mutual_trust_listener: Mutex<Option<MutualTrustListener>>,
 }
 
 impl PairingBridgeState {
@@ -354,6 +390,23 @@ impl PairingBridgeState {
             receive_dir: Mutex::new(default_received_files_dir()),
             temp_invite: Mutex::new(None),
             invite_listener: Mutex::new(None),
+            mutual_trust_listener: Mutex::new(None),
+        }
+    }
+
+    pub fn set_mutual_trust_listener<F>(&self, cb: F)
+    where
+        F: Fn(IncomingMutualTrust) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.mutual_trust_listener.lock() {
+            *g = Some(Arc::new(cb));
+        }
+    }
+
+    fn notify_mutual_trust(&self, ev: IncomingMutualTrust) {
+        let cb = self.mutual_trust_listener.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f(ev);
         }
     }
 
@@ -848,6 +901,7 @@ where
         ("POST", "/v1/clipboard-pull") => {
             handle_clipboard_pull_request(body, peer.ip(), &state).await
         }
+        ("POST", "/v1/mutual-trust") => handle_mutual_trust_request(body, peer.ip(), &state),
         ("GET", "/v1/audio-status") => {
             let st = tokio::task::spawn_blocking(crate::platform::probe_audio_environment)
                 .await
@@ -2296,6 +2350,160 @@ pub fn open_remote_mic_tcp_stream(
     Err(format!("开启远程麦克风失败：{status_line}"))
 }
 
+fn handle_mutual_trust_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: MutualTrustPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&MutualTrustResponse {
+                    status: "error".into(),
+                    trusted_ips: vec![],
+                    message: "无效的双向信任请求格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&MutualTrustResponse {
+                status: "rejected".into(),
+                trusted_ips: vec![],
+                message: "密码错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    // Security invariant: ONLY holders of this host's permanent access password may establish
+    // permanent mutual trust. Temporary assistance invites MUST NEVER persist mutual trust!
+    match state.authenticate_password(&payload.host_access_password, peer_ip) {
+        PasswordAuthKind::Permanent => {
+            state.clear_auth_failure(peer_ip);
+        }
+        PasswordAuthKind::TempInvite(_) => {
+            return (
+                "403 Forbidden",
+                serde_json::to_string(&MutualTrustResponse {
+                    status: "rejected".into(),
+                    trusted_ips: vec![],
+                    message: "临时协助邀请码仅支持当次临时连接，不建立永久双向信任".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+        PasswordAuthKind::Invalid => {
+            state.record_auth_failure(peer_ip);
+            return (
+                "403 Forbidden",
+                serde_json::to_string(&MutualTrustResponse {
+                    status: "rejected".into(),
+                    trusted_ips: vec![],
+                    message: "主机连接密码不正确，拒绝建立双向信任".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    }
+
+    let peer_pwd = payload.peer_access_password.trim().to_string();
+    if peer_pwd.is_empty() || peer_pwd.len() > 64 {
+        return (
+            "400 Bad Request",
+            serde_json::to_string(&MutualTrustResponse {
+                status: "error".into(),
+                trusted_ips: vec![],
+                message: "对端连接密码为空或长度无效".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let observed_ip = peer_ip.to_string();
+    let mut trusted_ips: Vec<String> = vec![observed_ip.clone()];
+    for raw_ip in &payload.peer_ips {
+        if trusted_ips.len() >= 6 {
+            break;
+        }
+        let cleaned = raw_ip.trim();
+        if let Ok(v4) = cleaned.parse::<Ipv4Addr>() {
+            if !v4.is_loopback() && (is_tailscale_cgnat_v4(v4) || is_rfc1918_lan_v4(v4)) {
+                let s = v4.to_string();
+                if !trusted_ips.iter().any(|x| x == &s) {
+                    trusted_ips.push(s);
+                }
+            }
+        }
+    }
+
+    let peer_name = {
+        let trimmed = payload.peer_name.trim();
+        if trimmed.is_empty() {
+            observed_ip.clone()
+        } else {
+            trimmed.chars().take(64).collect()
+        }
+    };
+
+    state.notify_mutual_trust(IncomingMutualTrust {
+        peer_name,
+        observed_ip,
+        peer_ips: trusted_ips.clone(),
+        peer_access_password: peer_pwd,
+        peer_max_refresh_hz: payload.peer_max_refresh_hz.clamp(60, 240),
+    });
+
+    (
+        "200 OK",
+        serde_json::to_string(&MutualTrustResponse {
+            status: "ok".into(),
+            trusted_ips,
+            message: "已自动建立双向信任（聊天、传文件与互连免密）".into(),
+        })
+        .unwrap_or_default(),
+    )
+}
+
+pub async fn send_remote_mutual_trust(
+    host_ip: &str,
+    payload: &MutualTrustPayload,
+) -> Result<MutualTrustResponse, String> {
+    send_remote_mutual_trust_on_port(host_ip, PAIRING_BRIDGE_PORT, payload).await
+}
+
+pub async fn send_remote_mutual_trust_on_port(
+    host_ip: &str,
+    port: u16,
+    payload: &MutualTrustPayload,
+) -> Result<MutualTrustResponse, String> {
+    let client = build_bridge_client(5)?;
+    let url = format!("http://{}:{}/v1/mutual-trust", host_ip.trim(), port);
+    let body = serde_json::to_string(payload).map_err(|e| format!("序列化双向信任请求失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("发送双向信任握手失败: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let parsed: MutualTrustResponse =
+        serde_json::from_str(&raw).map_err(|_| format!("HTTP {status}"))?;
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2826,6 +3034,79 @@ mod tests {
         use std::io::Write;
         mic_sock.write_all(&[0u8; 1920]).unwrap();
         drop(mic_sock);
+
+        // 8. Mutual-trust endpoint: rejects temp invite & bad password, accepts permanent password & filters non-private IPs
+        let received_trust: Arc<Mutex<Vec<IncomingMutualTrust>>> = Arc::new(Mutex::new(Vec::new()));
+        let rt_clone = received_trust.clone();
+        state.set_mutual_trust_listener(move |ev| {
+            if let Ok(mut g) = rt_clone.lock() {
+                g.push(ev);
+            }
+        });
+
+        let fresh_inv = state.create_temp_invite(600, true);
+        let temp_trust_res = send_remote_mutual_trust_on_port(
+            "127.0.0.1",
+            port,
+            &MutualTrustPayload {
+                host_access_password: fresh_inv.temp_password.clone(),
+                peer_access_password: "112233".into(),
+                peer_name: "guest-laptop".into(),
+                peer_ips: vec!["100.82.79.82".into()],
+                peer_max_refresh_hz: 144,
+            },
+        )
+        .await;
+        assert!(
+            temp_trust_res.is_err(),
+            "temporary assistance invite MUST NEVER establish permanent mutual trust"
+        );
+        assert!(received_trust.lock().unwrap().is_empty());
+
+        let bad_trust_res = send_remote_mutual_trust_on_port(
+            "127.0.0.1",
+            port,
+            &MutualTrustPayload {
+                host_access_password: "000000".into(),
+                peer_access_password: "112233".into(),
+                peer_name: "attacker".into(),
+                peer_ips: vec!["100.82.79.82".into()],
+                peer_max_refresh_hz: 120,
+            },
+        )
+        .await;
+        assert!(bad_trust_res.is_err());
+        assert!(received_trust.lock().unwrap().is_empty());
+
+        let ok_trust = send_remote_mutual_trust_on_port(
+            "127.0.0.1",
+            port,
+            &MutualTrustPayload {
+                host_access_password: "999888".into(),
+                peer_access_password: "667788".into(),
+                peer_name: "FANG".into(),
+                peer_ips: vec![
+                    "100.82.79.82".into(),
+                    "192.168.1.99".into(),
+                    "8.8.8.8".into(),
+                    "127.0.0.1".into(),
+                ],
+                peer_max_refresh_hz: 144,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_trust.status, "ok");
+        assert!(ok_trust.trusted_ips.contains(&"100.82.79.82".to_string()));
+        assert!(ok_trust.trusted_ips.contains(&"192.168.1.99".to_string()));
+        assert!(!ok_trust.trusted_ips.contains(&"8.8.8.8".to_string()));
+
+        let captured = received_trust.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].peer_name, "FANG");
+        assert_eq!(captured[0].peer_access_password, "667788");
+        assert_eq!(captured[0].peer_max_refresh_hz, 144);
+        drop(captured);
 
         server_task.abort();
     }
