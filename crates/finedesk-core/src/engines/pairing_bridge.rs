@@ -820,6 +820,7 @@ where
         ("POST", "/v1/chat-message") => {
             handle_chat_message_request(body, peer.ip(), &state, on_chat_received.as_ref())
         }
+        ("POST", "/v1/type-text") => handle_type_text_request(body, peer.ip(), &state).await,
         ("GET", p) if p.starts_with("/v1/pair-status?id=") => {
             let req_id = p.trim_start_matches("/v1/pair-status?id=");
             if let Some(entry) = state.get_request(req_id) {
@@ -1504,6 +1505,190 @@ pub async fn send_remote_invite_redeem_on_port(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteTypeTextPayload {
+    pub access_password: String,
+    pub text: String,
+    #[serde(default)]
+    pub press_enter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteTypeTextResponse {
+    pub status: String,
+    pub injected_chars: usize,
+    pub message: String,
+}
+
+async fn handle_type_text_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: RemoteTypeTextPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&RemoteTypeTextResponse {
+                    status: "error".into(),
+                    injected_chars: 0,
+                    message: "无效的远程文字注入请求格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "rejected".into(),
+                injected_chars: 0,
+                message: "密码错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    if matches!(
+        state.authenticate_password(&payload.access_password, peer_ip),
+        PasswordAuthKind::Invalid
+    ) {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "rejected".into(),
+                injected_chars: 0,
+                message: "连接密码校验未通过，无法向目标主机输入文字".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    let text = payload.text.trim_matches('\0').to_string();
+    if text.trim().is_empty() && !payload.press_enter {
+        return (
+            "400 Bad Request",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "error".into(),
+                injected_chars: 0,
+                message: "输入文字不能为空".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    if text.chars().count() > MAX_CHAT_TEXT_CHARS {
+        return (
+            "413 Payload Too Large",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "error".into(),
+                injected_chars: 0,
+                message: format!("单次输入超过 {MAX_CHAT_TEXT_CHARS} 字上限"),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let press_enter = payload.press_enter;
+    #[cfg(test)]
+    let inject_res: Result<usize, String> = Ok(text.chars().filter(|&c| c != '\r').count());
+    #[cfg(not(test))]
+    let inject_res: Result<usize, String> = tokio::task::spawn_blocking(move || {
+        crate::platform::inject_unicode_text(&text, press_enter)
+    })
+    .await
+    .map_err(|e| format!("注入任务异常: {e}"))
+    .and_then(|r| r);
+
+    match inject_res {
+        Ok(n) => (
+            "200 OK",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "ok".into(),
+                injected_chars: n,
+                message: if press_enter {
+                    format!("已向被控机输入 {n} 字并回车")
+                } else {
+                    format!("已向被控机光标处输入 {n} 字")
+                },
+            })
+            .unwrap_or_default(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            serde_json::to_string(&RemoteTypeTextResponse {
+                status: "error".into(),
+                injected_chars: 0,
+                message: err,
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+pub async fn send_remote_type_text(
+    host_ip: &str,
+    access_password: &str,
+    text: &str,
+    press_enter: bool,
+) -> Result<RemoteTypeTextResponse, String> {
+    send_remote_type_text_on_port(
+        host_ip,
+        PAIRING_BRIDGE_PORT,
+        access_password,
+        text,
+        press_enter,
+    )
+    .await
+}
+
+pub async fn send_remote_type_text_on_port(
+    host_ip: &str,
+    port: u16,
+    access_password: &str,
+    text: &str,
+    press_enter: bool,
+) -> Result<RemoteTypeTextResponse, String> {
+    let client = build_bridge_client(8)?;
+    let url = format!("http://{}:{}/v1/type-text", host_ip.trim(), port);
+    let body = serde_json::to_string(&RemoteTypeTextPayload {
+        access_password: access_password.trim().to_string(),
+        text: text.to_string(),
+        press_enter,
+    })
+    .map_err(|e| format!("序列化文字注入请求失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接被控端 FineDesk 注入文字（请确认对端已更新至最新版）: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let parsed: RemoteTypeTextResponse =
+        serde_json::from_str(&raw).unwrap_or(RemoteTypeTextResponse {
+            status: if status.is_success() { "ok" } else { "error" }.into(),
+            injected_chars: 0,
+            message: if status.as_u16() == 404 {
+                "被控端 FineDesk 版本较旧，暂不支持免驱动语音上屏，请同步更新被控端".into()
+            } else if raw.trim().is_empty() {
+                format!("HTTP {status}")
+            } else {
+                raw
+            },
+        });
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1993,6 +2178,16 @@ mod tests {
         )
         .await;
         assert!(perm_chat.is_ok());
+
+        // 5. Driverless voice-to-text endpoint `/v1/type-text` rejects bad password & accepts Unicode
+        let bad_type = send_remote_type_text_on_port("127.0.0.1", port, "000000", "你好世界", false).await;
+        assert!(bad_type.is_err());
+
+        let ok_type = send_remote_type_text_on_port("127.0.0.1", port, "999888", "你好 FineDesk，语音输入测试！", true)
+            .await
+            .unwrap();
+        assert_eq!(ok_type.status, "ok");
+        assert_eq!(ok_type.injected_chars, "你好 FineDesk，语音输入测试！".chars().count());
 
         server_task.abort();
     }

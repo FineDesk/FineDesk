@@ -20,6 +20,7 @@ import type {
   PreflightReport,
   RelayHealthResult,
   RelaySettings,
+  RemoteTypeTextResponse,
   RestoreHostResult,
   ShortCodeClaimResult,
   ShortCodeDepositResult,
@@ -466,4 +467,28 @@ export function setOverlayPinned(pinned: boolean): Promise<void> {
 
 export function getOverlaySessionState(): Promise<ActiveOverlaySession> {
   return invoke<ActiveOverlaySession>("get_overlay_session_state");
+}
+
+export function openOverlayVoiceInput(triggerWinH = true): Promise<void> {
+  return invoke<void>("open_overlay_voice_input", { triggerWinH });
+}
+
+export function closeOverlayVoiceInput(): Promise<void> {
+  return invoke<void>("close_overlay_voice_input");
+}
+
+export function triggerLocalVoiceTyping(): Promise<void> {
+  return invoke<void>("trigger_local_voice_typing");
+}
+
+export function sendRemoteVoiceText(
+  text: string,
+  pressEnter = false,
+  keepOpen = false,
+): Promise<RemoteTypeTextResponse> {
+  return invoke<RemoteTypeTextResponse>("send_remote_voice_text", {
+    text,
+    pressEnter,
+    keepOpen,
+  });
 }

@@ -151,31 +151,44 @@ type QualityPreset = "smooth" | "office" | "ultra";
 
 const QUALITY_PRESETS: Record<
   QualityPreset,
-  { label: string; bitrateKbps: number; yuv444: boolean; desc: string }
+  {
+    label: string;
+    bitrateKbps: number;
+    yuv444: boolean;
+    maxFps: number | null;
+    desc: string;
+    tooltip: string;
+  }
 > = {
   smooth: {
     label: "流畅",
-    bitrateKbps: 25000,
+    bitrateKbps: 15000,
     yuv444: false,
-    desc: "省带宽，适合弱网",
+    maxFps: 60,
+    desc: "15M · 4:2:0 · 60Hz（弱网/热点省流）",
+    tooltip: "流畅档：15 Mbps · 4:2:0 · 限 60Hz（带宽直降 75%，手机热点与弱网专用）",
   },
   office: {
-    label: "超清办公",
-    bitrateKbps: 60000,
+    label: "超清",
+    bitrateKbps: 50000,
     yuv444: true,
-    desc: "文字锐利 1:1 对齐（推荐）",
+    maxFps: null,
+    desc: "50M · 4:4:4 · 文字锐利 1:1（推荐）",
+    tooltip: "超清档：50 Mbps · HEVC 4:4:4 · 原生高刷（跨外网文字锐利 1:1 黄金档）",
   },
   ultra: {
     label: "极致",
     bitrateKbps: 90000,
     yuv444: true,
-    desc: "最高码率与清晰度",
+    maxFps: null,
+    desc: "90M · 4:4:4 · 影音设计高刷",
+    tooltip: "极致档：90 Mbps · HEVC 4:4:4 · 原生高刷（适合局域网视频剪辑/设计/游戏）",
   },
 };
 
 function presetFromCard(card: DeviceCard): QualityPreset {
-  if (!card.yuv444 || card.bitrate_kbps <= 35000) return "smooth";
-  if (card.bitrate_kbps >= 80000) return "ultra";
+  if (!card.yuv444 || card.bitrate_kbps <= 25000) return "smooth";
+  if (card.bitrate_kbps >= 75000) return "ultra";
   return "office";
 }
 
@@ -640,7 +653,7 @@ export default function App() {
           preferred_width: 1920,
           preferred_height: 1080,
           target_fps: 120,
-          bitrate_kbps: 60000,
+          bitrate_kbps: 50000,
           yuv444: true,
           rdp_fallback_enabled: true,
         },
@@ -660,6 +673,22 @@ export default function App() {
   const localLanIps = hostPairing?.lan_ipv4_addresses ?? hostOverview?.lan_ipv4_addresses ?? [];
   const primaryLanIp = localLanIps[0] ?? null;
   const lanModeReady = Boolean(primaryLanIp) && (hostPairing?.allow_lan_pairing ?? true);
+
+  const selfIpSet = useMemo(() => {
+    const s = new Set<string>(["127.0.0.1", "localhost", "::1"]);
+    const selfTs = report?.profile.tailscale.self_ipv4?.trim().toLowerCase();
+    if (selfTs) s.add(selfTs);
+    for (const lan of localLanIps) {
+      const clean = lan.trim().toLowerCase();
+      if (clean) s.add(clean);
+    }
+    return s;
+  }, [report?.profile.tailscale.self_ipv4, localLanIps]);
+
+  const isSelfIp = (ip: string): boolean => {
+    const clean = ip.trim().toLowerCase();
+    return selfIpSet.has(clean) || clean.startsWith("127.");
+  };
 
   const hostReady =
     Boolean(report?.profile.sunshine.installed) &&
@@ -735,10 +764,12 @@ export default function App() {
 
   const handleChangePreset = async (item: MergedDevice, preset: QualityPreset) => {
     const spec = QUALITY_PRESETS[preset];
+    const nativeHz = Math.max(60, item.card.host_max_refresh_hz || 120);
     await upsertCard({
       ...item.card,
       bitrate_kbps: spec.bitrateKbps,
       yuv444: spec.yuv444,
+      target_fps: spec.maxFps ?? nativeHz,
     });
   };
 
@@ -790,7 +821,7 @@ export default function App() {
           preferred_width: 1920,
           preferred_height: 1080,
           target_fps: hz,
-          bitrate_kbps: 60000,
+          bitrate_kbps: 50000,
           yuv444: true,
           rdp_fallback_enabled: true,
           prefer_windowed: newPreferWindowed,
@@ -973,7 +1004,7 @@ export default function App() {
       preferred_width: 1920,
       preferred_height: 1080,
       target_fps: activeReport.recommended_client_fps || 120,
-      bitrate_kbps: 60000,
+      bitrate_kbps: 50000,
       yuv444: true,
       rdp_fallback_enabled: activeReport.profile.rdp.enabled_in_registry,
     };
@@ -2071,6 +2102,7 @@ export default function App() {
                     streamingState.streaming &&
                     streamingState.host_ip === item.card.tailscale_ip;
                   const isWindowed = Boolean(item.card.prefer_windowed);
+                  const isSelf = isSelfIp(item.card.tailscale_ip);
                   const isPwdSaved = hasSavedPeerPwd(item.card.tailscale_ip);
                   const unreadCount = unreadChatMap[item.card.tailscale_ip.trim().toLowerCase()] ?? 0;
 
@@ -2126,11 +2158,19 @@ export default function App() {
                             <span className="truncate text-[15px] font-semibold text-slate-900 dark:text-white">
                               {item.card.name}
                             </span>
+                            {isSelf && (
+                              <span
+                                title="该地址属于当前电脑本机，已禁用连接防止画面套娃"
+                                className="inline-flex shrink-0 items-center rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-700 ring-1 ring-sky-200 dark:bg-sky-500/20 dark:text-sky-300 dark:ring-sky-500/35"
+                              >
+                                本机
+                              </span>
+                            )}
                             <span
                               className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                                 isStreamingThis
                                   ? "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
-                                  : isOnline
+                                  : isOnline || isSelf
                                     ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
                                     : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
                               }`}
@@ -2139,17 +2179,21 @@ export default function App() {
                                 className={`h-1.5 w-1.5 rounded-full ${
                                   isStreamingThis
                                     ? "animate-pulse bg-rose-500"
-                                    : isOnline
+                                    : isOnline || isSelf
                                       ? "bg-emerald-500"
                                       : "bg-slate-400"
                                 }`}
                               />
-                              {isStreamingThis ? "远程控制中" : statusLabel}
+                              {isStreamingThis ? "远程控制中" : isSelf ? "当前本机" : statusLabel}
                             </span>
                           </div>
                           <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
                             {item.card.tailscale_ip} ·{" "}
-                            {isWindowed ? "窗口模式（可拖拽缩放）" : QUALITY_PRESETS[preset].desc}
+                            {isSelf
+                              ? "已防呆锁定，避免自己连接自己造成画面套娃"
+                              : isWindowed
+                                ? `窗口模式 · ${QUALITY_PRESETS[preset].desc}`
+                                : QUALITY_PRESETS[preset].desc}
                           </div>
                         </div>
                       </div>
@@ -2159,6 +2203,7 @@ export default function App() {
                           {(["smooth", "office", "ultra"] as QualityPreset[]).map((key) => (
                             <button
                               key={key}
+                              title={QUALITY_PRESETS[key].tooltip}
                               onClick={() => handleChangePreset(item, key)}
                               className={`rounded-lg px-2 py-1 font-medium transition ${
                                 preset === key
@@ -2199,9 +2244,14 @@ export default function App() {
                         </div>
 
                         <button
+                          disabled={isSelf}
                           onClick={() => openChatDrawer(item.card.tailscale_ip, item.card.name)}
-                          title="打开微信式点对点对话框（直接发文字、多选文件与整个文件夹）"
-                          className="relative inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+                          title={
+                            isSelf
+                              ? "当前卡片指向本机，无需与自己对话"
+                              : "打开微信式点对点对话框（直接发文字、多选文件与整个文件夹）"
+                          }
+                          className="relative inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
                         >
                           <MessageSquare className="h-3.5 w-3.5" />
                           对话
@@ -2213,13 +2263,16 @@ export default function App() {
                         </button>
 
                         <button
+                          disabled={isSelf}
                           onClick={() => openFileTransferModal(item.card)}
                           title={
-                            isPwdSaved
-                              ? "已记住配对密码，点此免密极速直传多文件或文件夹"
-                              : "通过端口 47995 局域网/P2P 极速直传文件或文件夹"
+                            isSelf
+                              ? "当前卡片指向本机，无需向自己传文件"
+                              : isPwdSaved
+                                ? "已记住配对密码，点此免密极速直传多文件或文件夹"
+                                : "通过端口 47995 局域网/P2P 极速直传文件或文件夹"
                           }
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
                         >
                           <Send className="h-3.5 w-3.5" />
                           传文件
@@ -2232,6 +2285,15 @@ export default function App() {
                           >
                             <Power className="h-3.5 w-3.5" />
                             一键断开
+                          </button>
+                        ) : isSelf ? (
+                          <button
+                            disabled
+                            title="当前卡片指向本机，已禁用连接防止画面套娃"
+                            className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-xl bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-400 dark:bg-slate-800 dark:text-slate-500"
+                          >
+                            <Monitor className="h-3.5 w-3.5" />
+                            本机
                           </button>
                         ) : (
                           <button

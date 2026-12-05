@@ -157,16 +157,48 @@ async fn tcp_port_reachable(host_ip: &str, port: u16, timeout_ms: u64) -> bool {
 /// Pre-flight network & service reachability guard executed BEFORE spawning any headless
 /// `Moonlight.exe pair` or `Moonlight.exe stream` process so third-party error popups
 /// (e.g. "无法连接到 100.x.x.x") NEVER appear when the target is offline or unjoined.
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "::1"
+        || trimmed
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn verify_host_reachable_before_launch(
     host_ip: &str,
     require_bridge: bool,
 ) -> Result<(), String> {
     let clean_ip = host_ip.trim();
+
+    // Self-connection recursion guard: never allow connecting to this PC's own loopback / LAN / Tailscale IP
+    if is_loopback_host(clean_ip) {
+        return Err(format!(
+            "无法连接本机地址（{clean_ip}）：检测到该设备指向本机自身，已拦截防画面无限套娃。"
+        ));
+    }
+    let local_lans = platform::detect_local_lan_ipv4s();
+    if local_lans.iter().any(|ip| ip.eq_ignore_ascii_case(clean_ip)) {
+        return Err(format!(
+            "无法连接本机局域网地址（{clean_ip}）：检测到该设备指向本机自身，已拦截防画面无限套娃。"
+        ));
+    }
+    let self_ts = tokio::task::spawn_blocking(query_local_tailscale)
+        .await
+        .ok();
+    if self_ts
+        .as_ref()
+        .and_then(|s| s.self_ipv4.as_deref())
+        .is_some_and(|ip| ip.eq_ignore_ascii_case(clean_ip))
+    {
+        return Err(format!(
+            "无法连接本机跨网地址（{clean_ip}）：检测到该设备指向本机自身，已拦截防画面无限套娃。"
+        ));
+    }
+
     if is_tailscale_cgnat_v4(clean_ip) {
-        let ts = tokio::task::spawn_blocking(query_local_tailscale)
-            .await
-            .ok();
-        let ts_online = ts
+        let ts_online = self_ts
             .as_ref()
             .is_some_and(|s| s.installed && s.backend_state == "Running");
         if !ts_online {
@@ -1359,6 +1391,16 @@ pub async fn import_and_pair_share_code_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_loopback_addresses_for_self_connect_guard() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.1.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("192.168.1.50"));
+        assert!(!is_loopback_host("100.68.249.16"));
+    }
 
     #[test]
     fn recognizes_tailscale_cgnat_range_only() {

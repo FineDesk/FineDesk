@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::state::{ActiveOverlaySession, AppState};
 use crate::stream_manager::stop_managed_stream;
@@ -9,12 +9,47 @@ use crate::stream_manager::stop_managed_stream;
 pub const OVERLAY_LABEL: &str = "overlay";
 const OVERLAY_WIDTH: f64 = 780.0;
 const OVERLAY_HEIGHT: f64 = 56.0;
+const OVERLAY_VOICE_HEIGHT: f64 = 178.0;
 
 static OVERLAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_PINNED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_overlay_pinned(pinned: bool) {
     OVERLAY_PINNED.store(pinned, Ordering::SeqCst);
+}
+
+pub fn set_overlay_voice_active(app: &AppHandle, active: bool) -> Result<(), String> {
+    OVERLAY_VOICE_ACTIVE.store(active, Ordering::SeqCst);
+    let Some(ov) = app.get_webview_window(OVERLAY_LABEL) else {
+        return Err("顶边悬浮条当前未打开".to_string());
+    };
+    let target_h = if active {
+        OVERLAY_VOICE_HEIGHT
+    } else {
+        OVERLAY_HEIGHT
+    };
+    let _ = ov.set_size(LogicalSize::new(OVERLAY_WIDTH, target_h));
+    if active {
+        let _ = ov.set_ignore_cursor_events(false);
+        let _ = ov.show();
+        raise_window_topmost(&ov);
+        let _ = ov.set_focus();
+        let _ = app.emit_to(OVERLAY_LABEL, "overlay://hover-state", true);
+        let _ = app.emit_to(OVERLAY_LABEL, "overlay://voice-mode", true);
+    } else {
+        let _ = app.emit_to(OVERLAY_LABEL, "overlay://voice-mode", false);
+        let target_pid = app
+            .state::<AppState>()
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.pid));
+        if let Some(pid) = target_pid {
+            let _ = finedesk_core::platform::focus_window_by_pid(pid);
+        }
+    }
+    Ok(())
 }
 
 fn raise_window_topmost(ov: &tauri::WebviewWindow) {
@@ -39,6 +74,7 @@ pub fn spawn_overlay_window(
     session: ActiveOverlaySession,
 ) -> Result<(), String> {
     OVERLAY_PINNED.store(false, Ordering::SeqCst);
+    OVERLAY_VOICE_ACTIVE.store(false, Ordering::SeqCst);
     {
         let state = app.state::<AppState>();
         let mut guard = state
@@ -147,12 +183,30 @@ pub fn spawn_overlay_window(
                         let _ = app_handle.emit_to(OVERLAY_LABEL, "overlay://hover-state", true);
                         continue;
                     }
+                    "voice_input" => {
+                        let next_voice = !OVERLAY_VOICE_ACTIVE.load(Ordering::SeqCst);
+                        last_active = tokio::time::Instant::now() + Duration::from_secs(5);
+                        expanded = true;
+                        let _ = set_overlay_voice_active(&app_handle, next_voice);
+                        if next_voice {
+                            tauri::async_runtime::spawn(async {
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                let _ = tokio::task::spawn_blocking(
+                                    finedesk_core::platform::trigger_windows_voice_typing,
+                                )
+                                .await;
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        continue;
+                    }
                     _ => {}
                 }
             }
 
             // 3. Cursor top-center trigger zone (physical DPI pixels)
-            let pinned = OVERLAY_PINNED.load(Ordering::SeqCst);
+            let pinned = OVERLAY_PINNED.load(Ordering::SeqCst)
+                || OVERLAY_VOICE_ACTIVE.load(Ordering::SeqCst);
             let (left, right, height) = match (ov.outer_position(), ov.outer_size()) {
                 (Ok(pos), Ok(size)) => (pos.x, pos.x + size.width as i32, size.height as i32),
                 _ => (fallback_left, fallback_right, OVERLAY_HEIGHT as i32),
@@ -193,6 +247,7 @@ pub fn spawn_overlay_window(
 pub fn destroy_overlay_window(app: &AppHandle) -> Result<(), String> {
     OVERLAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
     OVERLAY_PINNED.store(false, Ordering::SeqCst);
+    OVERLAY_VOICE_ACTIVE.store(false, Ordering::SeqCst);
     if let Some(win) = app.get_webview_window(OVERLAY_LABEL) {
         win.close()
             .map_err(|e| format!("关闭顶边悬浮条失败: {e}"))?;

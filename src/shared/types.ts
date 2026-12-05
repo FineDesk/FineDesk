@@ -447,3 +447,9 @@ export interface CapturedAuthKeyEvent {
   host_tailscale_online: boolean;
   host_tailscale_ipv4: string | null;
 }
+
+export interface RemoteTypeTextResponse {
+  status: string;
+  injected_chars: number;
+  message: string;
+}

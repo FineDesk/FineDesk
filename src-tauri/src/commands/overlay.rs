@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use tauri::{AppHandle, Emitter, Manager};
 
+use finedesk_core::engines::pairing_bridge::{RemoteTypeTextResponse, send_remote_type_text};
 use finedesk_core::platform::{self, StreamHotkey};
 
-use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window};
-use crate::state::{ActiveOverlaySession, AppState};
+use crate::overlay_manager::{OVERLAY_LABEL, destroy_overlay_window, set_overlay_voice_active};
+use crate::state::{ActiveOverlaySession, AppState, load_peer_access_password};
 use crate::stream_manager::stop_managed_stream;
 
 #[tauri::command]
@@ -87,4 +90,99 @@ pub async fn get_overlay_session_state(
         .lock()
         .map_err(|_| "State lock poisoned".to_string())?;
     Ok(guard.clone().unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn open_overlay_voice_input(
+    app: AppHandle,
+    trigger_win_h: bool,
+) -> Result<(), String> {
+    set_overlay_voice_active(&app, true)?;
+    if trigger_win_h {
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let _ = tokio::task::spawn_blocking(platform::trigger_windows_voice_typing).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn close_overlay_voice_input(app: AppHandle) -> Result<(), String> {
+    set_overlay_voice_active(&app, false)
+}
+
+#[tauri::command]
+pub async fn trigger_local_voice_typing() -> Result<(), String> {
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::task::spawn_blocking(platform::trigger_windows_voice_typing)
+        .await
+        .map_err(|e| format!("唤起系统语音键入失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn send_remote_voice_text(
+    app: AppHandle,
+    text: String,
+    press_enter: bool,
+    keep_open: bool,
+) -> Result<RemoteTypeTextResponse, String> {
+    let clean = text.trim_matches('\0').to_string();
+    if clean.trim().is_empty() && !press_enter {
+        return Err("请先说出或输入要发送到被控机的文字".to_string());
+    }
+
+    let (is_preview, host_ip, ephemeral_pwd, stream_pid) = {
+        let state = app.state::<AppState>();
+        let sess = state
+            .active_session
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (preview, ip) = match sess {
+            Some(s) => (s.is_preview_mode, s.host_ip),
+            None => (true, String::new()),
+        };
+        let (ephem, pid) = state
+            .managed_stream
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|p| (p.ephemeral_close_password.clone(), Some(p.pid)))
+            })
+            .unwrap_or((None, None));
+        (preview, ip, ephem, pid)
+    };
+
+    if is_preview {
+        if !keep_open {
+            let _ = set_overlay_voice_active(&app, false);
+        }
+        return Ok(RemoteTypeTextResponse {
+            status: "ok".into(),
+            injected_chars: clean.chars().count(),
+            message: format!("预览模式模拟发送成功（共 {} 字）", clean.chars().count()),
+        });
+    }
+
+    if host_ip.trim().is_empty() {
+        return Err("当前未检测到活动的远程主机会话".to_string());
+    }
+
+    let password = ephemeral_pwd
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| load_peer_access_password(&host_ip))
+        .ok_or_else(|| {
+            "本机尚未保存该主机的连接密码，请先在主界面对该电脑进行一次免密配对或导入专属码"
+                .to_string()
+        })?;
+
+    if !keep_open {
+        let _ = set_overlay_voice_active(&app, false);
+    } else if let Some(pid) = stream_pid {
+        let _ = platform::focus_window_by_pid(pid);
+    }
+    // Brief yield so Moonlight regains foreground focus cleanly if needed
+    tokio::time::sleep(Duration::from_millis(45)).await;
+
+    send_remote_type_text(&host_ip, &password, &clean, press_enter).await
 }

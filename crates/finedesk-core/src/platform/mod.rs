@@ -438,3 +438,38 @@ pub fn extract_tailscale_auth_key(text: &str) -> Option<String> {
         }
     }
 }
+
+pub fn inject_unicode_text(text: &str, press_enter: bool) -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::inject_unicode_text(text, press_enter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, press_enter);
+        Err("免驱动远程文字注入目前仅支持 Windows 被控端。".to_string())
+    }
+}
+
+pub fn trigger_windows_voice_typing() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::trigger_windows_voice_typing()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("系统原生语音键入（Win+H）仅支持 Windows 客户端。".to_string())
+    }
+}
+
+pub fn focus_window_by_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::overlay_win32::focus_window_by_pid(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}

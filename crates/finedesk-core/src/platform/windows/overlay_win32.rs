@@ -7,9 +7,9 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_HOME, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
-    VK_Q, VK_S, VK_SHIFT, VK_X,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F2, VK_H, VK_HOME, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_Q, VK_RETURN, VK_S, VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -91,6 +91,7 @@ fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
 
 /// Physical OS-level hotkey check (works regardless of IME, focus, or Moonlight LL keyboard hook):
 /// - `Ctrl + Alt + Shift + Q` -> `Some("quit")`
+/// - `Ctrl + Alt + Shift + V` -> `Some("voice_input")`
 /// - `Ctrl + Alt + Home` -> `Some("show_overlay")`
 pub fn poll_physical_stream_hotkey() -> Option<&'static str> {
     let ctrl = is_vk_down(VK_CONTROL);
@@ -100,6 +101,9 @@ pub fn poll_physical_stream_hotkey() -> Option<&'static str> {
     }
     if is_vk_down(VK_SHIFT) && is_vk_down(VK_Q) {
         return Some("quit");
+    }
+    if is_vk_down(VK_SHIFT) && is_vk_down(VK_V) {
+        return Some("voice_input");
     }
     if is_vk_down(VK_HOME) {
         return Some("show_overlay");
@@ -415,4 +419,114 @@ pub fn send_stream_hotkey(hotkey: StreamHotkey) -> Result<(), String> {
     send_inputs_checked(&mods_up, "mods_up")?;
 
     Ok(())
+}
+
+fn make_unicode_key_input(code_unit: u16, key_up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: code_unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn build_unicode_inputs(text: &str, press_enter: bool) -> (Vec<INPUT>, usize) {
+    let mut inputs = Vec::with_capacity(text.len() * 2 + 2);
+    let mut char_count = 0usize;
+
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        char_count += 1;
+        if ch == '\n' {
+            inputs.push(make_key_input(VK_RETURN, false));
+            inputs.push(make_key_input(VK_RETURN, true));
+            continue;
+        }
+        let mut utf16 = [0u16; 2];
+        for unit in ch.encode_utf16(&mut utf16) {
+            inputs.push(make_unicode_key_input(*unit, false));
+            inputs.push(make_unicode_key_input(*unit, true));
+        }
+    }
+
+    if press_enter {
+        inputs.push(make_key_input(VK_RETURN, false));
+        inputs.push(make_key_input(VK_RETURN, true));
+    }
+
+    (inputs, char_count)
+}
+
+/// Inject UTF-8 text (Chinese, punctuation, English, Emoji, newlines) directly into the active
+/// foreground window cursor on Windows via `SendInput(KEYEVENTF_UNICODE)`.
+/// Does NOT touch or overwrite the user's clipboard and bypasses remote IME layout mismatches.
+pub fn inject_unicode_text(text: &str, press_enter: bool) -> Result<usize, String> {
+    let (inputs, char_count) = build_unicode_inputs(text, press_enter);
+    if inputs.is_empty() {
+        return Ok(0);
+    }
+
+    // Send in bounded batches so long paragraphs never overflow the Windows input event queue.
+    const BATCH_EVENTS: usize = 64;
+    for (idx, chunk) in inputs.chunks(BATCH_EVENTS).enumerate() {
+        send_inputs_checked(chunk, "unicode_text")?;
+        if idx > 0 || inputs.len() > BATCH_EVENTS {
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+    Ok(char_count)
+}
+
+/// Trigger the local client PC's native Windows 10/11 Voice Typing (`Win + H`) popover
+/// so the user can dictate Chinese/English with built-in Microsoft speech recognition
+/// without installing any virtual audio drivers or third-party cloud API keys.
+pub fn trigger_windows_voice_typing() -> Result<(), String> {
+    let win_down = [make_key_input(VK_LWIN, false)];
+    send_inputs_checked(&win_down, "win_h_win_down")?;
+    thread::sleep(Duration::from_millis(25));
+
+    let h_down = [make_key_input(VK_H, false)];
+    send_inputs_checked(&h_down, "win_h_h_down")?;
+    thread::sleep(Duration::from_millis(35));
+
+    let h_up = [make_key_input(VK_H, true)];
+    send_inputs_checked(&h_up, "win_h_h_up")?;
+    thread::sleep(Duration::from_millis(20));
+
+    let win_up = [make_key_input(VK_LWIN, true)];
+    send_inputs_checked(&win_up, "win_h_win_up")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_unicode_sendinput_events_for_cjk_newline_and_emoji() {
+        // "你好\nA😀" -> 2 CJK (4 events) + 1 newline (2 VK_RETURN) + 1 ASCII (2 events) + 1 surrogate-pair emoji (4 events) + enter (2 VK_RETURN) = 14 events
+        let (inputs, chars) = build_unicode_inputs("你好\r\nA😀", true);
+        assert_eq!(chars, 5);
+        assert_eq!(inputs.len(), 14);
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VIRTUAL_KEY(0));
+            assert_eq!(inputs[0].Anonymous.ki.wScan, '你' as u16);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_RETURN);
+            assert_eq!(inputs[12].Anonymous.ki.wVk, VK_RETURN);
+        }
+    }
 }

@@ -266,7 +266,7 @@ export function UnifiedAddComputerModal({
       preferred_width: 1920,
       preferred_height: 1080,
       target_fps: hz,
-      bitrate_kbps: 60000,
+      bitrate_kbps: 50000,
       yuv444: true,
       rdp_fallback_enabled: true,
       prefer_windowed: manualPreferWindowed,

@@ -350,6 +350,10 @@ pub fn run() {
             commands::overlay::set_overlay_click_through,
             commands::overlay::set_overlay_pinned,
             commands::overlay::get_overlay_session_state,
+            commands::overlay::open_overlay_voice_input,
+            commands::overlay::close_overlay_voice_input,
+            commands::overlay::trigger_local_voice_typing,
+            commands::overlay::send_remote_voice_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FineDesk application");
