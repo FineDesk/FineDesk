@@ -160,6 +160,10 @@ pub fn build_stream_launch_spec(
         cfg.bitrate_kbps.to_string(),
         "--display-mode".to_string(),
         cfg.window_mode.moonlight_cli_arg().to_string(),
+        "--audio-config".to_string(),
+        "stereo".to_string(),
+        "--no-audio-on-host".to_string(),
+        "--no-mute-on-focus-loss".to_string(),
         "--video-codec".to_string(),
         cfg.video_codec.moonlight_cli_arg().to_string(),
         "--video-decoder".to_string(),
@@ -509,6 +513,9 @@ size=1
         assert!(spec.args.contains(&"--yuv444".to_string()));
         assert!(spec.args.contains(&"borderless".to_string()));
         assert!(spec.args.contains(&"HEVC".to_string()));
+        assert!(spec.args.contains(&"--audio-config".to_string()));
+        assert!(spec.args.contains(&"stereo".to_string()));
+        assert!(spec.args.contains(&"--no-mute-on-focus-loss".to_string()));
     }
 
     #[test]

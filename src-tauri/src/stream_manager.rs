@@ -171,7 +171,7 @@ async fn verify_host_reachable_before_launch(
             .is_some_and(|s| s.installed && s.backend_state == "Running");
         if !ts_online {
             return Err(format!(
-                "无法连接跨外网主机（{clean_ip}）：本机尚未加入跨外网私网（当前仅处局域网模式）。请在办公室主机「专属连接码」里填一次跨外网密钥后重新复制粘贴，或先点击顶栏「跨外网设置」入网。"
+                "无法连接跨外网主机（{clean_ip}）：本机尚未加入跨外网私网（当前仅处局域网模式）。请在办公室主机底栏「生成专属连接码」填入一次跨外网密钥后重新生成 8 位码（或复制离线长码），再点击本机「添加电脑」导入。"
             ));
         }
     }
@@ -1186,7 +1186,7 @@ pub async fn import_and_pair_share_code_flow(
         emit_import_progress(app, "relay", "正在从零知识盲信箱取件并在本地解密 8 位码...", 8);
         let claimed = claim_short_code(&effective_url, &short_code).await?;
         if claimed.kind == RelayPayloadKind::Invite {
-            return Err("该 8 位数字码是「临时远程协助码」（断开即失效），请改点主界面右上角「临时远程」输入此 8 位码。".into());
+            return Err("该 8 位数字码是「临时远程协助码」（断开即失效），请在「添加电脑」弹窗内直接输入此 8 位码即可自动识别并连接。".into());
         }
         claimed.payload
     } else {
@@ -1333,7 +1333,7 @@ pub async fn import_and_pair_share_code_flow(
         && !has_embedded_auth_key
     {
         format!(
-            "已添加「{}」并记住免密凭据，但该专属码未含跨外网密钥且本机尚未加入跨外网私网——同局域网可直接连；若跨外网（如手机热点）连接，请在办公室主机「专属连接码」填一次跨外网密钥后重新复制粘贴。",
+            "已添加「{}」并记住免密凭据，但该专属码未含跨外网密钥且本机尚未加入跨外网私网——同局域网可直接连；若跨外网（如手机热点）连接，请在办公室主机底栏「生成专属连接码」填入一次跨外网密钥后重新生成 8 位码。",
             card.name
         )
     } else if password_saved {

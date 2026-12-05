@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ChatDrawer from "./ChatDrawer";
-import { AssistOtherModal, HostInviteModal } from "./TempInviteModals";
+import { HostInviteModal } from "./TempInviteModals";
+import { UnifiedAddComputerModal } from "./UnifiedAddComputerModal";
 import { WanOnboardingModal } from "./WanOnboardingModal";
 import {
   AlertTriangle,
@@ -13,7 +14,6 @@ import {
   Clock,
   CloudDownload,
   Copy,
-  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -24,7 +24,6 @@ import {
   FolderOpen,
   FolderUp,
   Hash,
-  Headphones,
   KeyRound,
   Laptop,
   Lock,
@@ -80,7 +79,6 @@ import {
   getSavedHostWanAuthKey,
   getSavedPeerPasswordHosts,
   getTempInviteStatus,
-  importAndPairShareCode,
   inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
@@ -235,18 +233,17 @@ export default function App() {
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingCard, setEditingCard] = useState<DeviceCard | null>(null);
-  const [showImportModal, setShowImportModal] = useState(false);
+  const [showUnifiedAddModal, setShowUnifiedAddModal] = useState(false);
+  const [unifiedAddInitialTab, setUnifiedAddInitialTab] = useState<"code" | "manual">("code");
   const [showShareModal, setShowShareModal] = useState(false);
 
   // Step 3: Temporary Assistance Invite & Cross-Internet Foolproof Onboarding state
   const [activeTempInvite, setActiveTempInvite] = useState<TempInviteView | null>(null);
   const [showHostInviteModal, setShowHostInviteModal] = useState(false);
-  const [showAssistOtherModal, setShowAssistOtherModal] = useState(false);
   const [showWanModal, setShowWanModal] = useState(false);
   const [engineTrayStatus, setEngineTrayStatus] = useState<EngineTrayStatusView | null>(null);
   const [applyingSilentMode, setApplyingSilentMode] = useState(false);
   const [exportedShareCode, setExportedShareCode] = useState("");
-  const [importingWanJoin, setImportingWanJoin] = useState(false);
 
   // ToDesk-style first-time connect password modal
   const [passwordModal, setPasswordModal] = useState<{
@@ -339,15 +336,7 @@ export default function App() {
   const [newMaxHz, setNewMaxHz] = useState("120");
   const [newPreferWindowed, setNewPreferWindowed] = useState(false);
 
-  // Import / Export bundle & P0 8-Digit Blind Mailbox + P1 Lock-Free Clipboard Auto-Capture state
-  const [importMode, setImportMode] = useState<"short" | "long">("short");
-  const [importShortCode, setImportShortCode] = useState("");
-  const [importText, setImportText] = useState("");
-  const [importError, setImportError] = useState<string | null>(null);
-  const [editingImportRelay, setEditingImportRelay] = useState(false);
-  const [importRelayNote, setImportRelayNote] = useState<string | null>(null);
-  const [testingImportRelay, setTestingImportRelay] = useState(false);
-
+  // P0 8-Digit Blind Mailbox + P1 Lock-Free Clipboard Auto-Capture state
   const [relaySettings, setRelaySettings] = useState<RelaySettings>({
     relay_url: "",
     ttl_secs: 300,
@@ -830,11 +819,9 @@ export default function App() {
     await saveDevices(next);
   };
 
-  const formatTypingShortDigits = (raw: string): string => {
-    const trimmed = raw.trim();
-    if (trimmed.includes("FD-SHARE:") || trimmed.startsWith("{")) return raw;
-    const digits = raw.replace(/[^0-9]/g, "").slice(0, 8);
-    return digits.length > 4 ? `${digits.slice(0, 4)}-${digits.slice(4)}` : digits;
+  const openUnifiedAddModal = (tab: "code" | "manual" = "code") => {
+    setUnifiedAddInitialTab(tab);
+    setShowUnifiedAddModal(true);
   };
 
   const formatMmSs = (expiresAtUnix: number): string => {
@@ -853,19 +840,15 @@ export default function App() {
     const ttl = ttlOverride ?? relayTtlDraft;
     setRelayConfigError(null);
     setShareShortError(null);
-    setImportError(null);
-    setImportRelayNote(null);
 
     if (runHealthCheck && url) {
       setTestingRelay(true);
-      setTestingImportRelay(true);
       try {
         const health = await testRelayConnection(url);
         setRelayHealth(health);
         if (!health.reachable) {
           setRelayConfigError(health.detail);
           setShareShortError(health.detail);
-          setImportError(health.detail);
           return null;
         }
         const saved = await saveRelaySettings(health.relay_url, ttl);
@@ -873,19 +856,15 @@ export default function App() {
         setRelayUrlDraft(saved.relay_url);
         setRelayTtlDraft(saved.ttl_secs);
         setEditingShareRelay(false);
-        setEditingImportRelay(false);
-        setImportRelayNote(`✓ ${health.detail}`);
         showToast(`盲信箱已连通并保存（${health.latency_ms}ms）`);
         return saved;
       } catch (err) {
         const msg = String(err);
         setRelayConfigError(msg);
         setShareShortError(msg);
-        setImportError(msg);
         return null;
       } finally {
         setTestingRelay(false);
-        setTestingImportRelay(false);
       }
     }
 
@@ -896,7 +875,6 @@ export default function App() {
       setRelayUrlDraft(saved.relay_url);
       setRelayTtlDraft(saved.ttl_secs);
       setEditingShareRelay(false);
-      setEditingImportRelay(false);
       showToast(saved.relay_url ? "盲信箱地址已保存" : "已清空盲信箱地址（仅用离线长码）");
       return saved;
     } catch (err) {
@@ -950,51 +928,6 @@ export default function App() {
       setShareShortError(String(err));
     } finally {
       setPublishingShareShort(false);
-    }
-  };
-
-  const handleImportBundle = async () => {
-    const raw = importMode === "short" ? importShortCode.trim() : importText.trim();
-    if (!raw) {
-      setImportError(
-        importMode === "short"
-          ? "请输入主机「专属连接码」显示的 8 位数字（例如 4829-7316）"
-          : "请先粘贴从办公室主机「专属连接码」复制的离线长码（FD-SHARE:...）。",
-      );
-      return;
-    }
-    const isLongPaste = raw.includes("FD-SHARE:") || raw.startsWith("{");
-    if (importMode === "short" && !isLongPaste && !relayUrlDraft.trim()) {
-      setImportError("使用 8 位短数字码前，请先在下方填写与主机一致的盲信箱地址。");
-      setEditingImportRelay(true);
-      return;
-    }
-    setImportError(null);
-    setImportingWanJoin(true);
-    setHostSetupProgress({
-      stage: "parse",
-      message: isLongPaste ? "正在解析专属连接码..." : "正在从零知识盲信箱解密 8 位数字码...",
-      percent: 10,
-    });
-    try {
-      const effectiveRelay =
-        importMode === "short" && !isLongPaste && relayUrlDraft.trim()
-          ? relayUrlDraft.trim()
-          : null;
-      if (effectiveRelay && effectiveRelay !== relaySettings.relay_url) {
-        const saved = await saveRelaySettings(effectiveRelay, null).catch(() => null);
-        if (saved) setRelaySettings(saved);
-      }
-      const res = await importAndPairShareCode(raw, effectiveRelay);
-      setImportShortCode("");
-      setImportText("");
-      setShowImportModal(false);
-      await refreshAll();
-      showToast(res.message);
-    } catch (err) {
-      setImportError(String(err));
-    } finally {
-      setImportingWanJoin(false);
     }
   };
 
@@ -1744,26 +1677,28 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
-          {streamingState.streaming && (
+          {(streamingState.streaming || incomingSession?.active_streaming) && (
             <button
-              onClick={handleStopStream}
-              title={`断开对 ${streamingState.host_name ?? ""} 的远程控制`}
-              className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500"
-            >
-              <Power className="h-3.5 w-3.5" />
-              一键断开
-            </button>
-          )}
-
-          {incomingSession?.active_streaming && (
-            <button
-              disabled={disconnectingIncoming || !incomingSession.can_disconnect}
-              onClick={() => void handleDisconnectIncoming()}
-              title="断开当前远程连接"
+              disabled={
+                !streamingState.streaming &&
+                (disconnectingIncoming || !incomingSession?.can_disconnect)
+              }
+              onClick={() => {
+                if (streamingState.streaming) {
+                  void handleStopStream();
+                } else {
+                  void handleDisconnectIncoming();
+                }
+              }}
+              title={
+                streamingState.streaming
+                  ? `断开对 ${streamingState.host_name ?? ""} 的远程控制`
+                  : "断开当前远程连接"
+              }
               className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-rose-500 disabled:opacity-60"
             >
               <Power className="h-3.5 w-3.5" />
-              {disconnectingIncoming ? "断开中..." : "断开连接"}
+              {!streamingState.streaming && disconnectingIncoming ? "断开中..." : "断开连接"}
             </button>
           )}
 
@@ -2083,60 +2018,48 @@ export default function App() {
               </div>
             )}
 
-            {/* Section Header */}
-            <div className="mb-4 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
+            {/* Section Header: Minimalist with persistent quick '+' icon + single Host Temp Invite button */}
+            <div className="mb-4 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
                 <h1 className="text-lg font-semibold text-slate-900 dark:text-white">我的设备</h1>
                 <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                   {devices.length}
                 </span>
-              </div>
-
-              <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setShowAssistOtherModal(true)}
-                  title="粘贴对方发来的临时邀请码，一键协助对方电脑（不保存密码与设备）"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-2xs transition hover:bg-indigo-100/80 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
-                >
-                  <Headphones className="h-3.5 w-3.5" />
-                  临时远程
-                </button>
-                <button
-                  onClick={() => {
-                    setImportError(null);
-                    setImportRelayNote(null);
-                    setEditingImportRelay(!relaySettings.relay_url.trim());
-                    setShowImportModal(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <Hash className="h-3.5 w-3.5 text-blue-600" />
-                  输入连接码
-                </button>
-                <button
-                  onClick={() => openAddDeviceDialog()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-blue-500"
+                  type="button"
+                  onClick={() => openUnifiedAddModal("code")}
+                  title="添加电脑（输入 8 位连接码或手动填 IP）"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-slate-200/90 bg-white text-slate-500 shadow-2xs transition hover:border-blue-400 hover:bg-blue-50 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-blue-500/60 dark:hover:text-sky-300"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  添加电脑
                 </button>
               </div>
+
+              <button
+                onClick={() => setShowHostInviteModal(true)}
+                title="生成 8 位临时码，邀请别人协助控制本机（断开即失效解绑）"
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium shadow-2xs transition ${
+                  activeTempInvite
+                    ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-200"
+                    : "border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-500/40 dark:hover:text-indigo-300"
+                }`}
+              >
+                {activeTempInvite ? (
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
+                ) : (
+                  <UserPlus className="h-3.5 w-3.5 text-indigo-500" />
+                )}
+                <span className="font-semibold">
+                  {activeTempInvite ? "临时邀请生效中" : "发起临时邀请"}
+                </span>
+                <span className="text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                  邀请别人协助我
+                </span>
+              </button>
             </div>
 
             {/* Device Cards List */}
-            {devices.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-300 bg-white/70 px-6 py-12 text-center dark:border-slate-800 dark:bg-slate-900/40">
-                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400">
-                  <Monitor className="h-6 w-6" />
-                </div>
-                <div className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                  还没有可连接的电脑
-                </div>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  在同局域网点「添加电脑」输入局域网 IP 即可直连，或点「输入连接码」手敲 8 位短码 / 粘贴离线专属码一键跨网免密配对。
-                </p>
-              </div>
-            ) : (
+            {devices.length > 0 && (
               <div className="space-y-3">
                 {devices.map((item) => {
                   const preset = presetFromCard(item.card);
@@ -2422,8 +2345,33 @@ export default function App() {
               </div>
             )}
 
-            <p className="mt-4 text-center text-xs text-slate-400 dark:text-slate-500">
-              点击「连接桌面」自动完成引擎准备与首次密码验证，后续永远一键直连。
+            {/* Prominent Primary Center Action Block: Universal Add Computer */}
+            <button
+              type="button"
+              onClick={() => openUnifiedAddModal("code")}
+              className={`group flex w-full items-center justify-between gap-4 rounded-2xl bg-gradient-to-r from-blue-600 via-blue-600 to-sky-500 px-6 text-left text-white shadow-md shadow-blue-600/20 transition hover:from-blue-500 hover:via-blue-500 hover:to-sky-400 hover:shadow-lg hover:shadow-blue-600/25 active:scale-[0.995] ${
+                devices.length === 0 ? "mt-3 py-7" : "mt-5 py-4"
+              }`}
+            >
+              <div className="flex items-center gap-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-white/18 ring-1 ring-white/25 transition group-hover:scale-105 group-hover:bg-white/25">
+                  <Plus className="h-6 w-6 stroke-[2.5]" />
+                </div>
+                <div>
+                  <div className="text-base font-bold tracking-tight">添加电脑</div>
+                  <div className="mt-0.5 text-xs text-blue-100">
+                    输入 8 位连接码，自动识别长期绑定 / 临时协助与局域网、跨外网
+                  </div>
+                </div>
+              </div>
+              <span className="hidden shrink-0 items-center gap-1.5 rounded-xl bg-white/15 px-3.5 py-2 text-xs font-semibold ring-1 ring-white/20 backdrop-blur-xs transition group-hover:bg-white/25 sm:inline-flex">
+                <Hash className="h-3.5 w-3.5" />
+                8 位码 / IP
+              </span>
+            </button>
+
+            <p className="mt-3.5 text-center text-xs text-slate-400 dark:text-slate-500">
+              点击「连接桌面」自动免密直连，默认同步传输被控机立体声音频。
             </p>
           </div>
         ) : (
@@ -2893,65 +2841,12 @@ export default function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {incomingSession?.active_streaming && (
-            <button
-              disabled={disconnectingIncoming || !incomingSession.can_disconnect}
-              onClick={() => void handleDisconnectIncoming()}
-              title="断开当前远程连接"
-              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-rose-500 disabled:opacity-60"
-            >
-              <Power className="h-3.5 w-3.5" />
-              {disconnectingIncoming ? "断开中..." : "断开连接"}
-            </button>
-          )}
-
-          {hostFullyReady ? (
-            <button
-              onClick={() => {
-                setHostAuthError(null);
-                setShowHostAuthModal(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200/90 bg-emerald-50/80 px-3 py-1.5 text-xs font-medium text-emerald-800 transition hover:bg-emerald-100/80 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/20"
-            >
-              <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>连接密码</span>
-              <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                {showPwdPlain ? hostPairing?.access_password : "••••••"}
-              </span>
-            </button>
-          ) : (
-            <button
-              onClick={() => void openHostEnableModal()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              开启允许被控
-            </button>
-          )}
-
           <button
-            onClick={() => setShowHostInviteModal(true)}
-            title="生成 ToDesk 式一次性临时协助邀请码，断开后自动失效解绑"
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium shadow-2xs transition ${
-              activeTempInvite
-                ? "border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-200"
-                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
-            }`}
+            onClick={() => void handleOpenShareModal()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
           >
-            {activeTempInvite ? (
-              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-500" />
-            ) : (
-              <UserPlus className="h-3.5 w-3.5 text-indigo-500" />
-            )}
-            {activeTempInvite ? "临时码生效中" : "临时邀请"}
-          </button>
-
-          <button
-            onClick={handleOpenShareModal}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
-          >
-            <Share2 className="h-3.5 w-3.5" />
-            专属连接码
+            <Share2 className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
+            生成专属连接码
           </button>
         </div>
       </footer>
@@ -3810,189 +3705,40 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal: Unified 8-Digit Short Code & Offline Exclusive Share Code Import */}
-      {showImportModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-base font-semibold">输入连接码（一键免密直连）</h2>
-              <button
-                disabled={importingWanJoin}
-                onClick={() => setShowImportModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-40 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mb-3 flex rounded-xl bg-slate-100 p-1 text-xs dark:bg-slate-800">
-              <button
-                type="button"
-                disabled={importingWanJoin}
-                onClick={() => {
-                  setImportMode("short");
-                  setImportError(null);
-                }}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
-                  importMode === "short"
-                    ? "bg-white text-blue-700 shadow-2xs dark:bg-slate-700 dark:text-sky-300"
-                    : "text-slate-500 dark:text-slate-400"
-                }`}
-              >
-                <Hash className="h-3.5 w-3.5" />8 位短数字码（推荐）
-              </button>
-              <button
-                type="button"
-                disabled={importingWanJoin}
-                onClick={() => {
-                  setImportMode("long");
-                  setImportError(null);
-                }}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 font-semibold transition ${
-                  importMode === "long"
-                    ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white"
-                    : "text-slate-500 dark:text-slate-400"
-                }`}
-              >
-                <Download className="h-3.5 w-3.5" />
-                离线长码兜底
-              </button>
-            </div>
-
-            {importMode === "short" ? (
-              <>
-                <p className="mb-2.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  手敲办公室主机「专属连接码」显示的 <strong>8 位数字</strong>，将本地解密并自动完成：<strong>静默入网 → 添加电脑 → 记住密码 → 自动配对</strong>。
-                </p>
-                <input
-                  autoFocus
-                  disabled={importingWanJoin}
-                  value={importShortCode}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    if (v.includes("FD-SHARE:") || v.trim().startsWith("{")) {
-                      setImportText(v);
-                      setImportMode("long");
-                      return;
-                    }
-                    setImportShortCode(formatTypingShortDigits(v));
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !importingWanJoin) void handleImportBundle();
-                  }}
-                  placeholder="4829-7316"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3.5 text-center font-mono text-2xl font-bold tracking-[0.24em] text-slate-900 outline-none placeholder:text-slate-300 focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-white dark:placeholder:text-slate-600 dark:focus:bg-slate-900"
-                />
-
-                <div className="mt-2.5 rounded-xl border border-slate-200/80 bg-slate-50/75 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-800/50">
-                  {!editingImportRelay && relayUrlDraft.trim() ? (
-                    <div className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
-                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                        <Server className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                        <span className="truncate font-mono">盲信箱：{relayUrlDraft}</span>
-                      </span>
-                      <button
-                        type="button"
-                        disabled={importingWanJoin}
-                        onClick={() => setEditingImportRelay(true)}
-                        className="shrink-0 font-medium text-blue-600 hover:underline dark:text-sky-400"
-                      >
-                        修改
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
-                        <span className="font-medium">盲信箱地址（需与主机一致）</span>
-                        {relayUrlDraft.trim() && (
-                          <button
-                            type="button"
-                            onClick={() => setEditingImportRelay(false)}
-                            className="text-slate-400 hover:text-slate-600"
-                          >
-                            收起
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex gap-1.5">
-                        <input
-                          disabled={importingWanJoin || testingImportRelay}
-                          value={relayUrlDraft}
-                          onChange={(e) => setRelayUrlDraft(e.target.value)}
-                          placeholder="https://relay.你的域名.com 或 http://IP:8787"
-                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-900"
-                        />
-                        <button
-                          type="button"
-                          disabled={importingWanJoin || testingImportRelay}
-                          onClick={() => void handleSaveRelayConfig(relayUrlDraft, undefined, true)}
-                          className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                        >
-                          {testingImportRelay ? "测试中..." : "测试并保存"}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {importRelayNote && (
-                    <div className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
-                      {importRelayNote}
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-                <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  无需任何中转服务器：粘贴办公室主机底栏「专属连接码」复制的 <strong>FD-SHARE:...</strong> 离线长码即可一键自动入网并免密配对。
-                </p>
-                <textarea
-                  rows={4}
-                  disabled={importingWanJoin}
-                  value={importText}
-                  onChange={(e) => setImportText(e.target.value)}
-                  placeholder="在此粘贴 FD-SHARE:... 专属连接码"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-xs outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-800"
-                />
-              </>
-            )}
-
-            {importingWanJoin && hostSetupProgress && (
-              <div className="mt-3 space-y-1 rounded-xl bg-blue-50/80 p-3 dark:bg-blue-500/15">
-                <div className="flex justify-between text-[11px] font-medium text-blue-700 dark:text-sky-300">
-                  <span>{hostSetupProgress.message}</span>
-                  <span>{hostSetupProgress.percent}%</span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-slate-700">
-                  <div
-                    className="h-full rounded-full bg-blue-600 transition-all"
-                    style={{ width: `${hostSetupProgress.percent}%` }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {importError && (
-              <p className="mt-2.5 whitespace-pre-wrap text-xs text-rose-500">{importError}</p>
-            )}
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                disabled={importingWanJoin}
-                onClick={() => setShowImportModal(false)}
-                className="rounded-xl px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                取消
-              </button>
-              <button
-                disabled={importingWanJoin}
-                onClick={() => void handleImportBundle()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
-              >
-                {importingWanJoin && <RefreshCw className="h-3.5 w-3.5 animate-spin" />}
-                {importingWanJoin ? "正在自动入网与配对..." : "一键添加并自动配对"}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Modal: Unified Add Computer (Auto-routes 8-Digit Permanent/Temp Code + Offline Codes + Manual IP) */}
+      {showUnifiedAddModal && (
+        <UnifiedAddComputerModal
+          initialTab={unifiedAddInitialTab}
+          relaySettings={relaySettings}
+          setupProgress={hostSetupProgress}
+          onRelayUpdated={(next) => {
+            setRelaySettings(next);
+            setRelayUrlDraft(next.relay_url);
+            setRelayTtlDraft(next.ttl_secs || 300);
+          }}
+          onShareImported={async (msg) => {
+            await refreshAll();
+            showToast(msg);
+          }}
+          onTempConnected={async (msg) => {
+            await refreshAll();
+            showToast(msg);
+          }}
+          onManualSaved={async (card) => {
+            const next = [
+              ...savedCards.filter((c) => c.tailscale_ip !== card.tailscale_ip),
+              card,
+            ];
+            setSavedCards(next);
+            await saveDevices(next);
+            void pingDeviceLatency(card.tailscale_ip)
+              .then((res) => setPingMap((prev) => ({ ...prev, [card.tailscale_ip]: res })))
+              .catch(() => {});
+            showToast(`已保存电脑「${card.name}」`);
+          }}
+          onShowToast={showToast}
+          onClose={() => setShowUnifiedAddModal(false)}
+        />
       )}
 
       {/* Modal: Fast P2P File & Folder Batch Transfer Over Port 47995 */}
@@ -4343,7 +4089,7 @@ export default function App() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
           <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-base font-semibold">本机专属连接码（8 位短码 / 离线一码直连）</h2>
+              <h2 className="text-base font-semibold">生成本机专属连接码</h2>
               <button
                 disabled={autoJoiningHostWan}
                 onClick={() => setShowShareModal(false)}
@@ -4352,8 +4098,24 @@ export default function App() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {!hostFullyReady && (
+              <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-amber-200/90 bg-amber-50/85 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                <span>本机尚未完成被控授权准备，需先一键开启后其他电脑才可免密直连。</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowShareModal(false);
+                    void openHostEnableModal();
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-500"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  一键开启允许被控
+                </button>
+              </div>
+            )}
             <p className="mb-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。新电脑输入 8 位数字（或离线长码）即可免账号一键直连。
+              已自动打包<strong>本机地址 + {report?.profile.primary_max_refresh_hz ? `${report.profile.primary_max_refresh_hz}Hz` : "原生高刷"} 超清参数 + 6 位连接密码</strong>。新电脑点「添加电脑」输入 8 位数字即可免账号一键直连。
             </p>
 
             {/* P1: Cross-Internet AuthKey Auto-Capture + Auto Host Silent Join */}
@@ -4610,19 +4372,36 @@ export default function App() {
               </div>
             )}
 
-            <div className="mt-4 flex items-center justify-between gap-2">
-              <button
-                onClick={() => void handleCopyBundle(false)}
-                disabled={!exportedBundle}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-              >
-                {copiedBundle ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-500" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => void handleCopyBundle(false)}
+                  disabled={!exportedBundle}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  {copiedBundle ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedBundle ? "已复制离线长码" : "复制离线长码"}
+                </button>
+                {hostFullyReady && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowShareModal(false);
+                      setHostAuthError(null);
+                      setShowHostAuthModal(true);
+                    }}
+                    title="查看或修改本机 6 位固定连接密码"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  >
+                    <Lock className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    本机密码
+                  </button>
                 )}
-                {copiedBundle ? "已复制离线长码" : "复制离线长码"}
-              </button>
+              </div>
               <button
                 disabled={autoJoiningHostWan}
                 onClick={() => setShowShareModal(false)}
@@ -4635,7 +4414,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Step 3 Modals: Host Temp Invite, Assist Other PC, & Foolproof Cross-Internet Wizard */}
+      {/* Step 3 Modals: Host Temp Invite & Cross-Internet Wizard */}
       {showHostInviteModal && (
         <HostInviteModal
           activeInvite={activeTempInvite}
@@ -4645,16 +4424,6 @@ export default function App() {
           onOpenHostEnable={() => void openHostEnableModal()}
           onShowToast={showToast}
           onClose={() => setShowHostInviteModal(false)}
-        />
-      )}
-
-      {showAssistOtherModal && (
-        <AssistOtherModal
-          setupProgress={hostSetupProgress}
-          onOpenWanWizard={() => setShowWanModal(true)}
-          onConnected={() => void refreshAll()}
-          onShowToast={showToast}
-          onClose={() => setShowAssistOtherModal(false)}
         />
       )}
 

@@ -238,10 +238,10 @@ export function HostInviteModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                临时远程邀请（断开即失效）
+                发起临时邀请（邀请别人协助我）
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                支持 8 位临时数字码（阅后即焚）或离线长码，断开后自动焚毁解绑
+                生成 8 位临时码（阅后即焚），对方在「添加电脑」输入即可直连，断开自动失效解绑
               </p>
             </div>
           </div>
