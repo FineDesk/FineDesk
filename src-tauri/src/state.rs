@@ -70,12 +70,58 @@ pub struct TempInviteShareMeta {
     pub includes_tailscale_auth_key: bool,
 }
 
-pub fn host_pairing_config_path() -> PathBuf {
+fn legacy_exe_data_dir() -> PathBuf {
     let base = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("host-pairing.json")
+    base.join("finedesk-data")
+}
+
+/// Stable per-user config directory for tiny JSON state files (`< 30 KB` total) so unzipping a
+/// newer FineDesk release into a fresh folder NEVER wipes saved devices, DPAPI passwords, host
+/// binding, chat history, or preferences. Heavy runtimes/drivers remain next to the executable.
+pub fn resolve_config_data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if exe_dir.join(".portable").exists() {
+        return exe_dir.join("finedesk-data");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata);
+            if !p.as_os_str().is_empty() {
+                return p.join("FineDesk");
+            }
+        }
+    }
+    exe_dir.join("finedesk-data")
+}
+
+fn migrate_config_file_if_needed(target: &Path, legacy: &Path) {
+    if target == legacy || target.exists() || !legacy.exists() {
+        return;
+    }
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::copy(legacy, target);
+}
+
+/// Resolve a tiny JSON config file inside the upgrade-proof config directory, seamlessly migrating
+/// any legacy file from `<exe_dir>/finedesk-data/<filename>` on first access without deleting it.
+pub fn config_file_path(filename: &str) -> PathBuf {
+    let target = resolve_config_data_dir().join(filename);
+    let legacy = legacy_exe_data_dir().join(filename);
+    migrate_config_file_if_needed(&target, &legacy);
+    target
+}
+
+pub fn host_pairing_config_path() -> PathBuf {
+    config_file_path("host-pairing.json")
 }
 
 pub fn load_or_init_host_pairing_config() -> HostPairingConfig {
@@ -150,11 +196,7 @@ fn peer_secrets_lock() -> &'static Mutex<()> {
 }
 
 pub fn peer_secrets_store_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("peer-secrets.json")
+    config_file_path("peer-secrets.json")
 }
 
 fn normalize_peer_key(host_ip: &str) -> String {
@@ -280,11 +322,7 @@ fn chat_history_lock() -> &'static Mutex<()> {
 }
 
 pub fn chat_history_store_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("chat-history.json")
+    config_file_path("chat-history.json")
 }
 
 fn read_chat_map(path: &Path) -> BTreeMap<String, Vec<ChatMessage>> {
@@ -362,11 +400,7 @@ pub fn clear_chat_history_for_peer(peer_ip: &str) -> Result<(), String> {
 }
 
 pub fn relay_settings_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("relay-config.json")
+    config_file_path("relay-config.json")
 }
 
 pub fn load_relay_settings_at(path: &Path) -> RelaySettings {
@@ -403,6 +437,10 @@ pub struct ClientPreferences {
     pub auto_enable_mic_on_connect: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray_on_close: bool,
+    /// Tracks whether the user explicitly disabled Windows auto-start. Default `false` so fresh
+    /// installs automatically enable zero-UAC silent tray auto-start on boot and self-heal moved paths.
+    #[serde(default)]
+    pub windows_autostart_opt_out: bool,
 }
 
 impl Default for ClientPreferences {
@@ -410,16 +448,13 @@ impl Default for ClientPreferences {
         Self {
             auto_enable_mic_on_connect: true,
             minimize_to_tray_on_close: true,
+            windows_autostart_opt_out: false,
         }
     }
 }
 
 pub fn client_preferences_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("client-prefs.json")
+    config_file_path("client-prefs.json")
 }
 
 pub fn load_client_preferences_at(path: &Path) -> ClientPreferences {
@@ -556,16 +591,39 @@ mod tests {
         let initial = load_client_preferences_at(&tmp);
         assert!(initial.auto_enable_mic_on_connect);
         assert!(initial.minimize_to_tray_on_close);
+        assert!(!initial.windows_autostart_opt_out);
 
         let disabled = ClientPreferences {
             auto_enable_mic_on_connect: false,
             minimize_to_tray_on_close: false,
+            windows_autostart_opt_out: true,
         };
         save_client_preferences_at(&tmp, &disabled).unwrap();
         let reloaded = load_client_preferences_at(&tmp);
         assert!(!reloaded.auto_enable_mic_on_connect);
         assert!(!reloaded.minimize_to_tray_on_close);
+        assert!(reloaded.windows_autostart_opt_out);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn migrates_legacy_config_file_without_overwriting_existing() {
+        let base = std::env::temp_dir().join(format!("finedesk_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let legacy = base.join("legacy").join("devices.json");
+        let target = base.join("appdata").join("devices.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, r#"[{"id":"old"}]"#).unwrap();
+
+        migrate_config_file_if_needed(&target, &legacy);
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"[{"id":"old"}]"#);
+
+        // Must NOT overwrite target if target already exists
+        fs::write(&target, r#"[{"id":"new"}]"#).unwrap();
+        migrate_config_file_if_needed(&target, &legacy);
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"[{"id":"new"}]"#);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

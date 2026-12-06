@@ -131,10 +131,26 @@ pub fn probe_engine_tray_status() -> EngineTrayStatus {
     }
 }
 
-/// Remove Tailscale's Startup tray shortcut and close `tailscale-ipn.exe` while keeping the
-/// background Windows Service (`Tailscale` / `tailscaled.exe`) running unattended.
+/// Remove Tailscale's Startup tray shortcut and close `tailscale-ipn.exe` while ensuring
+/// Windows Tailscale `Unattended Mode` (`ForceDaemon = true`) is enabled so the background
+/// Windows Service (`Tailscale` / `tailscaled.exe`) ALWAYS reconnects automatically after reboot.
 fn silence_tailscale_tray_gui() -> Vec<String> {
     let mut logs = Vec::new();
+    if let Some(ts_exe) = find_tailscale_cli_exe() {
+        let _ = Command::new("net")
+            .args(["start", "Tailscale"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let set_ok = Command::new(&ts_exe)
+            .args(["set", "--unattended"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if set_ok {
+            logs.push("已开启 Tailscale 无人值守模式（--unattended），重启电脑后自动重连跨网私网".into());
+        }
+    }
+
     let mut candidates = vec![PathBuf::from(
         r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\Tailscale.lnk",
     )];
@@ -157,9 +173,13 @@ fn silence_tailscale_tray_gui() -> Vec<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 
-    if find_tailscale_cli_exe().is_some() {
+    if let Some(ts_exe) = find_tailscale_cli_exe() {
         let _ = Command::new("net")
             .args(["start", "Tailscale"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new(&ts_exe)
+            .args(["set", "--unattended"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
         logs.push("已隐藏跨网私网托盘图标，后台服务继续无人值守运行".into());

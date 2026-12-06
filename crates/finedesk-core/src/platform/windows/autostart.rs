@@ -12,6 +12,8 @@ use windows::Win32::System::Registry::{
 use windows::core::{PCWSTR, w};
 
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const STARTUP_APPROVED_SUBKEY: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const AUTOSTART_VALUE_NAME: PCWSTR = w!("FineDesk");
 pub const AUTOSTART_MINIMIZED_FLAG: &str = "--minimized";
 
@@ -20,8 +22,89 @@ pub struct AutoStartStatus {
     pub enabled: bool,
     pub matches_current_exe: bool,
     pub starts_minimized: bool,
+    #[serde(default)]
+    pub blocked_by_task_manager: bool,
     pub registered_command: Option<String>,
     pub current_exe_path: String,
+}
+
+/// Windows Task Manager stores a 12-byte binary flag in `Explorer\StartupApproved\Run`:
+/// odd first byte (`0x03`, `0x07`, ...) means disabled by user/Task Manager; even (`0x02`) means enabled.
+pub fn startup_approved_bytes_indicate_disabled(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| (b & 1) == 1)
+}
+
+fn read_startup_approved_disabled() -> bool {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_SUBKEY,
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status.is_err() {
+        return false;
+    }
+
+    let mut data_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            AUTOSTART_VALUE_NAME,
+            None,
+            Some(&mut data_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q1.is_err() || byte_len == 0 || byte_len > 256 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return false;
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            AUTOSTART_VALUE_NAME,
+            None,
+            Some(&mut data_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2.is_err() {
+        return false;
+    }
+    startup_approved_bytes_indicate_disabled(&buf)
+}
+
+fn clear_startup_approved_disable_override() {
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            STARTUP_APPROVED_SUBKEY,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_status.is_ok() {
+        let _ = unsafe { RegDeleteValueW(hkey, AUTOSTART_VALUE_NAME) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -139,10 +222,13 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
         .as_deref()
         .is_some_and(command_has_minimized_flag);
 
+    let blocked_by_task_manager = enabled && read_startup_approved_disabled();
+
     AutoStartStatus {
         enabled,
         matches_current_exe,
         starts_minimized,
+        blocked_by_task_manager,
         registered_command,
         current_exe_path: exe_path.to_string_lossy().into_owned(),
     }
@@ -192,6 +278,7 @@ pub fn set_windows_autostart(enabled: bool, start_minimized: bool) -> Result<Aut
         if set_status.is_err() {
             return Err(format!("写入开机自启注册表项失败: {set_status:?}"));
         }
+        clear_startup_approved_disable_override();
     } else {
         let mut hkey = HKEY::default();
         let open_status = unsafe {
@@ -243,5 +330,16 @@ mod tests {
     fn probes_hkcu_autostart_safely_without_uac() {
         let st = probe_windows_autostart();
         assert!(!st.current_exe_path.is_empty());
+    }
+
+    #[test]
+    fn detects_windows_startup_approved_disabled_bytes() {
+        assert!(startup_approved_bytes_indicate_disabled(&[
+            0x03, 0x00, 0x00, 0x00, 0xEE, 0x5E, 0xFA, 0xDB, 0x4E, 0x7D, 0xDD, 0x01
+        ]));
+        assert!(!startup_approved_bytes_indicate_disabled(&[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+        assert!(!startup_approved_bytes_indicate_disabled(&[]));
     }
 }

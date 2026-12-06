@@ -35,6 +35,7 @@ import type {
   StreamLaunchConfig,
   SunshineDiffPreview,
   TailscalePingResult,
+  TailscaleResumeOutcome,
   TailscaleStatus,
   TempInviteView,
 } from "./types";
@@ -536,6 +537,10 @@ export function setWindowsAutostart(
   startMinimized = true,
 ): Promise<AutoStartStatus> {
   return invoke<AutoStartStatus>("set_windows_autostart", { enabled, startMinimized });
+}
+
+export function resumeTailscaleUnattended(): Promise<TailscaleResumeOutcome> {
+  return invoke<TailscaleResumeOutcome>("resume_tailscale_unattended");
 }
 
 export function quitFineDeskApp(): Promise<void> {

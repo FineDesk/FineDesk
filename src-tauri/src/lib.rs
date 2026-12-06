@@ -230,6 +230,44 @@ pub fn run() {
                 show_main_window(&handle);
             }
 
+            // 0b. Default-enable HKCU silent tray auto-start on boot (zero UAC) unless user
+            //     explicitly opted out, AND automatically heal stale exe paths after upgrades.
+            {
+                let prefs = state::load_client_preferences();
+                if !prefs.windows_autostart_opt_out {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(|| {
+                            let st = finedesk_core::platform::probe_windows_autostart();
+                            if !st.enabled
+                                || !st.matches_current_exe
+                                || !st.starts_minimized
+                                || st.blocked_by_task_manager
+                            {
+                                let _ = finedesk_core::platform::set_windows_autostart(true, true);
+                            }
+                        })
+                        .await;
+                    });
+                }
+            }
+
+            // 0c. Ensure Windows Tailscale runs in `--unattended` (`ForceDaemon=true`) mode and
+            //     automatically wake any `Stopped`/`NoState` post-reboot node without browser popup.
+            {
+                let h_ts = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let outcome = tokio::task::spawn_blocking(
+                        finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume,
+                    )
+                    .await;
+                    if let Ok(res) = outcome {
+                        if res.resumed {
+                            let _ = h_ts.emit("network://tailscale-recovered", res);
+                        }
+                    }
+                });
+            }
+
             // 1. Silent 1-second background Moonlight extraction if official zip exists locally
             let h_extract = handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -500,6 +538,7 @@ pub fn run() {
             commands::host::set_minimize_to_tray_on_close,
             commands::host::get_windows_autostart_status,
             commands::host::set_windows_autostart,
+            commands::host::resume_tailscale_unattended,
             commands::host::quit_finedesk_app,
             commands::host::get_host_mute_status,
             commands::host::set_host_auto_mute,

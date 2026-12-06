@@ -478,14 +478,25 @@ export interface MicPassthroughState {
 export interface ClientPreferences {
   auto_enable_mic_on_connect: boolean;
   minimize_to_tray_on_close: boolean;
+  windows_autostart_opt_out?: boolean;
 }
 
 export interface AutoStartStatus {
   enabled: boolean;
   matches_current_exe: boolean;
   starts_minimized: boolean;
+  blocked_by_task_manager?: boolean;
   registered_command: string | null;
   current_exe_path: string;
+}
+
+export interface TailscaleResumeOutcome {
+  attempted: boolean;
+  resumed: boolean;
+  unattended_applied: boolean;
+  needs_login: boolean;
+  detail: string;
+  status: TailscaleStatus;
 }
 
 export interface PlaybackSinkCandidate {

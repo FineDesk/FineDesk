@@ -739,6 +739,14 @@ pub async fn start_managed_stream_with_options(
 
     let _ = spawn_overlay_window(app, session);
 
+    // Permanently remember any non-temporary computer the user connects to so `我的设备` never
+    // turns empty after a reboot even while cross-internet mesh is still coming online.
+    if !cleanup_ini_on_exit && !card.tailscale_ip.trim().is_empty() {
+        if let Ok(all) = crate::commands::client::upsert_saved_device(card.clone()) {
+            let _ = app.emit("client://devices-updated", all);
+        }
+    }
+
     // Auto-detect remote host's exact active monitor count via `/v1/ping` and push to overlay bar
     {
         let app_disp = app.clone();

@@ -108,6 +108,7 @@ import {
   previewSunshineConfDiff,
   publishShareShortCode,
   quitFineDeskApp,
+  resumeTailscaleUnattended,
   revealFileInExplorer,
   revokeRelayShortCode,
   revokeTempInvite,
@@ -161,6 +162,7 @@ import type {
   SunshineDiffPreview,
   TailscalePeerSummary,
   TailscalePingResult,
+  TailscaleResumeOutcome,
   TempInviteView,
 } from "../shared/types";
 
@@ -256,6 +258,17 @@ export default function App() {
   const [minimizeToTrayOnClose, setMinimizeToTrayOnCloseState] = useState(true);
   const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatus | null>(null);
   const [togglingAutoStart, setTogglingAutoStart] = useState(false);
+  const [resumingWan, setResumingWan] = useState(false);
+  const [cachedTsPeers, setCachedTsPeers] = useState<TailscalePeerSummary[]>(() => {
+    try {
+      const raw = localStorage.getItem("finedesk_cached_ts_peers");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as TailscalePeerSummary[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [hostMuteStatus, setHostMuteStatus] = useState<HostMuteStatusView | null>(null);
   const [selectedMuteSinkId, setSelectedMuteSinkId] = useState("");
   const [updatingHostMute, setUpdatingHostMute] = useState(false);
@@ -644,6 +657,13 @@ export default function App() {
     const unlistenInviteUpdated = listen<TempInviteView | null>("host://invite-updated", (ev) => {
       setActiveTempInvite(ev.payload);
     });
+    const unlistenTsRecovered = listen<TailscaleResumeOutcome>(
+      "network://tailscale-recovered",
+      (ev) => {
+        showToast(ev.payload.detail || "跨外网私网已自动恢复连接");
+        void refreshAll();
+      },
+    );
     const unlistenDragDrop = getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "enter" || event.payload.type === "over") {
         setDragOverWindow(true);
@@ -702,12 +722,39 @@ export default function App() {
       void unlistenDevicesUpdated.then((fn) => fn());
       void unlistenMutualTrust.then((fn) => fn());
       void unlistenInviteUpdated.then((fn) => fn());
+      void unlistenTsRecovered.then((fn) => fn());
       void unlistenDragDrop.then((fn) => fn());
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      report?.profile.tailscale.installed &&
+      report.profile.tailscale.backend_state === "Running" &&
+      report.profile.tailscale.peers.length > 0
+    ) {
+      const offlineSnapshot = report.profile.tailscale.peers.map((p) => ({
+        ...p,
+        online: false,
+        connection_kind: "offline",
+      }));
+      setCachedTsPeers(offlineSnapshot);
+      try {
+        localStorage.setItem("finedesk_cached_ts_peers", JSON.stringify(offlineSnapshot));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, [report]);
+
   const devices = useMemo<MergedDevice[]>(() => {
-    const peers = report?.profile.tailscale.peers ?? [];
+    const livePeers = report?.profile.tailscale.peers ?? [];
+    const peers =
+      livePeers.length > 0
+        ? livePeers
+        : report?.profile.tailscale.backend_state === "Running"
+          ? []
+          : cachedTsPeers;
     const peerByIp = new Map<string, TailscalePeerSummary>();
     for (const p of peers) {
       if (p.ipv4) peerByIp.set(p.ipv4, p);
@@ -751,7 +798,7 @@ export default function App() {
     }
 
     return result;
-  }, [savedCards, report]);
+  }, [savedCards, report, cachedTsPeers]);
 
   const tailscaleOnline =
     report?.profile.tailscale.installed &&
@@ -788,7 +835,7 @@ export default function App() {
     {
       text: string;
       actionLabel: string;
-      actionType: "diagnostics" | "wan_wizard";
+      actionType: "diagnostics" | "wan_wizard" | "resume_wan";
       tone: "warn" | "info";
     } | null
   >(() => {
@@ -818,6 +865,19 @@ export default function App() {
       };
     }
     if (report.profile.tailscale.backend_state !== "Running") {
+      const canAutoResume =
+        report.profile.tailscale.backend_state !== "NeedsLogin" &&
+        report.profile.tailscale.backend_state !== "NeedsMachineAuth";
+      if (canAutoResume) {
+        return {
+          text: primaryLanIp
+            ? `跨外网私网未处于运行态（当前：${report.profile.tailscale.backend_state}，局域网 ${primaryLanIp} 可直连）；点击右侧一键唤醒并锁定开机自动重连。`
+            : `跨外网私网未处于运行态（当前：${report.profile.tailscale.backend_state}）；点击右侧一键唤醒并锁定开机自动重连。`,
+          actionLabel: resumingWan ? "正在唤醒..." : "立即恢复跨网",
+          actionType: "resume_wan",
+          tone: "warn",
+        };
+      }
       if (primaryLanIp) {
         return {
           text: `纯局域网直连可用（本机 IP：${primaryLanIp}）；如需跨外网远程，粘贴主机专属码即可免登录一键免密直连。`,
@@ -834,7 +894,7 @@ export default function App() {
       };
     }
     return null;
-  }, [report, primaryLanIp]);
+  }, [report, primaryLanIp, resumingWan]);
 
   const diagnosticIssueCount = useMemo(() => {
     if (!report) return 0;
@@ -2115,14 +2175,27 @@ export default function App() {
                   <span>{blockingAlert.text}</span>
                 </div>
                 <button
+                  disabled={blockingAlert.actionType === "resume_wan" && resumingWan}
                   onClick={() => {
                     if (blockingAlert.actionType === "diagnostics") {
                       setView("diagnostics");
+                    } else if (blockingAlert.actionType === "resume_wan") {
+                      setResumingWan(true);
+                      void resumeTailscaleUnattended()
+                        .then((res) => {
+                          showToast(res.detail, !res.resumed && !res.unattended_applied);
+                          if (res.needs_login) {
+                            setShowWanModal(true);
+                          }
+                          void refreshAll();
+                        })
+                        .catch((err) => showToast(String(err), true))
+                        .finally(() => setResumingWan(false));
                     } else {
                       setShowWanModal(true);
                     }
                   }}
-                  className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium text-white ${
+                  className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium text-white disabled:opacity-60 ${
                     blockingAlert.tone === "info"
                       ? "bg-sky-600 hover:bg-sky-500"
                       : "bg-amber-600 hover:bg-amber-500"
@@ -2686,6 +2759,30 @@ export default function App() {
                     <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                       开机登录后自动以 <code className="font-mono">--minimized</code> 静默启动到右下角托盘（不弹主界面），适合办公室无人值守主机。
                     </div>
+                    {autoStartStatus?.enabled && autoStartStatus.blocked_by_task_manager && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">
+                        <span>检测到 Windows 任务管理器「启动应用」曾禁用 FineDesk，重启不会自启</span>
+                        <button
+                          type="button"
+                          disabled={togglingAutoStart}
+                          onClick={async () => {
+                            setTogglingAutoStart(true);
+                            try {
+                              const st = await setWindowsAutostart(true, true);
+                              setAutoStartStatus(st);
+                              showToast("已解除 Windows 启动项禁用并恢复开机静默自启");
+                            } catch (err) {
+                              showToast(String(err), true);
+                            } finally {
+                              setTogglingAutoStart(false);
+                            }
+                          }}
+                          className="rounded-lg bg-amber-600 px-2 py-0.5 font-semibold text-white hover:bg-amber-500 disabled:opacity-60"
+                        >
+                          一键恢复
+                        </button>
+                      </div>
+                    )}
                     {autoStartStatus?.enabled && !autoStartStatus.matches_current_exe && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">
                         <span>

@@ -108,6 +108,158 @@ pub fn parse_tailscale_status_json(raw: &str) -> Result<TailscaleStatus, String>
     })
 }
 
+/// Locate local `tailscale.exe` CLI if installed on PATH or standard Windows install folder.
+pub fn find_tailscale_cli_bin() -> Option<&'static str> {
+    let candidates = [
+        "tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+        r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+    ];
+    for bin in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.arg("version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if cmd.output().is_ok() {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TailscaleResumeOutcome {
+    pub attempted: bool,
+    pub resumed: bool,
+    pub unattended_applied: bool,
+    pub needs_login: bool,
+    pub detail: String,
+    pub status: TailscaleStatus,
+}
+
+/// Returns true only when Tailscale is installed & already authenticated previously,
+/// yet currently idle/stopped after reboot (e.g. `tailscale-ipn.exe` hidden without `--unattended`).
+pub fn should_attempt_tailscale_resume(status: &TailscaleStatus) -> bool {
+    if !status.installed {
+        return false;
+    }
+    matches!(
+        status.backend_state.as_str(),
+        "Stopped" | "NoState" | "Starting" | "StoppedOrNeedsLogin"
+    )
+}
+
+/// Ensure Windows Tailscale runs in `Unattended Mode` (`ForceDaemon = true`) so reboots never
+/// disconnect when `tailscale-ipn.exe` tray is hidden, and automatically wake a `Stopped`/`NoState`
+/// node back into `Running` with zero UAC and zero browser popup.
+pub fn ensure_tailscale_unattended_and_resume() -> TailscaleResumeOutcome {
+    let initial = query_local_tailscale();
+    if !initial.installed {
+        return TailscaleResumeOutcome {
+            attempted: false,
+            resumed: false,
+            unattended_applied: false,
+            needs_login: false,
+            detail: "本机未安装跨网组件".into(),
+            status: initial,
+        };
+    }
+
+    if matches!(
+        initial.backend_state.as_str(),
+        "NeedsLogin" | "NeedsMachineAuth"
+    ) {
+        return TailscaleResumeOutcome {
+            attempted: false,
+            resumed: false,
+            unattended_applied: false,
+            needs_login: true,
+            detail: "跨网私网尚未登录，请通过 8 位专属连接码或密钥一键入网".into(),
+            status: initial,
+        };
+    }
+
+    let Some(bin) = find_tailscale_cli_bin() else {
+        return TailscaleResumeOutcome {
+            attempted: false,
+            resumed: false,
+            unattended_applied: false,
+            needs_login: false,
+            detail: "未找到 tailscale CLI".into(),
+            status: initial,
+        };
+    };
+
+    let run_ts = |args: &[&str]| -> bool {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.output().is_ok_and(|o| o.status.success())
+    };
+
+    if initial.backend_state == "Running" {
+        let unattended_applied = run_ts(&["set", "--unattended"]);
+        return TailscaleResumeOutcome {
+            attempted: false,
+            resumed: false,
+            unattended_applied,
+            needs_login: false,
+            detail: if unattended_applied {
+                "跨网私网在线，已锁定开机无人值守自连模式".into()
+            } else {
+                "跨网私网在线".into()
+            },
+            status: initial,
+        };
+    }
+
+    if !should_attempt_tailscale_resume(&initial) {
+        return TailscaleResumeOutcome {
+            attempted: false,
+            resumed: false,
+            unattended_applied: false,
+            needs_login: false,
+            detail: format!("当前跨网状态: {}", initial.backend_state),
+            status: initial,
+        };
+    }
+
+    // Tailscale was installed & logged in previously, but stopped after reboot (missing ForceDaemon).
+    let unattended_applied = run_ts(&["set", "--unattended"]);
+    let _ = run_ts(&["up", "--unattended", "--timeout=12s"]);
+    let after = query_local_tailscale();
+    let resumed = after.installed && after.backend_state == "Running";
+    let needs_login = matches!(
+        after.backend_state.as_str(),
+        "NeedsLogin" | "NeedsMachineAuth"
+    );
+    let detail = if resumed {
+        "已自动恢复跨外网私网并启用开机无人值守自连".into()
+    } else if needs_login {
+        "跨网登录凭据已失效，请重新粘贴主机专属码或 8 位码入网".into()
+    } else {
+        format!("尝试唤醒跨网私网未就绪（当前状态：{}）", after.backend_state)
+    };
+
+    TailscaleResumeOutcome {
+        attempted: true,
+        resumed,
+        unattended_applied,
+        needs_login,
+        detail,
+        status: after,
+    }
+}
+
 /// Probe local Tailscale CLI if installed on PATH or standard Windows install folder.
 pub fn query_local_tailscale() -> TailscaleStatus {
     let candidates = [
@@ -390,5 +542,23 @@ mod tests {
         assert!(derp.reachable);
         assert_eq!(derp.connection_kind, "derp_relay");
         assert_eq!(derp.latency_ms, Some(42));
+    }
+
+    #[test]
+    fn gates_tailscale_auto_resume_states_safely() {
+        let mk = |installed: bool, state: &str| TailscaleStatus {
+            installed,
+            backend_state: state.into(),
+            self_ipv4: None,
+            self_hostname: None,
+            key_expiry: None,
+            peers: vec![],
+        };
+        assert!(should_attempt_tailscale_resume(&mk(true, "Stopped")));
+        assert!(should_attempt_tailscale_resume(&mk(true, "NoState")));
+        assert!(should_attempt_tailscale_resume(&mk(true, "StoppedOrNeedsLogin")));
+        assert!(!should_attempt_tailscale_resume(&mk(true, "NeedsLogin")));
+        assert!(!should_attempt_tailscale_resume(&mk(true, "Running")));
+        assert!(!should_attempt_tailscale_resume(&mk(false, "NotInstalled")));
     }
 }

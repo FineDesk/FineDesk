@@ -2082,9 +2082,21 @@ pub async fn set_windows_autostart(
     start_minimized: Option<bool>,
 ) -> Result<finedesk_core::platform::AutoStartStatus, String> {
     let min = start_minimized.unwrap_or(true);
-    tokio::task::spawn_blocking(move || finedesk_core::platform::set_windows_autostart(enabled, min))
+    let st = tokio::task::spawn_blocking(move || finedesk_core::platform::set_windows_autostart(enabled, min))
         .await
-        .map_err(|e| format!("设置开机自启任务异常: {e}"))?
+        .map_err(|e| format!("设置开机自启任务异常: {e}"))??;
+    let mut prefs = crate::state::load_client_preferences();
+    prefs.windows_autostart_opt_out = !enabled;
+    let _ = crate::state::save_client_preferences(&prefs);
+    Ok(st)
+}
+
+#[tauri::command]
+pub async fn resume_tailscale_unattended(
+) -> Result<finedesk_core::engines::tailscale::TailscaleResumeOutcome, String> {
+    tokio::task::spawn_blocking(finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume)
+        .await
+        .map_err(|e| format!("唤醒跨外网私网任务异常: {e}"))
 }
 
 #[tauri::command]

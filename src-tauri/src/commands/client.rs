@@ -37,13 +37,10 @@ pub struct DownloadProgressEvent {
     pub stage: String, // "downloading" | "verifying" | "extracting" | "done"
 }
 
-/// Portable data file next to executable (`finedesk-data/devices.json`), avoiding C: clutter.
+/// Upgrade-proof per-user devices file (`%APPDATA%/FineDesk/devices.json`, auto-migrated from
+/// legacy `<exe_dir>/finedesk-data/devices.json`) so upgrading/moving FineDesk never loses cards.
 fn devices_store_path() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-data").join("devices.json")
+    crate::state::config_file_path("devices.json")
 }
 
 #[tauri::command]
