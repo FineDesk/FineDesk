@@ -528,6 +528,7 @@ pub async fn one_click_enable_host(
             install_sunshine_msi_path: sunshine_msi_path.clone(),
             install_tailscale_msi_path: tailscale_msi_path.clone(),
             tailscale_auth_key: None,
+            repair_tailscale_service: false,
             sunshine_config_path: if need_conf {
                 ss_probe.real_config_path
             } else {
@@ -1024,6 +1025,7 @@ pub async fn one_click_restore_host(
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: None,
             tailscale_auth_key: None,
+            repair_tailscale_service: false,
             sunshine_config_path: if restore_sunshine_conf {
                 ss_probe.real_config_path
             } else {
@@ -1112,6 +1114,7 @@ pub async fn allow_pairing_bridge_firewall(
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: None,
             tailscale_auth_key: None,
+            repair_tailscale_service: false,
             sunshine_config_path: None,
             apply_optimal_sunshine_config: false,
             sync_refresh_rate: true,
@@ -1399,6 +1402,7 @@ pub async fn join_tailscale_with_auth_key(
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: ts_msi_path,
             tailscale_auth_key: Some(clean),
+            repair_tailscale_service: false,
             sunshine_config_path: None,
             apply_optimal_sunshine_config: false,
             sync_refresh_rate: true,
@@ -1550,6 +1554,7 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
                 install_sunshine_msi_path: None,
                 install_tailscale_msi_path: Some(path.to_string_lossy().into_owned()),
                 tailscale_auth_key: None,
+            repair_tailscale_service: false,
                 sunshine_config_path: None,
                 apply_optimal_sunshine_config: false,
                 sync_refresh_rate: true,
@@ -1721,6 +1726,7 @@ pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, Str
             install_sunshine_msi_path: None,
             install_tailscale_msi_path: None,
             tailscale_auth_key: None,
+            repair_tailscale_service: false,
             sunshine_config_path: None,
             apply_optimal_sunshine_config: false,
             sync_refresh_rate: true,
@@ -2094,9 +2100,109 @@ pub async fn set_windows_autostart(
 #[tauri::command]
 pub async fn resume_tailscale_unattended(
 ) -> Result<finedesk_core::engines::tailscale::TailscaleResumeOutcome, String> {
-    tokio::task::spawn_blocking(finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume)
+    let first = tokio::task::spawn_blocking(
+        finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume,
+    )
+    .await
+    .map_err(|e| format!("唤醒跨外网私网任务异常: {e}"))?;
+
+    if first.resumed || first.needs_login || first.status.backend_state == "Running" {
+        return Ok(first);
+    }
+
+    // On Windows, starting a stopped `Tailscale` service or enabling `--unattended` for the first
+    // time requires Administrator UAC elevation. Automatically run our 1-click elevated repair!
+    #[cfg(windows)]
+    {
+        use finedesk_core::platform::windows::uac::{
+            ElevatedApplyPlan, ElevatedApplyResult, launch_self_elevated,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let plan_path = std::env::temp_dir().join(format!(
+            "finedesk_ts_repair_plan_{}_{}.json",
+            std::process::id(),
+            stamp
+        ));
+        let out_path = std::env::temp_dir().join(format!(
+            "finedesk_ts_repair_out_{}_{}.json",
+            std::process::id(),
+            stamp
+        ));
+        let plan = ElevatedApplyPlan {
+            repair_tailscale_service: true,
+            status_output_path: out_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let plan_json = serde_json::to_string_pretty(&plan)
+            .map_err(|e| format!("序列化跨网服务修复计划失败: {e}"))?;
+        std::fs::write(&plan_path, plan_json)
+            .map_err(|e| format!("写入跨网服务修复计划失败: {e}"))?;
+        if let Err(uac_err) = launch_self_elevated(&plan_path) {
+            let _ = std::fs::remove_file(&plan_path);
+            return Ok(finedesk_core::engines::tailscale::TailscaleResumeOutcome {
+                attempted: true,
+                resumed: false,
+                unattended_applied: first.unattended_applied,
+                needs_login: false,
+                detail: format!("需要管理员权限启动 Tailscale 服务：{uac_err}"),
+                status: first.status,
+            });
+        }
+
+        let mut elevated_logs = Vec::new();
+        for _ in 0..70 {
+            if let Ok(raw) = std::fs::read_to_string(&out_path) {
+                if let Ok(res) = serde_json::from_str::<ElevatedApplyResult>(&raw) {
+                    elevated_logs = res.logs;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let _ = std::fs::remove_file(&out_path);
+
+        let after = tokio::task::spawn_blocking(
+            finedesk_core::engines::tailscale::query_local_tailscale,
+        )
         .await
-        .map_err(|e| format!("唤醒跨外网私网任务异常: {e}"))
+        .map_err(|e| format!("复检跨外网状态异常: {e}"))?;
+        let resumed = after.installed && after.backend_state == "Running";
+        let needs_login = matches!(
+            after.backend_state.as_str(),
+            "NeedsLogin" | "NeedsMachineAuth"
+        );
+        let detail = if resumed {
+            "已管理员拉起 Tailscale 服务并锁定开机自动重连！".into()
+        } else if needs_login {
+            "Tailscale 服务已拉起，但当前未登录，请通过「添加电脑」输入办公室主机的 8 位码一键入网。".into()
+        } else if !elevated_logs.is_empty() {
+            format!(
+                "提权修复后状态：{}（{}）",
+                after.backend_state,
+                elevated_logs.join("；")
+            )
+        } else {
+            format!(
+                "提权修复超时或未就绪（当前状态：{}）",
+                after.backend_state
+            )
+        };
+
+        return Ok(finedesk_core::engines::tailscale::TailscaleResumeOutcome {
+            attempted: true,
+            resumed,
+            unattended_applied: resumed,
+            needs_login,
+            detail,
+            status: after,
+        });
+    }
+
+    #[cfg(not(windows))]
+    Ok(first)
 }
 
 #[tauri::command]
@@ -2266,6 +2372,7 @@ pub async fn set_host_auto_mute(
                 install_sunshine_msi_path: None,
                 install_tailscale_msi_path: None,
                 tailscale_auth_key: None,
+            repair_tailscale_service: false,
                 sunshine_config_path: None,
                 apply_optimal_sunshine_config: false,
                 sync_refresh_rate: true,

@@ -194,7 +194,7 @@ pub fn ensure_tailscale_unattended_and_resume() -> TailscaleResumeOutcome {
         };
     };
 
-    let run_ts = |args: &[&str]| -> bool {
+    let run_ts = |args: &[&str]| -> (bool, String) {
         let mut cmd = Command::new(bin);
         cmd.args(args);
         #[cfg(windows)]
@@ -203,11 +203,19 @@ pub fn ensure_tailscale_unattended_and_resume() -> TailscaleResumeOutcome {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.output().is_ok_and(|o| o.status.success())
+        match cmd.output() {
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                (o.status.success(), msg)
+            }
+            Err(e) => (false, e.to_string()),
+        }
     };
 
     if initial.backend_state == "Running" {
-        let unattended_applied = run_ts(&["set", "--unattended"]);
+        let (unattended_applied, _) = run_ts(&["set", "--unattended"]);
         return TailscaleResumeOutcome {
             attempted: false,
             resumed: false,
@@ -234,18 +242,29 @@ pub fn ensure_tailscale_unattended_and_resume() -> TailscaleResumeOutcome {
     }
 
     // Tailscale was installed & logged in previously, but stopped after reboot (missing ForceDaemon).
-    let unattended_applied = run_ts(&["set", "--unattended"]);
-    let _ = run_ts(&["up", "--unattended", "--timeout=12s"]);
+    let (unattended_applied, set_msg) = run_ts(&["set", "--unattended"]);
+    let (_, up_msg) = run_ts(&["up", "--unattended", "--timeout=12s"]);
     let after = query_local_tailscale();
     let resumed = after.installed && after.backend_state == "Running";
     let needs_login = matches!(
         after.backend_state.as_str(),
         "NeedsLogin" | "NeedsMachineAuth"
     );
+    let reason = if !up_msg.is_empty() {
+        up_msg
+    } else {
+        set_msg
+    };
+    let short_reason = reason.lines().next().unwrap_or("").trim();
     let detail = if resumed {
         "已自动恢复跨外网私网并启用开机无人值守自连".into()
     } else if needs_login {
         "跨网登录凭据已失效，请重新粘贴主机专属码或 8 位码入网".into()
+    } else if !short_reason.is_empty() {
+        format!(
+            "尝试唤醒跨网私网未就绪（{}：{}）",
+            after.backend_state, short_reason
+        )
     } else {
         format!("尝试唤醒跨网私网未就绪（当前状态：{}）", after.backend_state)
     };

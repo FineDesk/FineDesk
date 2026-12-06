@@ -25,7 +25,7 @@ use crate::platform::windows::firewall::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ElevatedApplyPlan {
     #[serde(default)]
     pub install_sunshine_msi_path: Option<String>,
@@ -33,6 +33,10 @@ pub struct ElevatedApplyPlan {
     pub install_tailscale_msi_path: Option<String>,
     #[serde(default)]
     pub tailscale_auth_key: Option<String>,
+    /// Start `Tailscale` Windows service (`start= auto` + `net start`), enable `--unattended`,
+    /// and wake an already-authenticated node without spawning `tailscale-ipn.exe` or browser.
+    #[serde(default)]
+    pub repair_tailscale_service: bool,
     #[serde(default)]
     pub sunshine_config_path: Option<String>,
     #[serde(default)]
@@ -137,6 +141,10 @@ pub fn probe_engine_tray_status() -> EngineTrayStatus {
 fn silence_tailscale_tray_gui() -> Vec<String> {
     let mut logs = Vec::new();
     if let Some(ts_exe) = find_tailscale_cli_exe() {
+        let _ = Command::new("sc.exe")
+            .args(["config", "Tailscale", "start=", "auto"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
         let _ = Command::new("net")
             .args(["start", "Tailscale"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -358,6 +366,107 @@ fn find_tailscale_cli_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Elevated repair for a stopped or non-unattended Tailscale Windows service:
+/// 1) Forces `Tailscale` Windows Service startup type to `auto` (`sc.exe config Tailscale start= auto`)
+/// 2) Starts `Tailscale` Windows Service (`net start Tailscale`) and waits for LocalAPI readiness
+/// 3) Permanently enables `--unattended` (`ForceDaemon = true`) and resumes if already logged in.
+fn repair_tailscale_service_elevated() -> (bool, Vec<String>) {
+    let mut logs = Vec::new();
+    let Some(ts_exe) = find_tailscale_cli_exe() else {
+        logs.push("未找到 Tailscale CLI（C:\\Program Files\\Tailscale\\tailscale.exe）".into());
+        return (false, logs);
+    };
+
+    let sc_out = Command::new("sc.exe")
+        .args(["config", "Tailscale", "start=", "auto"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if sc_out.as_ref().is_ok_and(|o| o.status.success()) {
+        logs.push("已将 Tailscale 系统服务设为开机自动启动（AUTO_START）".into());
+    }
+
+    let start_out = Command::new("net")
+        .args(["start", "Tailscale"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match start_out {
+        Ok(o) if o.status.success() => logs.push("已拉起 Tailscale Windows 后台服务".into()),
+        Ok(o) => {
+            let combined = format!(
+                "{} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            // Exit code 2 with "already been started" / "已经启动" is healthy
+            if o.status.code() == Some(2)
+                || combined.contains("2182")
+                || combined.to_ascii_lowercase().contains("already")
+                || combined.contains("已经启动")
+            {
+                logs.push("Tailscale Windows 后台服务已在运行".into());
+            } else {
+                logs.push(format!("启动 Tailscale 服务返回: {}", combined.trim()));
+            }
+        }
+        Err(e) => logs.push(format!("调用 net start Tailscale 失败: {e}")),
+    }
+
+    // Wait up to 8s for tailscaled LocalAPI to answer valid JSON
+    let mut state_str = String::from("StoppedOrNeedsLogin");
+    for _ in 0..16 {
+        let st = crate::engines::tailscale::query_local_tailscale();
+        state_str = st.backend_state.clone();
+        if st.installed && state_str != "StoppedOrNeedsLogin" && state_str != "ParseError" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let set_out = Command::new(&ts_exe)
+        .args(["set", "--unattended"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match set_out {
+        Ok(o) if o.status.success() => {
+            logs.push("已管理员写入 Tailscale 无人值守模式（--unattended）".into());
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if !err.is_empty() {
+                logs.push(format!("tailscale set --unattended 提示: {err}"));
+            }
+        }
+        Err(e) => logs.push(format!("执行 tailscale set --unattended 失败: {e}")),
+    }
+
+    if !matches!(state_str.as_str(), "Running" | "NeedsLogin" | "NeedsMachineAuth") {
+        let up_out = Command::new(&ts_exe)
+            .args(["up", "--unattended", "--timeout=15s"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match up_out {
+            Ok(o) if o.status.success() => {
+                logs.push("已成功唤醒跨外网私网并切入无人值守模式".into());
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let msg = if !err.is_empty() { err } else { out };
+                if !msg.is_empty() {
+                    logs.push(format!("tailscale up 提示: {msg}"));
+                }
+            }
+            Err(e) => logs.push(format!("执行 tailscale up 失败: {e}")),
+        }
+    }
+
+    // Re-check final live status
+    let final_st = crate::engines::tailscale::query_local_tailscale();
+    let ok = final_st.installed && final_st.backend_state == "Running";
+    logs.push(format!("修复后跨网最终状态: {}", final_st.backend_state));
+    (ok, logs)
 }
 
 /// Join Tailscale unattended using an AuthKey passed via `file:<ephemeral_path>` so the key never
@@ -582,6 +691,15 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                     logs.push(format!("自动加入跨网组网失败: {e}"));
                 }
             }
+        }
+    }
+
+    // 2c. Repair stopped/non-unattended Tailscale Windows service via elevated `sc config` + `net start` + `--unattended`
+    if all_ok && plan.repair_tailscale_service {
+        let (repaired_ok, repair_logs) = repair_tailscale_service_elevated();
+        logs.extend(repair_logs);
+        if !repaired_ok {
+            all_ok = false;
         }
     }
 
