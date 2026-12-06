@@ -25,16 +25,33 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "FineDesk Contributors",
+    "homepage": "https://finedesk.cc",
+    "copyright": "Copyright (c) 2026 FineDesk Contributors",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Zero-cost HEVC 4:4:4 120Hz open-source remote desktop client",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "startMenuFolder": "FineDesk"
+      }
+    }
   }
 }

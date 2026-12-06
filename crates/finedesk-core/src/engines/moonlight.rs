@@ -240,7 +240,7 @@ pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
         return false;
     }
 
-    // Parse `[hosts]` indices (`1\manualaddress=192.168.1.50`, `1\localaddress=...`, `1\srvcert=...`)
+    // Parse `[hosts]` indices (`1\manualaddress=192.168.10.50`, `1\localaddress=...`, `1\srvcert=...`)
     let mut matched_indices: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut cert_indices: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_hosts = false;
@@ -443,12 +443,12 @@ height=720
 
 [hosts]
 1\\hostname=OfficePC
-1\\manualaddress=192.168.1.50
+1\\manualaddress=192.168.10.50
 1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----HOST_CERT)
 size=1
 ";
         let cfg = StreamLaunchConfig {
-            host: "192.168.1.50".into(),
+            host: "192.168.10.50".into(),
             app: "Desktop".into(),
             width: 1920,
             height: 1080,
@@ -482,8 +482,8 @@ size=1
         let ini_path = portable_ini_path(&tmp);
         fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
         fs::write(&ini_path, &merged).unwrap();
-        assert!(is_host_paired_in_ini(&tmp, "192.168.1.50"));
-        assert!(!is_host_paired_in_ini(&tmp, "192.168.1.99"));
+        assert!(is_host_paired_in_ini(&tmp, "192.168.10.50"));
+        assert!(!is_host_paired_in_ini(&tmp, "192.168.10.99"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -535,8 +535,8 @@ size=2
 1\\apps\\1\\name=Desktop
 1\\apps\\size=1
 2\\hostname=PermanentPC
-2\\localaddress=192.168.1.50
-2\\manualaddress=192.168.1.50
+2\\localaddress=192.168.10.50
+2\\manualaddress=192.168.10.50
 2\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----PERM_CERT)
 
 [gcmapping]
@@ -549,7 +549,7 @@ size=0
         assert!(!updated.contains("192.168.1.88"));
         assert!(!updated.contains("TEMP_CERT"));
         assert!(updated.contains("1\\hostname=PermanentPC"));
-        assert!(updated.contains("1\\manualaddress=192.168.1.50"));
+        assert!(updated.contains("1\\manualaddress=192.168.10.50"));
         assert!(updated.contains("1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----PERM_CERT)"));
         assert!(updated.contains("[gcmapping]"));
 

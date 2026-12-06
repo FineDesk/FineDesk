@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn zero_knowledge_encrypt_decrypt_roundtrip_and_tamper_resistance() {
         let code = "48297316";
-        let secret_payload = "FD-SHARE:eyJkZXZpY2UiOnsibmFtZSI6Ik9mZmljZS1QQyIsInRhaWxzY2FsZV9pcCI6IjEwMC42OC4yNDkuMTYifSwiYWNjZXNzX3Bhc3N3b3JkIjoiOTkxNTgwIiwidGFpbHNjYWxlX2F1dGhfa2V5IjoidHNrZXktYXV0aC1rVGVzdEtleTEyMzQ1Njc4OSJ9";
+        let secret_payload = "FD-SHARE:eyJkZXZpY2UiOnsibmFtZSI6Ik9mZmljZS1QQyIsInRhaWxzY2FsZV9pcCI6IjEwMC42NC4wLjEwIn0sImFjY2Vzc19wYXNzd29yZCI6Ijk5MTU4MCIsInRhaWxzY2FsZV9hdXRoX2tleSI6InRza2V5LWF1dGgta1Rlc3RLZXkxMjM0NTY3ODkifQ";
 
         let (slot_id, env) =
             encrypt_mailbox_payload(code, RelayPayloadKind::Share, secret_payload, 300)
@@ -638,7 +638,7 @@ mod tests {
         assert!(!wire_json.contains(code));
         assert!(!wire_json.contains("FD-SHARE"));
         assert!(!wire_json.contains("tskey-auth"));
-        assert!(!wire_json.contains("100.68.249.16"));
+        assert!(!wire_json.contains("100.64.0.10"));
         assert!(!wire_json.contains("991580"));
 
         // Valid decrypt succeeds

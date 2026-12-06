@@ -336,8 +336,8 @@ pub struct TailscalePingResult {
 }
 
 /// Parse single-line `tailscale ping` output, e.g.:
-/// `pong from office-pc (100.68.249.16) via 116.25.10.8:41641 in 11ms`
-/// or `pong from office-pc (100.68.249.16) via DERP(hkg) in 38.4ms`
+/// `pong from office-pc (100.64.0.10) via 198.51.100.10:41641 in 11ms`
+/// or `pong from office-pc (100.64.0.10) via DERP(hkg) in 38.4ms`
 pub fn parse_tailscale_ping_output(stdout: &str) -> TailscalePingResult {
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -549,14 +549,14 @@ mod tests {
     #[test]
     fn parses_direct_and_derp_ping_latency() {
         let p2p = parse_tailscale_ping_output(
-            "pong from office-pc (100.68.249.16) via 116.25.10.8:41641 in 11.4ms\n",
+            "pong from office-pc (100.64.0.10) via 198.51.100.10:41641 in 11.4ms\n",
         );
         assert!(p2p.reachable);
         assert_eq!(p2p.connection_kind, "direct_p2p");
         assert_eq!(p2p.latency_ms, Some(11));
 
         let derp = parse_tailscale_ping_output(
-            "pong from office-pc (100.68.249.16) via DERP(hkg) in 42ms\n",
+            "pong from office-pc (100.64.0.10) via DERP(hkg) in 42ms\n",
         );
         assert!(derp.reachable);
         assert_eq!(derp.connection_kind, "derp_relay");

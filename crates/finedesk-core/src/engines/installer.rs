@@ -67,31 +67,74 @@ pub struct HostInstallerAvailability {
     pub tailscale_local_msi: Option<String>,
 }
 
-/// Default portable runtime directory right beside the FineDesk executable (`finedesk-runtime/moonlight`).
-pub fn default_moonlight_runtime_dir() -> PathBuf {
-    let base = std::env::current_exe()
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".finedesk-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn choose_runtime_root(
+    exe_dir: &Path,
+    exe_dir_writable: bool,
+    local_app_data: Option<&Path>,
+) -> PathBuf {
+    let portable_marker = exe_dir.join(".portable");
+    if portable_marker.is_file() || exe_dir_writable {
+        return exe_dir.join("finedesk-runtime");
+    }
+    if let Some(local_base) = local_app_data {
+        return local_base.join("FineDesk").join("finedesk-runtime");
+    }
+    exe_dir.join("finedesk-runtime")
+}
+
+/// Resolve a guaranteed-writable runtime root:
+/// - Prefers `<exe_dir>/finedesk-runtime` when `<exe_dir>` is writable (portable / per-user installs).
+/// - Automatically falls back to `%LOCALAPPDATA%/FineDesk/finedesk-runtime` when installed under a
+///   read-only directory such as `C:\Program Files\FineDesk`.
+pub fn resolve_writable_runtime_root() -> PathBuf {
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-runtime").join("moonlight")
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from);
+    let writable = is_dir_writable(&exe_dir);
+    choose_runtime_root(&exe_dir, writable, local_app_data.as_deref())
+}
+
+/// Default runtime directory for Moonlight Portable (`<runtime_root>/moonlight`).
+pub fn default_moonlight_runtime_dir() -> PathBuf {
+    resolve_writable_runtime_root().join("moonlight")
 }
 
 pub fn default_downloads_cache_dir() -> PathBuf {
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("finedesk-runtime").join("downloads")
+    resolve_writable_runtime_root().join("downloads")
 }
 
 /// Search safe, known local locations for a pre-downloaded official archive or MSI
 /// so users with slow GitHub access can install offline in 1 second.
 pub fn detect_existing_local_installer(filename: &str) -> Option<String> {
-    let mut candidates = vec![
-        default_downloads_cache_dir().join(filename),
-        PathBuf::from(r"D:\Tools\RemoteHost\installers").join(filename),
-        PathBuf::from(r"D:\FineDesk\installers").join(filename),
-    ];
+    let mut candidates = vec![default_downloads_cache_dir().join(filename)];
+    if let Ok(custom_dir) = std::env::var("FINEDESK_INSTALLER_CACHE_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join(filename));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("installers").join(filename));
@@ -535,5 +578,20 @@ mod tests {
         assert!(extracted_dir.join("portable.dat").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_root_falls_back_to_localappdata_when_exe_dir_readonly() {
+        let exe_dir = Path::new(r"C:\Program Files\FineDesk");
+        let local_app = Path::new(r"C:\Users\Demo\AppData\Local");
+
+        assert_eq!(
+            choose_runtime_root(exe_dir, false, Some(local_app)),
+            PathBuf::from(r"C:\Users\Demo\AppData\Local\FineDesk\finedesk-runtime")
+        );
+        assert_eq!(
+            choose_runtime_root(Path::new(r"D:\FineDesk"), true, Some(local_app)),
+            PathBuf::from(r"D:\FineDesk\finedesk-runtime")
+        );
     }
 }

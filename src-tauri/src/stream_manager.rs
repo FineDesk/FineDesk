@@ -1734,19 +1734,19 @@ mod tests {
         assert!(is_loopback_host("127.0.1.1"));
         assert!(is_loopback_host("localhost"));
         assert!(is_loopback_host("::1"));
-        assert!(!is_loopback_host("192.168.1.50"));
-        assert!(!is_loopback_host("100.68.249.16"));
+        assert!(!is_loopback_host("192.168.10.50"));
+        assert!(!is_loopback_host("100.64.0.10"));
     }
 
     #[test]
     fn recognizes_tailscale_cgnat_range_only() {
-        assert!(is_tailscale_cgnat_v4("100.68.249.16"));
+        assert!(is_tailscale_cgnat_v4("100.64.0.10"));
         assert!(is_tailscale_cgnat_v4("100.64.0.1"));
         assert!(is_tailscale_cgnat_v4("100.127.255.254"));
         assert!(!is_tailscale_cgnat_v4("100.63.255.255"));
         assert!(!is_tailscale_cgnat_v4("100.128.0.1"));
-        assert!(!is_tailscale_cgnat_v4("192.168.1.50"));
-        assert!(!is_tailscale_cgnat_v4("10.193.1.148"));
+        assert!(!is_tailscale_cgnat_v4("192.168.10.50"));
+        assert!(!is_tailscale_cgnat_v4("10.0.0.20"));
     }
 
     #[tokio::test]

@@ -526,8 +526,8 @@ mod tests {
         ));
         let _ = fs::remove_file(&tmp);
 
-        save_peer_access_password_at(&tmp, "192.168.1.50", "991580").unwrap();
-        save_peer_access_password_at(&tmp, "100.68.249.16", "654321").unwrap();
+        save_peer_access_password_at(&tmp, "192.168.10.50", "991580").unwrap();
+        save_peer_access_password_at(&tmp, "100.64.0.10", "654321").unwrap();
 
         let disk_raw = fs::read_to_string(&tmp).unwrap();
         assert!(
@@ -539,19 +539,19 @@ mod tests {
         assert!(disk_raw.contains("dpapi:v1:"));
 
         assert_eq!(
-            load_peer_access_password_at(&tmp, " 192.168.1.50 "),
+            load_peer_access_password_at(&tmp, " 192.168.10.50 "),
             Some("991580".to_string())
         );
         assert_eq!(
             list_saved_peer_password_hosts_at(&tmp),
-            vec!["100.68.249.16".to_string(), "192.168.1.50".to_string()]
+            vec!["100.64.0.10".to_string(), "192.168.10.50".to_string()]
         );
 
-        clear_peer_access_password_at(&tmp, "192.168.1.50").unwrap();
-        assert_eq!(load_peer_access_password_at(&tmp, "192.168.1.50"), None);
+        clear_peer_access_password_at(&tmp, "192.168.10.50").unwrap();
+        assert_eq!(load_peer_access_password_at(&tmp, "192.168.10.50"), None);
         assert_eq!(
             list_saved_peer_password_hosts_at(&tmp),
-            vec!["100.68.249.16".to_string()]
+            vec!["100.64.0.10".to_string()]
         );
 
         let _ = fs::remove_file(&tmp);

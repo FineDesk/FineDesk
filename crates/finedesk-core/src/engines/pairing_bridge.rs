@@ -2660,7 +2660,7 @@ mod tests {
         assert!(is_allowed_tailscale_peer("100.64.0.1".parse().unwrap()));
         assert!(is_allowed_tailscale_peer("100.127.255.254".parse().unwrap()));
         assert!(is_allowed_tailscale_peer("127.0.0.1".parse().unwrap()));
-        assert!(!is_allowed_tailscale_peer("192.168.1.50".parse().unwrap()));
+        assert!(!is_allowed_tailscale_peer("192.168.10.50".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("10.0.0.5".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("172.16.5.2".parse().unwrap()));
         assert!(!is_allowed_tailscale_peer("8.8.8.8".parse().unwrap()));
@@ -2668,8 +2668,8 @@ mod tests {
         assert!(!is_allowed_tailscale_peer("100.128.0.1".parse().unwrap()));
 
         // Tailscale + Private LAN mode (`allow_lan = true`)
-        assert!(is_allowed_peer("100.68.249.16".parse().unwrap(), true));
-        assert!(is_allowed_peer("192.168.1.50".parse().unwrap(), true));
+        assert!(is_allowed_peer("100.64.0.10".parse().unwrap(), true));
+        assert!(is_allowed_peer("192.168.10.50".parse().unwrap(), true));
         assert!(is_allowed_peer("10.20.30.40".parse().unwrap(), true));
         assert!(is_allowed_peer("172.16.0.1".parse().unwrap(), true));
         assert!(is_allowed_peer("172.31.255.254".parse().unwrap(), true));
@@ -3053,7 +3053,7 @@ mod tests {
             v: 1,
             invite_id: inv.invite_id.clone(),
             host_name: "host-alpha".into(),
-            candidate_ips: vec!["192.168.1.50".into(), "100.68.249.16".into()],
+            candidate_ips: vec!["192.168.10.50".into(), "100.64.0.10".into()],
             temp_password: inv.temp_password.clone(),
             expires_at_unix: inv.expires_at_unix,
             host_max_refresh_hz: 120,
@@ -3196,7 +3196,7 @@ mod tests {
                 host_access_password: fresh_inv.temp_password.clone(),
                 peer_access_password: "112233".into(),
                 peer_name: "guest-laptop".into(),
-                peer_ips: vec!["100.82.79.82".into()],
+                peer_ips: vec!["100.64.0.20".into()],
                 peer_max_refresh_hz: 144,
             },
         )
@@ -3214,7 +3214,7 @@ mod tests {
                 host_access_password: "000000".into(),
                 peer_access_password: "112233".into(),
                 peer_name: "attacker".into(),
-                peer_ips: vec!["100.82.79.82".into()],
+                peer_ips: vec!["100.64.0.20".into()],
                 peer_max_refresh_hz: 120,
             },
         )
@@ -3228,10 +3228,10 @@ mod tests {
             &MutualTrustPayload {
                 host_access_password: "999888".into(),
                 peer_access_password: "667788".into(),
-                peer_name: "FANG".into(),
+                peer_name: "Workstation-B".into(),
                 peer_ips: vec![
-                    "100.82.79.82".into(),
-                    "192.168.1.99".into(),
+                    "100.64.0.20".into(),
+                    "192.168.10.99".into(),
                     "8.8.8.8".into(),
                     "127.0.0.1".into(),
                 ],
@@ -3241,13 +3241,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ok_trust.status, "ok");
-        assert!(ok_trust.trusted_ips.contains(&"100.82.79.82".to_string()));
-        assert!(ok_trust.trusted_ips.contains(&"192.168.1.99".to_string()));
+        assert!(ok_trust.trusted_ips.contains(&"100.64.0.20".to_string()));
+        assert!(ok_trust.trusted_ips.contains(&"192.168.10.99".to_string()));
         assert!(!ok_trust.trusted_ips.contains(&"8.8.8.8".to_string()));
 
         let captured = received_trust.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].peer_name, "FANG");
+        assert_eq!(captured[0].peer_name, "Workstation-B");
         assert_eq!(captured[0].peer_access_password, "667788");
         assert_eq!(captured[0].peer_max_refresh_hz, 144);
         drop(captured);

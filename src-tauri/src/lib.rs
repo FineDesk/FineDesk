@@ -563,6 +563,7 @@ pub fn run() {
             commands::host::set_host_auto_mute,
             commands::host::open_windows_sound_settings,
             commands::host::install_vbcable_virtual_mic,
+            commands::host::check_app_update,
             commands::client::set_window_theme,
             commands::client::import_and_pair_share_code,
             commands::client::claim_relay_short_code,

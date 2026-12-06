@@ -2445,15 +2445,13 @@ pub async fn open_windows_sound_settings() -> Result<(), String> {
     Ok(())
 }
 
-/// Download official VB-CABLE free signed Windows virtual audio driver pack to `finedesk-data/drivers/vbcable`
-/// (staying off C: drive), extract it, and launch `VBCABLE_Setup_x64.exe` with standard Windows UAC prompt.
+/// Download official VB-CABLE free signed Windows virtual audio driver pack to a guaranteed-writable
+/// runtime drivers folder, extract it, and launch `VBCABLE_Setup_x64.exe` with standard Windows UAC prompt.
 #[tauri::command]
 pub async fn install_vbcable_virtual_mic() -> Result<String, String> {
-    let base_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let driver_dir = base_dir.join("finedesk-data").join("drivers").join("vbcable");
+    let driver_dir = finedesk_core::engines::installer::resolve_writable_runtime_root()
+        .join("drivers")
+        .join("vbcable");
     let setup_exe = finedesk_core::platform::download_and_extract_vbcable(&driver_dir).await?;
 
     #[cfg(windows)]
@@ -2473,4 +2471,10 @@ pub async fn install_vbcable_virtual_mic() -> Result<String, String> {
     }
 
     Ok("已拉起 VB-CABLE 官方虚拟麦克风安装程序！请在弹出的窗口中点击「Install Driver」，安装后点「刷新音频状态」并在系统声音设置中将默认麦克风选为 CABLE Output。".to_string())
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+) -> Result<finedesk_core::engines::updater::AppUpdateCheckResult, String> {
+    Ok(finedesk_core::engines::updater::check_github_latest_release().await)
 }

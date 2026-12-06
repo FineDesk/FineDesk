@@ -11,3 +11,4 @@ pub mod relay;
 pub mod sunshine;
 pub mod sunshine_api;
 pub mod tailscale;
+pub mod updater;

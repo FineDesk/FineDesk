@@ -157,7 +157,7 @@ mod tests {
         let card = DeviceCard {
             id: "dev-win".into(),
             name: "Office Desktop".into(),
-            tailscale_ip: "192.168.1.50".into(),
+            tailscale_ip: "192.168.10.50".into(),
             app_name: "Desktop".into(),
             host_max_refresh_hz: 120,
             preferred_width: 1920,

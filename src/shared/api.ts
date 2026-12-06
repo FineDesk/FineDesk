@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveOverlaySession,
+  AppUpdateCheckResult,
   AudioEnvironmentStatus,
   AutoStartStatus,
   ChatMessage,
@@ -639,4 +640,8 @@ export function fmDownloadFromRemoteDir(
     localTargetDir,
     overwrite,
   });
+}
+
+export function checkAppUpdate(): Promise<AppUpdateCheckResult> {
+  return invoke<AppUpdateCheckResult>("check_app_update");
 }

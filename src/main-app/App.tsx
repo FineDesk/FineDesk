@@ -64,6 +64,7 @@ import {
   allowPairingBridgeFirewall,
   applySilentEngineMode,
   bindSunshineCredentials,
+  checkAppUpdate,
   clearSavedPeerPassword,
   closeOverlayPreview,
   decideIncomingPairRequest,
@@ -130,6 +131,7 @@ import {
   updateHostAccessPassword,
 } from "../shared/api";
 import type {
+  AppUpdateCheckResult,
   AudioEnvironmentStatus,
   AutoStartStatus,
   CapturedAuthKeyEvent,
@@ -388,6 +390,34 @@ export default function App() {
   const [installingRuntime, setInstallingRuntime] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressEvent | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [appUpdateInfo, setAppUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void checkAppUpdate()
+        .then((res) => {
+          if (res.update_available) {
+            setAppUpdateInfo(res);
+          }
+        })
+        .catch(() => {});
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  async function handleManualUpdateCheck() {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkAppUpdate();
+      setAppUpdateInfo(res);
+      showToast(res.detail, res.status === "offline");
+    } catch (err) {
+      showToast(`检查更新失败：${String(err)}`, true);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
 
   // Manual 4-digit PIN fallback modal
   const [pairInfo, setPairInfo] = useState<{ host: string; pin: string; note?: string } | null>(
@@ -1899,6 +1929,21 @@ export default function App() {
             >
               <Power className="h-3.5 w-3.5" />
               {!streamingState.streaming && disconnectingIncoming ? "断开中..." : "断开连接"}
+            </button>
+          )}
+
+          {appUpdateInfo?.update_available && appUpdateInfo.latest_version && (
+            <button
+              onClick={() =>
+                void openExternalUrl(appUpdateInfo.release_url).catch((err) =>
+                  showToast(String(err), true),
+                )
+              }
+              title={`发现新版本 v${appUpdateInfo.latest_version}，点击前往 GitHub Releases 下载`}
+              className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-500"
+            >
+              <Sparkles className="h-3 w-3" />
+              新版本 v{appUpdateInfo.latest_version}
             </button>
           )}
 
@@ -3612,11 +3657,77 @@ export default function App() {
                 </div>
 
                 <div className="rounded-2xl border border-slate-200/85 bg-white p-4 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">
-                    关于 FineDesk 与开源许可
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        关于 FineDesk 与开源许可
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        v{appUpdateInfo?.current_version ?? "0.1.0"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={checkingUpdate}
+                        onClick={() => void handleManualUpdateCheck()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${checkingUpdate ? "animate-spin" : ""}`} />
+                        {checkingUpdate ? "检查中..." : "检查更新"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalUrl("https://finedesk.cc").catch((err) =>
+                            showToast(String(err), true),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        官网
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalUrl("https://github.com/FineDesk/FineDesk").catch(
+                            (err) => showToast(String(err), true),
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        GitHub
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    </div>
                   </div>
-                  <p className="mt-1 leading-relaxed">
-                    FineDesk 以 GPL-3.0 协议开源，零服务器月费。底层编解码与加密私网能力依托优秀开源项目：
+                  {appUpdateInfo && (
+                    <div
+                      className={`mt-2.5 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] ${
+                        appUpdateInfo.update_available
+                          ? "bg-blue-50 text-blue-800 dark:bg-blue-500/15 dark:text-blue-200"
+                          : "bg-slate-50 text-slate-600 dark:bg-slate-800/80 dark:text-slate-300"
+                      }`}
+                    >
+                      <span>{appUpdateInfo.detail}</span>
+                      {appUpdateInfo.update_available && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openExternalUrl(appUpdateInfo.release_url).catch((err) =>
+                              showToast(String(err), true),
+                            )
+                          }
+                          className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 font-semibold text-white hover:bg-blue-500"
+                        >
+                          前往下载
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <p className="mt-2 leading-relaxed">
+                    FineDesk 以 GPL-3.0 协议开源，零服务器月费、零遥测上报。底层编解码与加密私网能力依托优秀开源项目：
                     Sunshine（GPL-3.0）、Moonlight（GPL-3.0）及 Tailscale（BSD-3-Clause）。
                   </p>
                 </div>

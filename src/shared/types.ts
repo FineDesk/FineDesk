@@ -579,3 +579,14 @@ export interface FileManagerTransferProgress {
     | "done"
     | string;
 }
+
+export interface AppUpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string | null;
+  published_at: string | null;
+  status: "up_to_date" | "update_available" | "not_published_yet" | "offline" | string;
+  detail: string;
+}
