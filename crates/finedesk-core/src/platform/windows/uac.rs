@@ -135,16 +135,31 @@ pub fn probe_engine_tray_status() -> EngineTrayStatus {
     }
 }
 
+fn configure_service_autostart_and_recovery(service_name: &str) {
+    let _ = Command::new("sc.exe")
+        .args(["config", service_name, "start=", "auto"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = Command::new("sc.exe")
+        .args([
+            "failure",
+            service_name,
+            "reset=",
+            "86400",
+            "actions=",
+            "restart/5000/restart/10000/restart/30000",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
 /// Remove Tailscale's Startup tray shortcut and close `tailscale-ipn.exe` while ensuring
 /// Windows Tailscale `Unattended Mode` (`ForceDaemon = true`) is enabled so the background
 /// Windows Service (`Tailscale` / `tailscaled.exe`) ALWAYS reconnects automatically after reboot.
 fn silence_tailscale_tray_gui() -> Vec<String> {
     let mut logs = Vec::new();
     if let Some(ts_exe) = find_tailscale_cli_exe() {
-        let _ = Command::new("sc.exe")
-            .args(["config", "Tailscale", "start=", "auto"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        configure_service_autostart_and_recovery("Tailscale");
         let _ = Command::new("net")
             .args(["start", "Tailscale"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -379,12 +394,13 @@ fn repair_tailscale_service_elevated() -> (bool, Vec<String>) {
         return (false, logs);
     };
 
+    configure_service_autostart_and_recovery("Tailscale");
     let sc_out = Command::new("sc.exe")
         .args(["config", "Tailscale", "start=", "auto"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     if sc_out.as_ref().is_ok_and(|o| o.status.success()) {
-        logs.push("已将 Tailscale 系统服务设为开机自动启动（AUTO_START）".into());
+        logs.push("已将 Tailscale 系统服务设为开机自动启动并启用崩溃自动拉起".into());
     }
 
     let start_out = Command::new("net")
@@ -489,7 +505,8 @@ fn run_tailscale_authkey_join(auth_key: &str) -> Result<String, String> {
     let exe = cli_exe
         .ok_or_else(|| "未找到 Tailscale CLI（C:\\Program Files\\Tailscale\\tailscale.exe）".to_string())?;
 
-    // Ensure Tailscale Windows service is running before invoking `tailscale up`
+    // Ensure Tailscale Windows service is configured auto-start & running before invoking `tailscale up`
+    configure_service_autostart_and_recovery("Tailscale");
     let _ = Command::new("net")
         .args(["start", "Tailscale"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -646,7 +663,8 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         match run_msi_silent_install(msi_path, &[]) {
             Ok(code) => {
                 sunshine_touched = true;
-                logs.push(format!("已静默安装超清被控引擎服务（退出码 {code}）"));
+                configure_service_autostart_and_recovery("SunshineService");
+                logs.push(format!("已静默安装超清被控引擎服务并启用开机自动启动（退出码 {code}）"));
             }
             Err(e) => {
                 all_ok = false;

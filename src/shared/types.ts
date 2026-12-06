@@ -486,6 +486,7 @@ export interface AutoStartStatus {
   matches_current_exe: boolean;
   starts_minimized: boolean;
   blocked_by_task_manager?: boolean;
+  running_from_temp_dir?: boolean;
   registered_command: string | null;
   current_exe_path: string;
 }

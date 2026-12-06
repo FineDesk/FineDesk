@@ -231,17 +231,19 @@ pub fn run() {
             }
 
             // 0b. Default-enable HKCU silent tray auto-start on boot (zero UAC) unless user
-            //     explicitly opted out, AND automatically heal stale exe paths after upgrades.
+            //     explicitly opted out or launched from an ephemeral archive/TEMP preview folder,
+            //     AND automatically heal stale exe paths / Task Manager disable flags after upgrades.
             {
                 let prefs = state::load_client_preferences();
                 if !prefs.windows_autostart_opt_out {
                     tauri::async_runtime::spawn(async move {
                         let _ = tokio::task::spawn_blocking(|| {
                             let st = finedesk_core::platform::probe_windows_autostart();
-                            if !st.enabled
-                                || !st.matches_current_exe
-                                || !st.starts_minimized
-                                || st.blocked_by_task_manager
+                            if !st.running_from_temp_dir
+                                && (!st.enabled
+                                    || !st.matches_current_exe
+                                    || !st.starts_minimized
+                                    || st.blocked_by_task_manager)
                             {
                                 let _ = finedesk_core::platform::set_windows_autostart(true, true);
                             }
@@ -252,18 +254,35 @@ pub fn run() {
             }
 
             // 0c. Ensure Windows Tailscale runs in `--unattended` (`ForceDaemon=true`) mode and
-            //     automatically wake any `Stopped`/`NoState` post-reboot node without browser popup.
+            //     automatically wake/watch any post-reboot `Stopped`/`Starting`/`NoState` node
+            //     across the first ~30s boot window (handles Wi-Fi / Windows Service boot race).
             {
                 let h_ts = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let outcome = tokio::task::spawn_blocking(
-                        finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume,
-                    )
-                    .await;
-                    if let Ok(res) = outcome {
-                        if res.resumed {
-                            let _ = h_ts.emit("network://tailscale-recovered", res);
+                    let retry_delays_secs = [0u64, 4, 8, 12];
+                    let mut saw_offline = false;
+                    for delay in retry_delays_secs {
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
                         }
+                        let outcome = tokio::task::spawn_blocking(
+                            finedesk_core::engines::tailscale::ensure_tailscale_unattended_and_resume,
+                        )
+                        .await;
+                        let Ok(res) = outcome else {
+                            break;
+                        };
+                        if !res.status.installed || res.needs_login {
+                            break;
+                        }
+                        if res.resumed || (saw_offline && res.status.backend_state == "Running") {
+                            let _ = h_ts.emit("network://tailscale-recovered", res);
+                            break;
+                        }
+                        if res.status.backend_state == "Running" {
+                            break;
+                        }
+                        saw_offline = true;
                     }
                 });
             }

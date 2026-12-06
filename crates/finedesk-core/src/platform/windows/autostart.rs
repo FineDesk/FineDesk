@@ -24,8 +24,33 @@ pub struct AutoStartStatus {
     pub starts_minimized: bool,
     #[serde(default)]
     pub blocked_by_task_manager: bool,
+    #[serde(default)]
+    pub running_from_temp_dir: bool,
     pub registered_command: Option<String>,
     pub current_exe_path: String,
+}
+
+/// Detect whether FineDesk is being launched directly out of an archive preview / Windows `%TEMP%`
+/// folder (e.g. double-clicking `FineDesk.exe` inside a `.zip` without extracting first).
+/// Registering an ephemeral temp exe path into `HKCU\...\Run` would break on next reboot.
+pub fn is_ephemeral_temp_exe_path(exe_path: &Path) -> bool {
+    let lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains(r"\appdata\local\temp\")
+        || lower.contains(r"\inetcache\")
+        || lower.contains(r"\rar$ex")
+        || lower.contains(r"\7zo")
+        || lower.contains(r"\wzse")
+        || lower.contains(r"\temp\temp1_")
+    {
+        return true;
+    }
+    if let Ok(temp_dir) = std::env::var("TEMP").or_else(|_| std::env::var("TMP")) {
+        let t = temp_dir.trim().trim_end_matches('\\').to_ascii_lowercase();
+        if !t.is_empty() && lower.starts_with(&format!("{t}\\")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Windows Task Manager stores a 12-byte binary flag in `Explorer\StartupApproved\Run`:
@@ -223,12 +248,14 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
         .is_some_and(command_has_minimized_flag);
 
     let blocked_by_task_manager = enabled && read_startup_approved_disabled();
+    let running_from_temp_dir = is_ephemeral_temp_exe_path(&exe_path);
 
     AutoStartStatus {
         enabled,
         matches_current_exe,
         starts_minimized,
         blocked_by_task_manager,
+        running_from_temp_dir,
         registered_command,
         current_exe_path: exe_path.to_string_lossy().into_owned(),
     }
@@ -341,5 +368,18 @@ mod tests {
             0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
         ]));
         assert!(!startup_approved_bytes_indicate_disabled(&[]));
+    }
+
+    #[test]
+    fn detects_ephemeral_archive_temp_exe_paths() {
+        assert!(is_ephemeral_temp_exe_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\Rar$EXa1234.5678\FineDesk\FineDesk.exe"
+        )));
+        assert!(is_ephemeral_temp_exe_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\Temp1_FineDesk.zip\FineDesk\FineDesk.exe"
+        )));
+        assert!(!is_ephemeral_temp_exe_path(Path::new(
+            r"D:\FineDesk\FineDesk.exe"
+        )));
     }
 }

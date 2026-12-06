@@ -730,6 +730,8 @@ pub struct AutoStartStatus {
     pub starts_minimized: bool,
     #[serde(default)]
     pub blocked_by_task_manager: bool,
+    #[serde(default)]
+    pub running_from_temp_dir: bool,
     pub registered_command: Option<String>,
     pub current_exe_path: String,
 }
@@ -746,6 +748,7 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
             matches_current_exe: false,
             starts_minimized: true,
             blocked_by_task_manager: false,
+            running_from_temp_dir: false,
             registered_command: None,
             current_exe_path: String::new(),
         }

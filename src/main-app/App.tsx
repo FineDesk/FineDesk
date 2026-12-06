@@ -835,10 +835,18 @@ export default function App() {
     {
       text: string;
       actionLabel: string;
-      actionType: "diagnostics" | "wan_wizard" | "resume_wan";
+      actionType: "diagnostics" | "wan_wizard" | "resume_wan" | "open_ts_machines";
       tone: "warn" | "info";
     } | null
   >(() => {
+    if (autoStartStatus?.running_from_temp_dir) {
+      return {
+        text: "检测到 FineDesk 正在压缩包临时目录运行：请先将整个压缩包解压到固定文件夹（如 D:\\FineDesk）再打开，否则重启后开机自启不会生效。",
+        actionLabel: "查看路径",
+        actionType: "diagnostics",
+        tone: "warn",
+      };
+    }
     if (!report) return null;
     if (report.profile.proxy.fake_ip_hijack_detected) {
       return {
@@ -893,8 +901,25 @@ export default function App() {
         tone: "warn",
       };
     }
+    if (report.profile.tailscale.key_expiry) {
+      const expMs = Date.parse(report.profile.tailscale.key_expiry);
+      if (!Number.isNaN(expMs)) {
+        const daysLeft = Math.ceil((expMs - Date.now()) / (24 * 3600 * 1000));
+        if (daysLeft <= 14) {
+          return {
+            text:
+              daysLeft <= 0
+                ? "检测到本机跨网节点密钥已过期，可能导致远程失联。建议前往控制台为本机关闭「密钥过期（Disable key expiry）」。"
+                : `检测到本机跨网节点密钥将在 ${daysLeft} 天后过期，建议前往控制台为本机关闭「密钥过期（Disable key expiry）」，以后永久不断联。`,
+            actionLabel: "关闭密钥过期",
+            actionType: "open_ts_machines",
+            tone: "warn",
+          };
+        }
+      }
+    }
     return null;
-  }, [report, primaryLanIp, resumingWan]);
+  }, [report, primaryLanIp, resumingWan, autoStartStatus]);
 
   const diagnosticIssueCount = useMemo(() => {
     if (!report) return 0;
@@ -2179,6 +2204,10 @@ export default function App() {
                   onClick={() => {
                     if (blockingAlert.actionType === "diagnostics") {
                       setView("diagnostics");
+                    } else if (blockingAlert.actionType === "open_ts_machines") {
+                      void openExternalUrl("https://login.tailscale.com/admin/machines").catch(
+                        (err) => showToast(String(err), true),
+                      );
                     } else if (blockingAlert.actionType === "resume_wan") {
                       setResumingWan(true);
                       void resumeTailscaleUnattended()
