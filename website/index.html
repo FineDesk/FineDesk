@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FineDesk — 零月费 HEVC 4:4:4 120Hz 开源超清远程桌面</title>
+    <meta
+      name="description"
+      content="FineDesk 是基于 Sunshine + Moonlight + Tailscale 的开源 Windows 超清远程桌面客户端：HEVC 4:4:4 120Hz 原生像素对齐、8 位连接码零知识配对、双栏不限速文件管理、零月费零遥测。"
+    />
+    <meta property="og:title" content="FineDesk — 零月费 HEVC 4:4:4 120Hz 开源超清远程桌面" />
+    <meta
+      property="og:description"
+      content="原生像素级清晰度、8 位连接码双向自动互信、双栏双向文件管理器、原生语音直通与办公防打扰守护，GPL-3.0 永久免费开源。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://finedesk.cc" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="container nav-inner">
+        <a class="brand" href="#">
+          <span class="brand-mark">F</span>
+          <span>FineDesk</span>
+        </a>
+
+        <nav class="nav-links" aria-label="主导航">
+          <a href="#features" data-i18n="nav_features">核心功能</a>
+          <a href="#compare" data-i18n="nav_compare">为什么选 FineDesk</a>
+          <a href="#security" data-i18n="nav_security">隐私与安全</a>
+          <a href="#faq" data-i18n="nav_faq">常见问题</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button id="lang-toggle" class="lang-btn" type="button" aria-label="Switch language">EN</button>
+          <a
+            class="btn btn-ghost nav-github-btn"
+            href="https://github.com/FineDesk/FineDesk"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub
+          </a>
+          <a class="btn btn-primary" href="#download" data-i18n="nav_download">免费下载</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container">
+          <div class="hero-center">
+            <div class="badge-pill">
+              <span class="badge-dot"></span>
+              <span data-i18n="hero_badge">开源免费 · GPL-3.0 · Windows 10/11 x64 · v0.1.0 首发</span>
+            </div>
+
+            <h1>
+              <span data-i18n="hero_h1_a">零月费，原生像素级</span><br />
+              <span class="accent" data-i18n="hero_h1_b">120Hz 超清远程桌面</span>
+            </h1>
+
+            <p class="hero-sub" data-i18n="hero_sub">
+              基于 Sunshine + Moonlight + Tailscale 深度打磨的开箱即用 Windows 远控客户端。HEVC 4:4:4
+              锐利字迹、8 位连接码零知识配对、双栏不限速文件管理、全链路 P2P 直连。
+            </p>
+
+            <div class="hero-cta">
+              <a
+                class="btn btn-primary btn-lg"
+                href="https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk_0.1.0_x64-setup.exe"
+                data-i18n="cta_primary"
+              >
+                下载标准安装包 (v0.1.0)
+              </a>
+              <a
+                class="btn btn-secondary btn-lg"
+                href="#download"
+                data-i18n="cta_offline"
+              >
+                国内离线整合包 (免代理)
+              </a>
+              <a
+                class="btn btn-ghost btn-lg"
+                href="https://github.com/FineDesk/FineDesk"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-i18n="cta_github"
+              >
+                GitHub 开源仓库
+              </a>
+            </div>
+
+            <div class="trust-row">
+              <span class="trust-item">✓ <span data-i18n="trust_free">¥0 永久免费无会员</span></span>
+              <span class="trust-item">✓ <span data-i18n="trust_444">HEVC 4:4:4 1:1 像素对齐</span></span>
+              <span class="trust-item">✓ <span data-i18n="trust_zero">零遥测 · 零账号绑定</span></span>
+              <span class="trust-item">✓ <span data-i18n="trust_gpl">GPL-3.0 代码完全透明</span></span>
+            </div>
+          </div>
+
+          <div class="cinema-wrap">
+            <div class="cinema-frame">
+              <div class="cinema-topbar">
+                <div class="cinema-dots" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </div>
+                <span class="cinema-title-text" data-i18n="cinema_title">FineDesk v4.0 官方宣传片 · 1080p 60fps 实录</span>
+                <span class="cinema-codec-tag">HEVC 4:4:4</span>
+              </div>
+              <video
+                class="cinema-video"
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/promo-poster.jpg"
+              >
+                <source src="./assets/finedesk-promo-v4.mp4" type="video/mp4" />
+                你的浏览器不支持 HTML5 视频播放，可前往 GitHub Releases 查看演示视频。
+              </video>
+            </div>
+            <div class="cinema-caption" data-i18n="cinema_caption">
+              全流程实机特性展示：4:4:4 120Hz · 8 位码互信 · 悬浮顶边条 · 双栏文件管理 · 办公自动静音
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Core Metrics -->
+      <section class="section">
+        <div class="container">
+          <div class="metrics-grid">
+            <article class="metric-card">
+              <div class="metric-num">4:4:4</div>
+              <div class="metric-title" data-i18n="m1_title">原生全色度采样</div>
+              <div class="metric-desc" data-i18n="m1_desc">
+                代码、表格、设计稿细小文字与本地显示器一致锐利，告别 4:2:0 色度压缩发虚。
+              </div>
+            </article>
+            <article class="metric-card">
+              <div class="metric-num">120 Hz</div>
+              <div class="metric-title" data-i18n="m2_title">丝滑高刷 + 自动避坑</div>
+              <div class="metric-desc" data-i18n="m2_desc">
+                自动钳制双端刷新率杜绝 Error 1610，自动识别老显卡避开 AV1 硬解黑屏。
+              </div>
+            </article>
+            <article class="metric-card">
+              <div class="metric-num">¥0</div>
+              <div class="metric-title" data-i18n="m3_title">永久免费零订阅</div>
+              <div class="metric-desc" data-i18n="m3_desc">
+                不限画质、不限帧率、不限文件大小，流量直走你自己的局域网或 Tailscale 私网。
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section id="features" class="section section-soft">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="feat_eyebrow">CAPABILITIES</div>
+            <h2 data-i18n="feat_h2">把顶级开源栈，做成商业级顺手体验</h2>
+            <p data-i18n="feat_sub">
+              无需手写配置文件、无需记端口与证书，安装后 30 秒即可建立长期免密超清远控。
+            </p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+              </div>
+              <h3 data-i18n="f1_t">8 位连接码 · 双向自动互信</h3>
+              <p data-i18n="f1_d">
+                被控端生成一次性 8 位短码（Argon2id + AES-256-GCM 端到端加密，阅后即焚），主控端输入自动入网并完成双向证书配对。
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><path d="M8 13h8"/><path d="m13 10 3 3-3 3"/></svg>
+              </div>
+              <h3 data-i18n="f2_t">双栏双向文件管理器</h3>
+              <p data-i18n="f2_d">
+                像本地资源管理器一样浏览对端磁盘与文件夹，支持多文件与整目录直接拖拽，不限大小与数量，ZIP64 流式打包 + SHA256 校验。
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+              </div>
+              <h3 data-i18n="f3_t">原生虚拟麦克风 &amp; 双向剪贴板</h3>
+              <p data-i18n="f3_d">
+                客户端 WASAPI 采集直通被控端 VB-CABLE 虚拟麦克风，连接自动开麦、断开自动关麦；支持 Ctrl+C ⇄ Ctrl+V 双向同步与 P2P 聊天。
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+              </div>
+              <h3 data-i18n="f4_t">极简悬浮顶边条 &amp; 动态多屏</h3>
+              <p data-i18n="f4_d">
+                自动探测被控端 1–6 块真实显示器，顶部轻量控制条一键切屏、窗口/全屏切换、麦克风开关与一键断开。
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>
+              </div>
+              <h3 data-i18n="f5_t">办公防打扰守护</h3>
+              <p data-i18n="f5_d">
+                原生托盘常驻、开机静默自启（--minimized）、Tailscale 无人值守自愈，以及宿主机远控自动静音（断开自动恢复物理扬声器）。
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              </div>
+              <h3 data-i18n="f6_t">无残留临时协助</h3>
+              <p data-i18n="f6_d">
+                一键发起 8 位临时协助邀请码，不泄露本机固定密码；对方断开连接后自动销毁邀请并撤销访客证书。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3-Step Quickstart -->
+      <section class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="step_eyebrow">QUICK START</div>
+            <h2 data-i18n="step_h2">三步，30 秒开启超清远程办公</h2>
+            <p data-i18n="step_sub">不需要公网 IP、不需要租云服务器，两台 Windows 电脑装上即连。</p>
+          </div>
+
+          <div class="steps-grid">
+            <div class="step-card">
+              <div class="step-num">1</div>
+              <h3 data-i18n="s1_t">被控电脑生成 8 位码</h3>
+              <p data-i18n="s1_d">
+                在办公室电脑打开 FineDesk，点击「生成专属连接码」，自动完成主机服务配置与加密短码投递。
+              </p>
+            </div>
+            <div class="step-card">
+              <div class="step-num">2</div>
+              <h3 data-i18n="s2_t">主控电脑输入 8 位码</h3>
+              <p data-i18n="s2_d">
+                在家中笔记本点击蓝色「+ 添加电脑」，输入 8 位数字即可自动完成跨网连接与双向免密互信。
+              </p>
+            </div>
+            <div class="step-card">
+              <div class="step-num">3</div>
+              <h3 data-i18n="s3_t">一键直达 120Hz 桌面</h3>
+              <p data-i18n="s3_d">
+                点击卡片「连接桌面」，自动协商 HEVC 4:4:4 1:1 画质、同步剪贴板与语音麦克风。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Comparison -->
+      <section id="compare" class="section section-soft">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="cmp_eyebrow">COMPARISON</div>
+            <h2 data-i18n="cmp_h2">客观对比：FineDesk 解决了什么痛点？</h2>
+            <p data-i18n="cmp_sub">兼顾开源串流的画质上限与商业远控的开箱体验。</p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="cmp">
+              <thead>
+                <tr>
+                  <th>对比维度</th>
+                  <th class="hl">FineDesk（GPL-3.0）</th>
+                  <th>常见商业远控免费版</th>
+                  <th>手动拼装 Sunshine + Moonlight</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>清晰度 &amp; 帧率</strong></td>
+                  <td class="hl"><span class="tag-ok">✓ HEVC 4:4:4 原生 + 120Hz 满帧</span></td>
+                  <td class="tag-warn">常见 4:2:0 压缩、30/60Hz 限帧，真彩需付费</td>
+                  <td>支持，但易踩 Error 1610 与缩放发虚坑</td>
+                </tr>
+                <tr>
+                  <td><strong>使用费用</strong></td>
+                  <td class="hl"><span class="tag-ok">✓ ¥0 永久免费，无订阅</span></td>
+                  <td class="tag-warn">高画质/高刷/多设备多需年费会员</td>
+                  <td>免费</td>
+                </tr>
+                <tr>
+                  <td><strong>配对与跨网门槛</strong></td>
+                  <td class="hl"><span class="tag-ok">✓ 8 位连接码自动入网 + 双向互信</span></td>
+                  <td>登录中心账号 + 输设备码</td>
+                  <td class="tag-warn">需手动装三套软件、翻网页配对、调代理排除</td>
+                </tr>
+                <tr>
+                  <td><strong>文件管理 / 剪贴板 / 麦克风</strong></td>
+                  <td class="hl"><span class="tag-ok">✓ 双栏不限速 + 双向剪贴板 + 自动开麦</span></td>
+                  <td class="tag-warn">大文件限速或需会员，隐私需信任厂商</td>
+                  <td class="tag-warn">原生均不自带，需额外折腾第三方工具</td>
+                </tr>
+                <tr>
+                  <td><strong>隐私与数据路径</strong></td>
+                  <td class="hl"><span class="tag-ok">✓ 零遥测 · 纯 P2P 直连 · 代码开源</span></td>
+                  <td class="tag-warn">闭源、强绑账号、常走商业中转集群</td>
+                  <td>P2P 直连、开源</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Download Hub -->
+      <section id="download" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="dl_eyebrow">DOWNLOAD v0.1.0</div>
+            <h2 data-i18n="dl_h2">选择适合你的 Windows 安装包</h2>
+            <p data-i18n="dl_sub">支持 Windows 10 / 11 64 位，永久免费，开源可审计。</p>
+          </div>
+
+          <div class="dl-grid">
+            <article class="dl-card featured">
+              <div>
+                <span class="dl-badge" data-i18n="dl1_badge">推荐 · 通用标准版</span>
+                <h3 data-i18n="dl1_t">标准安装向导 (.exe)</h3>
+                <div class="dl-file">FineDesk_0.1.0_x64-setup.exe · 3.19 MiB</div>
+                <p data-i18n="dl1_d">
+                  标准 Windows NSIS 安装程序，自动创建桌面与开始菜单快捷方式、支持干净卸载。首次配置主机/客户端时在线校验安装上游官方组件。
+                </p>
+              </div>
+              <a
+                class="btn btn-primary"
+                href="https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk_0.1.0_x64-setup.exe"
+                data-i18n="dl1_btn"
+              >
+                下载标准安装包
+              </a>
+            </article>
+
+            <article class="dl-card">
+              <div>
+                <span class="dl-badge emerald" data-i18n="dl2_badge">国内推荐 · 免代理</span>
+                <h3 data-i18n="dl2_t">离线全量整合包 (.zip)</h3>
+                <div class="dl-file">FineDesk-v0.1.0-Windows-x64-Offline.zip · 100.75 MiB</div>
+                <p data-i18n="dl2_d">
+                  已内置通过 SHA256 校验的官方 Sunshine、Moonlight Portable 与 Tailscale
+                  安装包，解压到固定目录（如 D:\FineDesk）即可 1 秒离线部署。
+                </p>
+              </div>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-v0.1.0-Windows-x64-Offline.zip"
+                data-i18n="dl2_btn"
+              >
+                下载离线整合包
+              </a>
+            </article>
+
+            <article class="dl-card">
+              <div>
+                <span class="dl-badge neutral" data-i18n="dl3_badge">极客绿软</span>
+                <h3 data-i18n="dl3_t">轻量便携版 (.zip)</h3>
+                <div class="dl-file">FineDesk-v0.1.0-Windows-x64-Portable.zip · 4.38 MiB</div>
+                <p data-i18n="dl3_d">
+                  轻量单体绿色压缩包，适合已有网络环境或覆盖升级；配置保存在 %APPDATA%\FineDesk\，升级不丢设备。
+                </p>
+              </div>
+              <a
+                class="btn btn-ghost"
+                href="https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-v0.1.0-Windows-x64-Portable.zip"
+                data-i18n="dl3_btn"
+              >
+                下载轻量便携版
+              </a>
+            </article>
+          </div>
+
+          <div class="smartscreen-box">
+            <strong data-i18n="smart_title">关于 Windows SmartScreen 蓝色拦截提示：</strong>
+            <span data-i18n="smart_body">
+              FineDesk v0.1.0 为个人/社区免费开源首发，尚未购买商业 EV 代码签名证书。首次双击时若
+              Windows 弹出「已保护你的电脑」，点击「更多信息」→「仍要运行」即可。你可以核对下方
+              SHA256SUMS.txt 或直接从 GitHub 源码自行编译。
+            </span>
+          </div>
+
+          <div class="checksum-bar">
+            <span>完整性校验与历史发行版（支持核对每一个二进制 SHA256 摘要）：</span>
+            <div class="footer-links">
+              <a
+                href="https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/SHA256SUMS.txt"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                SHA256SUMS.txt
+              </a>
+              <a
+                href="https://github.com/FineDesk/FineDesk/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                GitHub Releases →
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Security -->
+      <section id="security" class="section section-soft">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="sec_eyebrow">PRIVACY &amp; SECURITY</div>
+            <h2 data-i18n="sec_h2">默认零知识、默认零遥测、默认最小暴露</h2>
+            <p data-i18n="sec_sub">
+              你的画面、文件与密码只属于你自己的设备，不经过任何中心业务服务器。
+            </p>
+          </div>
+
+          <div class="sec-grid">
+            <article class="sec-card">
+              <h3 data-i18n="sec1_t">端到端零知识盲信箱（relay.finedesk.cc）</h3>
+              <p data-i18n="sec1_d">
+                8 位码在本地经 Argon2id 派生密钥并通过 AES-256-GCM 加密后才上传；中继仅存密文，默认
+                5 分钟过期且阅后即焚，支持一行命令自建替换。
+              </p>
+            </article>
+            <article class="sec-card">
+              <h3 data-i18n="sec2_t">全链路直连 · 零视频中转</h3>
+              <p data-i18n="sec2_d">
+                远控画面、声音、麦克风、剪贴板与文件传输全部走局域网或你自己的 Tailscale
+                WireGuard 加密隧道直连，无第三方查看画面。
+              </p>
+            </article>
+            <article class="sec-card">
+              <h3 data-i18n="sec3_t">Windows DPAPI 本地硬件级加密</h3>
+              <p data-i18n="sec3_d">
+                本地保存的对端密码与凭据经 Windows DPAPI 绑定系统账户加密落盘；一键导出的诊断 ZIP
+                自动抹除证书、私钥与 tskey-*。
+              </p>
+            </article>
+            <article class="sec-card">
+              <h3 data-i18n="sec4_t">严格来源网络隔离 &amp; SHA256 锁定</h3>
+              <p data-i18n="sec4_d">
+                配对与文件端口仅放行 Tailscale CGNAT（100.64.0.0/10）及可选局域网，拒绝公网与
+                Fake-IP；所有上游组件安装前强制校验锁定 SHA256。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- FAQ -->
+      <section id="faq" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div class="section-eyebrow" data-i18n="faq_eyebrow">FAQ</div>
+            <h2 data-i18n="faq_h2">常见问题</h2>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>跨外网远程连接需要我自己买云服务器吗？</summary>
+              <p>
+                不需要。FineDesk 默认采用 BYON（自带私网）模式集成免费个人版 Tailscale（支持多达 100
+                台个人设备，WireGuard 端到端加密并自动 P2P 打洞），日常直连延迟可达 5–15ms，全程 0
+                元。同一局域网内甚至无需注册 Tailscale 即可直连。
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>为什么国内推荐下载「离线全量整合包」？</summary>
+              <p>
+                标准安装版体积很小，会在首次部署时自动从 GitHub 官方 Releases 下载 Sunshine 和
+                Moonlight 并校验 SHA256。如果本机没有配置代理、访问 GitHub 较慢，直接下载「离线全量整合包」解压到固定目录（如
+                D:\FineDesk）即可 1 秒离线完成全部组件安装。
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>远控时办公室电脑外放会出声吗？重启后还能连上吗？</summary>
+              <p>
+                不会打扰同事：在高级诊断开启「宿主机远控自动静音」后，远控连接时会自动把声音切至数字虚拟输出，断开即刻恢复原扬声器。同时
+                FineDesk 默认启用托盘常驻、开机静默自启与 Tailscale 无人值守服务自愈，电脑重启也能自动恢复在线。
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>如何保护隐私，可以完全不经过官方的 relay.finedesk.cc 吗？</summary>
+              <p>
+                完全可以。即使使用默认中继，8 位码信封也已在本地完成 Argon2id + AES-256-GCM
+                加密且阅后即焚；你也可以直接在客户端「高级诊断」里填写自己部署的 Cloudflare Worker
+                或 Docker 私有盲信箱地址，或者在无中继模式下直接使用离线码/局域网 IP 配对。
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary>为什么不要在压缩包预览窗口里直接双击运行便携版？</summary>
+              <p>
+                在 WinRAR / 7-Zip / 资源管理器压缩包预览中直接双击，系统会把程序解压到临时目录（%TEMP%），重启后该目录可能被清理，导致开机自启失效。FineDesk
+                已内置临时目录检测提醒，请务必先解压到固定文件夹（如 D:\FineDesk）或直接使用标准 `.exe` 安装包。
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <div>
+          <div class="brand" style="margin-bottom: 8px">
+            <span class="brand-mark" style="width: 28px; height: 28px; font-size: 15px">F</span>
+            <span>FineDesk</span>
+          </div>
+          <div>
+            Copyright © 2026 FineDesk Contributors · Licensed under
+            <a
+              href="https://github.com/FineDesk/FineDesk/blob/master/LICENSE"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="text-decoration: underline"
+              >GPL-3.0-only</a
+            >.
+          </div>
+          <div style="margin-top: 4px">
+            Built upon
+            <a href="https://github.com/SunshineStream/Sunshine" target="_blank" rel="noopener noreferrer">Sunshine</a> (GPL-3.0),
+            <a href="https://github.com/moonlight-stream/moonlight-qt" target="_blank" rel="noopener noreferrer">Moonlight</a> (GPL-3.0), and
+            <a href="https://github.com/tailscale/tailscale" target="_blank" rel="noopener noreferrer">Tailscale</a> (BSD-3-Clause).
+          </div>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/FineDesk/FineDesk" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/FineDesk/FineDesk/blob/master/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私声明</a>
+          <a href="https://github.com/FineDesk/FineDesk/blob/master/SECURITY.md" target="_blank" rel="noopener noreferrer">安全策略</a>
+          <a href="https://github.com/FineDesk/FineDesk/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新日志</a>
+          <a href="https://github.com/FineDesk/FineDesk/blob/master/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">第三方许可</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

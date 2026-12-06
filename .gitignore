@@ -35,4 +35,5 @@ installers/
 wrangler.local.toml
 HANDOFF.md
 release-artifacts/
+website/assets/*.mp4
 server/finedesk-relay/cloudflare-worker/package-lock.json
