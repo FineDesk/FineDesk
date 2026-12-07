@@ -14,6 +14,14 @@
 
 ---
 
+## 官方宣传片（v4.0 · 实机特性展示）
+
+https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
+
+> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc](https://finedesk.cc)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Promo-v4.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.0-zh.mp4)。
+
+---
+
 ## 为什么做 FineDesk？
 
 商业远程桌面免费版常受限于画质压缩发糊、帧率限制、强制弹窗与按年订阅收费；而开源串流天花板组合 `Sunshine + Moonlight + Tailscale` 虽然能跑到 **HEVC 4:4:4 原生像素对齐 + 120Hz 高刷 + WireGuard P2P 直连**，却让普通用户频繁踩坑：

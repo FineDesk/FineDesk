@@ -14,6 +14,14 @@
 
 ---
 
+## Official Showcase Video (v4.0)
+
+https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
+
+> Watch the 1080p 60fps stream at [finedesk.cc](https://finedesk.cc) or download the 60fps master file from Releases: [FineDesk-Promo-v4.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.0-zh.mp4) *(Chinese narration with UI showcase)*.
+
+---
+
 ## Overview
 
 **FineDesk** orchestrates the proven open-source streaming stack (`Sunshine + Moonlight + Tailscale`) into a commercial-grade, zero-subscription Windows remote desktop experience built with **Tauri v2, Rust, and React**.
