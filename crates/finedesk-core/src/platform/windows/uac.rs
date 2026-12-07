@@ -30,7 +30,7 @@ use crate::engines::sunshine::{
     set_sunshine_conf_key_only,
 };
 use crate::platform::windows::firewall::{
-    FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME,
+    FINEDESK_MOONLIGHT_RULE_NAME, FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -77,6 +77,9 @@ pub struct ElevatedApplyPlan {
     pub enable_pairing_bridge_fw_100_64: bool,
     #[serde(default)]
     pub allow_lan_in_pairing_bridge_fw: bool,
+    /// Optional path to `Moonlight.exe` to pre-authorize in Windows Firewall (zero extra UAC).
+    #[serde(default)]
+    pub allow_moonlight_firewall_exe_path: Option<String>,
     #[serde(default)]
     pub restore_sunshine_conf_from_latest_bak: bool,
     #[serde(default)]
@@ -1054,6 +1057,55 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         }
     }
 
+    // 7b. Piggyback Windows Firewall allow rule for FineDesk's embedded Moonlight.exe (zero extra UAC)
+    //     so users never get interrupted by a Windows Security Defender Firewall prompt on first run.
+    if all_ok && !plan.remove_finedesk_firewall_rules {
+        let candidate_ml_exe: Option<PathBuf> = plan
+            .allow_moonlight_firewall_exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let fallback = crate::engines::installer::default_moonlight_runtime_dir()
+                    .join("Moonlight.exe");
+                fallback.is_file().then_some(fallback)
+            });
+
+        if let Some(ml_exe) = candidate_ml_exe {
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={FINEDESK_MOONLIGHT_RULE_NAME}"),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+
+            let program_arg = format!("program={}", ml_exe.to_string_lossy());
+            let fw = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &format!("name={FINEDESK_MOONLIGHT_RULE_NAME}"),
+                    "dir=in",
+                    "action=allow",
+                    &program_arg,
+                    "profile=private,public",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if fw.is_ok_and(|s| s.success()) {
+                logs.push("已预置超清画面引擎（Moonlight.exe）防火墙放行规则，免除系统安全弹窗".into());
+            }
+        }
+    }
+
     // 8. Zero-residue cleanup / rollback: restore latest sunshine.conf.bak.*
     if all_ok && plan.restore_sunshine_conf_from_latest_bak {
         match find_latest_sunshine_conf_backup(&resolved_conf) {
@@ -1087,7 +1139,11 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
 
     // 9. Remove all FineDesk-created Windows Firewall rules (zero residue)
     if all_ok && plan.remove_finedesk_firewall_rules {
-        for rule_name in [FINEDESK_PAIRING_BRIDGE_RULE_NAME, FINEDESK_RDP_RULE_NAME] {
+        for rule_name in [
+            FINEDESK_PAIRING_BRIDGE_RULE_NAME,
+            FINEDESK_RDP_RULE_NAME,
+            FINEDESK_MOONLIGHT_RULE_NAME,
+        ] {
             let _ = Command::new("netsh")
                 .args([
                     "advfirewall",
@@ -1099,7 +1155,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
-        logs.push("已彻底清理 FineDesk 创建的全部内网防火墙规则（47995 与 3389）".into());
+        logs.push("已彻底清理 FineDesk 创建的全部防火墙规则（47995、3389 与画面引擎）".into());
     }
 
     // 10. Optional stop SunshineService when user disables host mode
@@ -1583,8 +1639,10 @@ mod tests {
         assert!(parsed.finedesk_service_action.is_none());
         assert!(!parsed.disable_fast_startup_hiberboot);
         assert!(parsed.elevated_update_install.is_none());
+        assert!(parsed.allow_moonlight_firewall_exe_path.is_none());
 
         let with_r1 = ElevatedApplyPlan {
+            allow_moonlight_firewall_exe_path: Some(r"D:\FineDeskApp\finedesk-runtime\moonlight\Moonlight.exe".into()),
             finedesk_service_action: Some(ServiceInstallAction::InstallAndStart),
             disable_fast_startup_hiberboot: true,
             elevated_update_install: Some(ElevatedUpdateInstall {

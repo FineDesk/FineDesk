@@ -222,8 +222,8 @@ export function UnifiedAddComputerModal({
         return;
       }
 
-      // Permanent exclusive share code -> auto-join WAN (if needed) + add card + save DPAPI password + silent pair
-      setBusyStage("已识别为「长期专属设备」，正在自动入网、添加并完成免密配对...");
+      // Permanent exclusive share code -> auto-join WAN (if needed) + add card + save DPAPI password + silent pair + auto-enable local host mutual trust
+      setBusyStage("已识别为「长期专属设备」，正在自动配对并开启本机双向互信...");
       const res = await importAndPairShareCode(claimed.payload, null);
       await onShareImported(res.message);
       onClose();

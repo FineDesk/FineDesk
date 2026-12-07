@@ -197,24 +197,26 @@ const QUALITY_PRESETS: Record<
     bitrateKbps: 15000,
     yuv444: false,
     maxFps: 60,
-    desc: "15M · 4:2:0 · 60Hz（弱网/热点省流）",
-    tooltip: "流畅档：15 Mbps · 4:2:0 · 限 60Hz（带宽直降 75%，手机热点与弱网专用）",
+    desc: "15-18M · 4:2:0 · 60Hz（弱网/热点省流）",
+    tooltip: "流畅档：15-18 Mbps · 4:2:0 · 限 60Hz（带宽直降 75%，手机热点与弱网专用）",
   },
   office: {
     label: "超清",
     bitrateKbps: 35000,
     yuv444: true,
     maxFps: null,
-    desc: "35M · 4:4:4 · 文字锐利 1:1（推荐）",
-    tooltip: "超清档：35 Mbps · HEVC 4:4:4 · 原生高刷（兼顾跨网文字无损与动态视频不顶穿宽带上行）",
+    desc: "智能动态码率 · 4:4:4 · 文字锐利 1:1（推荐）",
+    tooltip:
+      "超清智能档：跨网按分辨率限幅（1080P 25M / 2K 35M / 4K 40M）不卡顿；局域网直连自动升至极致（60M/90M/120M）",
   },
   ultra: {
     label: "极致",
     bitrateKbps: 90000,
     yuv444: true,
     maxFps: null,
-    desc: "90M · 4:4:4 · 影音设计高刷",
-    tooltip: "极致档：90 Mbps · HEVC 4:4:4 · 原生高刷（适合局域网视频剪辑/设计/游戏）",
+    desc: "局域网 60/90/120M · 跨网 45/60/80M · 4:4:4",
+    tooltip:
+      "极致档：按分辨率与网络动态拉满（局域网 1080P 60M / 2K 90M / 4K 120M；跨网 45M / 60M / 80M）",
   },
 };
 
@@ -222,6 +224,86 @@ function presetFromCard(card: DeviceCard): QualityPreset {
   if (!card.yuv444 || card.bitrate_kbps <= 25000) return "smooth";
   if (card.bitrate_kbps >= 75000) return "ultra";
   return "office";
+}
+
+function isPrivateLanIpv4(ip: string): boolean {
+  const parts = ip.trim().split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  return (
+    parts[0] === 10 ||
+    parts[0] === 127 ||
+    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 192 && parts[1] === 168)
+  );
+}
+
+function classifyResolutionBucket(width: number, height: number): {
+  bucket: "1080p" | "2k" | "4k";
+  label: "1080P" | "2K" | "4K";
+} {
+  const pixels = width * height;
+  if (pixels <= 2_500_000) return { bucket: "1080p", label: "1080P" };
+  if (pixels <= 5_000_000) return { bucket: "2k", label: "2K" };
+  return { bucket: "4k", label: "4K" };
+}
+
+function computeAdaptiveQualityDisplay(
+  preset: QualityPreset,
+  isLanHighSpeed: boolean,
+  localWidth: number,
+  localHeight: number,
+): {
+  effectivePreset: QualityPreset;
+  bitrateMbps: number;
+  desc: string;
+  autoLanUpgraded: boolean;
+} {
+  const { bucket, label: resLabel } = classifyResolutionBucket(localWidth, localHeight);
+  if (isLanHighSpeed) {
+    if (preset === "smooth") {
+      return {
+        effectivePreset: "smooth",
+        bitrateMbps: 18,
+        desc: `${resLabel} · 局域网流畅 18M · 60Hz`,
+        autoLanUpgraded: false,
+      };
+    }
+    const mbps = bucket === "1080p" ? 60 : bucket === "2k" ? 90 : 120;
+    return {
+      effectivePreset: "ultra",
+      bitrateMbps: mbps,
+      desc: `${resLabel} · 局域网极致 ${mbps}M · 4:4:4`,
+      autoLanUpgraded: preset === "office",
+    };
+  }
+
+  if (preset === "smooth") {
+    const mbps = bucket === "1080p" ? 15 : 18;
+    return {
+      effectivePreset: "smooth",
+      bitrateMbps: mbps,
+      desc: `${resLabel} · 跨网流畅 ${mbps}M · 60Hz`,
+      autoLanUpgraded: false,
+    };
+  }
+  if (preset === "ultra") {
+    const mbps = bucket === "1080p" ? 45 : bucket === "2k" ? 60 : 80;
+    return {
+      effectivePreset: "ultra",
+      bitrateMbps: mbps,
+      desc: `${resLabel} · 跨网极致 ${mbps}M · 4:4:4`,
+      autoLanUpgraded: false,
+    };
+  }
+  const mbps = bucket === "1080p" ? 25 : bucket === "2k" ? 35 : 40;
+  return {
+    effectivePreset: "office",
+    bitrateMbps: mbps,
+    desc: `${resLabel} · 跨网超清 ${mbps}M · 4:4:4`,
+    autoLanUpgraded: false,
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -646,11 +728,19 @@ export default function App() {
       if (!active) {
         setStreamingState({ streaming: false, host_name: null, host_ip: null });
       }
-      // Auto-probe manually added LAN/custom cards so online LAN hosts turn green automatically
+      // Auto-probe saved cards and online Tailscale peers so LAN / <=3ms same-LAN peers turn green
+      // and automatically display LAN Ultra dynamic bitrate.
+      const probeIps = new Set<string>();
       for (const card of stored) {
-        void pingDeviceLatency(card.tailscale_ip)
+        if (card.tailscale_ip) probeIps.add(card.tailscale_ip);
+      }
+      for (const peer of preflightRes.profile.tailscale.peers) {
+        if (peer.online && peer.ipv4) probeIps.add(peer.ipv4);
+      }
+      for (const ip of probeIps) {
+        void pingDeviceLatency(ip)
           .then((res) => {
-            setPingMap((prev) => ({ ...prev, [card.tailscale_ip]: res }));
+            setPingMap((prev) => ({ ...prev, [ip]: res }));
           })
           .catch(() => {});
       }
@@ -1042,6 +1132,18 @@ export default function App() {
       yuv444: spec.yuv444,
       target_fps: spec.maxFps ?? nativeHz,
     });
+    const ping = pingMap[item.card.tailscale_ip];
+    const connKind = ping?.reachable ? ping.connection_kind : item.connectionKind;
+    const isLan =
+      isPrivateLanIpv4(item.card.tailscale_ip) ||
+      connKind === "lan_direct" ||
+      (connKind === "direct_p2p" &&
+        ping?.reachable === true &&
+        ping.latency_ms !== null &&
+        ping.latency_ms <= 3);
+    if (isLan && preset === "office") {
+      showToast("当前为局域网极速直连，已自动匹配极致画质；切换跨外网时将自动回落超清防卡顿");
+    }
   };
 
   const handleToggleWindowed = async (item: MergedDevice, preferWindowed: boolean) => {
@@ -2413,6 +2515,22 @@ export default function App() {
                   const ping = pingMap[item.card.tailscale_ip];
                   const isOnline = ping ? ping.reachable : item.online === true;
                   const connKind = ping?.reachable ? ping.connection_kind : item.connectionKind;
+                  const isLanHighSpeed =
+                    isPrivateLanIpv4(item.card.tailscale_ip) ||
+                    connKind === "lan_direct" ||
+                    (connKind === "direct_p2p" &&
+                      ping?.reachable === true &&
+                      ping.latency_ms !== null &&
+                      ping.latency_ms <= 3);
+                  const localPrimaryDisp =
+                    report?.profile.displays.find((d) => d.is_primary) ??
+                    report?.profile.displays[0];
+                  const adaptiveQuality = computeAdaptiveQualityDisplay(
+                    preset,
+                    isLanHighSpeed,
+                    localPrimaryDisp?.current_width || 1920,
+                    localPrimaryDisp?.current_height || 1080,
+                  );
                   const isConnecting = connectingIp === item.card.tailscale_ip;
                   const isStreamingThis =
                     streamingState.streaming &&
@@ -2508,8 +2626,8 @@ export default function App() {
                             {isSelf
                               ? "已防呆锁定，避免自己连接自己造成画面套娃"
                               : isWindowed
-                                ? `窗口模式 · ${QUALITY_PRESETS[preset].desc}`
-                                : QUALITY_PRESETS[preset].desc}
+                                ? `窗口模式 · ${adaptiveQuality.desc}`
+                                : adaptiveQuality.desc}
                           </div>
                         </div>
                       </div>
@@ -2519,10 +2637,14 @@ export default function App() {
                           {(["smooth", "office", "ultra"] as QualityPreset[]).map((key) => (
                             <button
                               key={key}
-                              title={QUALITY_PRESETS[key].tooltip}
+                              title={
+                                adaptiveQuality.autoLanUpgraded && key === "ultra"
+                                  ? "局域网极速直连已自动匹配极致画质（切到跨外网时将自动回落超清防卡顿）"
+                                  : QUALITY_PRESETS[key].tooltip
+                              }
                               onClick={() => handleChangePreset(item, key)}
                               className={`rounded-lg px-2 py-1 font-medium transition ${
-                                preset === key
+                                adaptiveQuality.effectivePreset === key
                                   ? "bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white"
                                   : "text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
                               }`}

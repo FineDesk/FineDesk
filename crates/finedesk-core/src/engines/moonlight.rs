@@ -18,6 +18,9 @@ pub fn portable_ini_path(moonlight_dir: &Path) -> PathBuf {
 }
 
 /// Render verified `[General]` settings block for Moonlight Portable v6.2.0.
+/// Disables mDNS (`mdns=false`) and network-blocking probes (`detectnetblocking=false`)
+/// because FineDesk always connects by explicit IP and does not need Moonlight to bind
+/// multicast UDP 5353 (which triggers Windows Firewall popups on first run).
 pub fn render_moonlight_ini(cfg: &StreamLaunchConfig) -> String {
     let lines = [
         "[General]".to_string(),
@@ -27,6 +30,8 @@ pub fn render_moonlight_ini(cfg: &StreamLaunchConfig) -> String {
         format!("bitrate={}", cfg.bitrate_kbps),
         "unlockbitrate=true".to_string(),
         "autoadjustbitrate=false".to_string(),
+        "mdns=false".to_string(),
+        "detectnetblocking=false".to_string(),
         format!("videocfg={}", cfg.video_codec.moonlight_ini_code()),
         format!("yuv444={}", cfg.yuv444),
         format!("videodec={}", if cfg.force_hardware_decode { 1 } else { 0 }),
@@ -44,6 +49,28 @@ pub fn render_moonlight_ini(cfg: &StreamLaunchConfig) -> String {
         "defaultver=2".to_string(),
     ];
     format!("{}\n", lines.join("\n"))
+}
+
+/// Ensure `portable.dat` and minimal headless-safe `[General]` keys (`mdns=false`,
+/// `detectnetblocking=false`) exist BEFORE the very first `Moonlight.exe pair` runs,
+/// preserving any existing client identity (`certificate=`, `key=`, `uniqueid=`) and `[hosts]`.
+pub fn ensure_portable_base_config(moonlight_dir: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(moonlight_dir)?;
+    let portable_marker = moonlight_dir.join("portable.dat");
+    if !portable_marker.exists() {
+        fs::write(&portable_marker, b"")?;
+    }
+
+    let ini_path = portable_ini_path(moonlight_dir);
+    if let Some(parent) = ini_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existing = fs::read_to_string(&ini_path).unwrap_or_default();
+    let minimal_general = "[General]\nmdns=false\ndetectnetblocking=false\nlanguage=3\ndefaultver=2\n";
+    let merged = merge_general_section(&existing, minimal_general);
+    fs::write(&ini_path, merged)?;
+    Ok(ini_path)
 }
 
 /// Ensure `portable.dat` and `Moonlight.ini` exist in the Moonlight Portable directory.
@@ -556,5 +583,33 @@ size=0
         // Removing a non-existent host returns false cleanly
         let (_, removed_again) = strip_host_from_ini_content(&updated, "192.168.1.88");
         assert!(!removed_again);
+    }
+
+    #[test]
+    fn ensure_portable_base_config_disables_mdns_while_preserving_existing_certs_and_hosts() {
+        let tmp = std::env::temp_dir().join(format!("finedesk_ml_base_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // First call on fresh dir creates portable.dat + Moonlight.ini with mdns=false
+        let ini_path = ensure_portable_base_config(&tmp).expect("create base config");
+        assert!(tmp.join("portable.dat").is_file());
+        let first = fs::read_to_string(&ini_path).unwrap();
+        assert!(first.contains("mdns=false"));
+        assert!(first.contains("detectnetblocking=false"));
+
+        // Second call preserves client cert/key and paired hosts
+        let with_cert = format!(
+            "[General]\ncertificate=@ByteArray(CERT_DATA)\nkey=@ByteArray(KEY_DATA)\nmdns=true\n\n[hosts]\n1\\manualaddress=192.168.10.50\n1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----X)\nsize=1\n"
+        );
+        fs::write(&ini_path, with_cert).unwrap();
+        ensure_portable_base_config(&tmp).expect("update base config");
+        let second = fs::read_to_string(&ini_path).unwrap();
+        assert!(second.contains("mdns=false"));
+        assert!(!second.contains("mdns=true"));
+        assert!(second.contains("certificate=@ByteArray(CERT_DATA)"));
+        assert!(second.contains("key=@ByteArray(KEY_DATA)"));
+        assert!(second.contains("1\\manualaddress=192.168.10.50"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

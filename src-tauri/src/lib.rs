@@ -493,10 +493,13 @@ pub fn run() {
                         })
                         .await;
                         if matches!(res, Ok(Ok(_))) {
+                            let _ = finedesk_core::engines::moonlight::ensure_portable_base_config(&dir);
                             let updated = inspect_moonlight_runtime(&dir);
                             let _ = h_extract.emit("runtime://ready", updated);
                         }
                     }
+                } else {
+                    let _ = finedesk_core::engines::moonlight::ensure_portable_base_config(&dir);
                 }
             });
 

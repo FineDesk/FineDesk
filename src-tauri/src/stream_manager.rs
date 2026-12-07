@@ -14,10 +14,12 @@ use finedesk_core::engines::installer::{
     inspect_moonlight_runtime, load_moonlight_component,
 };
 use finedesk_core::engines::moonlight::{
-    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_config,
-    is_host_paired_in_ini, remove_host_from_moonlight_ini,
+    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_base_config,
+    ensure_portable_config, is_host_paired_in_ini, remove_host_from_moonlight_ini,
 };
-use finedesk_core::engines::negotiator::negotiate_stream_config;
+use finedesk_core::engines::negotiator::{
+    NetworkTransportClass, classify_network_transport, negotiate_stream_config_with_network,
+};
 use finedesk_core::engines::pairing_bridge::{
     MutualTrustPayload, PairRequestPayload, clipboard_text_sha256, decode_temp_invite_code,
     is_rfc1918_lan_v4, poll_remote_pair_status, probe_remote_audio_status, probe_remote_bridge,
@@ -86,6 +88,7 @@ pub async fn ensure_moonlight_silently(app: &AppHandle) -> Result<PathBuf, Strin
     let runtime_dir = default_moonlight_runtime_dir();
     let status = inspect_moonlight_runtime(&runtime_dir);
     if status.ready {
+        let _ = ensure_portable_base_config(&runtime_dir);
         return Ok(runtime_dir);
     }
 
@@ -103,6 +106,7 @@ pub async fn ensure_moonlight_silently(app: &AppHandle) -> Result<PathBuf, Strin
         .map_err(|e| format!("初始化引擎任务异常: {e}"))?;
 
         if extracted.is_ok() {
+            let _ = ensure_portable_base_config(&runtime_dir);
             return Ok(runtime_dir);
         }
     }
@@ -121,6 +125,7 @@ pub async fn ensure_moonlight_silently(app: &AppHandle) -> Result<PathBuf, Strin
     })
     .await?;
 
+    let _ = ensure_portable_base_config(&runtime_dir);
     let _ = app.emit(
         "runtime://moonlight-progress",
         DownloadProgressEvent {
@@ -443,6 +448,9 @@ pub async fn smart_connect_flow(
     verify_host_reachable_before_launch(&host_ip, true).await?;
 
     // Start pairing process with a fresh 4-digit PIN (hidden window so no external UI flashes)
+    // Pre-write portable.dat + mdns=false BEFORE spawning Moonlight.exe pair so QMdnsEngine
+    // never opens multicast UDP 5353 and avoids triggering Windows Firewall popups.
+    let _ = ensure_portable_base_config(&runtime_dir);
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &host_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -653,7 +661,49 @@ pub async fn start_managed_stream_with_options(
         }
     });
 
-    let cfg = negotiate_stream_config(&card, &local_gpus, native_res, client_hz);
+    // Probe transport class BEFORE negotiating bitrate so same-LAN direct links (RFC1918 or
+    // <=3ms Tailscale P2P) automatically unlock full Ultra resolution bitrate while WAN links
+    // stay safely capped to protect broadband upload bandwidth.
+    let (network_class, probed_conn_kind, probed_latency_ms) = if classify_network_transport(
+        &card.tailscale_ip,
+        None,
+        None,
+    ) == NetworkTransportClass::LanHighSpeed
+    {
+        (NetworkTransportClass::LanHighSpeed, "lan_direct".to_string(), None)
+    } else {
+        let ping_ip = card.tailscale_ip.trim().to_string();
+        let ping_res = tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::task::spawn_blocking(move || ping_tailscale_peer(&ping_ip)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        if let Some(p) = ping_res.filter(|r| r.reachable) {
+            let class = classify_network_transport(
+                &card.tailscale_ip,
+                Some(&p.connection_kind),
+                p.latency_ms,
+            );
+            (class, p.connection_kind, p.latency_ms)
+        } else {
+            (
+                NetworkTransportClass::WanCrossNetwork,
+                "direct_p2p".to_string(),
+                None,
+            )
+        }
+    };
+
+    let cfg = negotiate_stream_config_with_network(
+        &card,
+        &local_gpus,
+        native_res,
+        client_hz,
+        network_class,
+    );
     ensure_portable_config(&runtime_dir, &cfg)
         .map_err(|e| format!("写入超清画面引擎配置失败: {e}"))?;
 
@@ -693,27 +743,14 @@ pub async fn start_managed_stream_with_options(
         finedesk_core::model::WindowMode::BorderlessFullscreen
     ) && cfg.game_opts;
 
-    let initial_conn_kind = cfg
-        .host
-        .trim()
-        .parse::<std::net::Ipv4Addr>()
-        .ok()
-        .filter(|ip| {
-            let o = ip.octets();
-            ip.is_loopback()
-                || o[0] == 10
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 168)
-        })
-        .map(|_| "lan_direct")
-        .unwrap_or("direct_p2p");
+    let initial_conn_kind = probed_conn_kind;
 
     let is_windowed = matches!(cfg.window_mode, finedesk_core::model::WindowMode::Windowed);
     let session = ActiveOverlaySession {
         host_name: card.name.clone(),
         host_ip: cfg.host.clone(),
-        connection_kind: initial_conn_kind.into(),
-        latency_ms: None,
+        connection_kind: initial_conn_kind,
+        latency_ms: probed_latency_ms,
         resolution_label: format!("{}x{}", cfg.width, cfg.height),
         fps: cfg.fps,
         bitrate_mbps: cfg.bitrate_kbps / 1000,
@@ -1307,6 +1344,7 @@ pub async fn connect_via_temp_invite_flow(
 
     // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
     verify_host_reachable_before_launch(&best_ip, true).await?;
+    let _ = ensure_portable_base_config(&runtime_dir);
     let _ = remove_host_from_moonlight_ini(&runtime_dir, &best_ip);
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
@@ -1410,6 +1448,7 @@ pub fn start_pairing_session(host: &str) -> Result<PairLaunchInfo, String> {
         return Err("MOONLIGHT_NOT_READY".to_string());
     }
 
+    let _ = ensure_portable_base_config(&runtime_dir);
     let _ = remove_host_from_moonlight_ini(&runtime_dir, host.trim());
     let pin = generate_four_digit_pin();
     let spec = build_pair_launch_spec(&runtime_dir, host, Some(&pin));
@@ -1432,6 +1471,8 @@ pub struct ImportShareCodeResult {
     pub wan_ip: Option<String>,
     pub paired: bool,
     pub password_saved: bool,
+    pub local_host_enabled: bool,
+    pub local_host_note: Option<String>,
     pub message: String,
 }
 
@@ -1466,6 +1507,7 @@ pub async fn silent_pair_with_password(
     }
 
     verify_host_reachable_before_launch(&clean_ip, true).await?;
+    let _ = ensure_portable_base_config(&runtime_dir);
 
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &clean_ip, Some(&pin));
@@ -1731,7 +1773,7 @@ pub async fn import_and_pair_share_code_flow(
         );
     }
 
-    // Step 4: Silently complete pairing & establish mutual trust so BOTH PCs can chat/transfer/connect with zero prompts!
+    // Step 4: Silently complete pairing with the remote host first
     let mut paired = false;
     let mut mutual_trusted = false;
     let mut pair_note: Option<String> = None;
@@ -1740,10 +1782,9 @@ pub async fn import_and_pair_share_code_flow(
             emit_import_progress(
                 app,
                 "pair",
-                "已连接主机，正在自动完成加密配对并建立双向信任...",
-                88,
+                "已连接主机，正在自动完成加密配对...",
+                82,
             );
-            mutual_trusted = announce_mutual_trust_to_host(app, best, pwd).await;
             match silent_pair_with_password(app, best, pwd, true).await {
                 Ok(()) => paired = true,
                 Err(e) => {
@@ -1758,12 +1799,92 @@ pub async fn import_and_pair_share_code_flow(
         }
     }
 
+    // Step 4b (PERMANENT SHARE CODES ONLY — NEVER called for temporary invites!):
+    // Automatically enable local "allow remote control" + Sunshine binding on this PC so BOTH of the
+    // user's own PCs can immediately remote-control each other with zero extra setup.
+    let mut local_host_enabled = false;
+    let mut local_host_note: Option<String> = None;
+    if paired {
+        let already_ready = crate::commands::host::get_host_setup_overview(app.clone())
+            .await
+            .ok()
+            .is_some_and(|ov| {
+                ov.sunshine_installed
+                    && ov.sunshine_running
+                    && ov.sunshine_ports_ready
+                    && ov.sunshine_bound
+                    && ov.pairing_bridge_fw_ready
+            });
+        if already_ready {
+            local_host_enabled = true;
+        } else {
+            emit_import_progress(
+                app,
+                "host_enable",
+                "正在自动开启本机「允许被远程控制」以建立双向互信...",
+                90,
+            );
+            match crate::commands::host::one_click_enable_host(
+                app.clone(),
+                false,
+                true,
+                false,
+                true,
+                Some(true),
+            )
+            .await
+            {
+                Ok(res) => {
+                    local_host_enabled = res.pairing_status.sunshine_bound;
+                    if !local_host_enabled {
+                        local_host_note = Some("本机被控引擎已安装但尚未完成 Sunshine 授权绑定".into());
+                    }
+                }
+                Err(err) => {
+                    local_host_note = Some(err);
+                }
+            }
+        }
+    }
+
+    // Step 4c: Announce mutual trust to remote host AFTER local host control & :47995 bridge are ready
+    // so the remote PC immediately has this PC's password and can connect back with zero prompts.
+    if let Some(ref pwd) = embedded_pwd {
+        if let Some(ref best) = reachable_ip {
+            emit_import_progress(
+                app,
+                "trust",
+                "正在向对方主机同步双向互信凭据...",
+                96,
+            );
+            mutual_trusted = announce_mutual_trust_to_host(app, best, pwd).await;
+        }
+    }
+
     emit_import_progress(app, "done", "全部完成！点击「连接桌面」即可一键免密直连。", 100);
 
-    let message = if paired && mutual_trusted {
-        format!("已成功添加「{}」并建立双向信任！两台电脑互连、对话与传文件均已永久免密。", card.name)
+    let message = if paired && mutual_trusted && local_host_enabled {
+        format!(
+            "已成功添加「{}」并自动开启本机被控与双向互信！两台电脑互连、对话与传文件均已永久免密。",
+            card.name
+        )
+    } else if paired && mutual_trusted {
+        if let Some(ref note) = local_host_note {
+            format!(
+                "已成功添加「{}」并完成免密配对；但本机自动开启被控未完成（{note}），如需对方反控本机，请在左下角手动开启。",
+                card.name
+            )
+        } else {
+            format!(
+                "已成功添加「{}」并建立双向信任！两台电脑互连、对话与传文件均已永久免密。",
+                card.name
+            )
+        }
     } else if paired {
-        format!("已成功添加「{}」并自动完成配对！现在直接点「连接桌面」即可一键免密直连。", card.name)
+        format!(
+            "已成功添加「{}」并自动完成配对！现在直接点「连接桌面」即可一键免密直连。",
+            card.name
+        )
     } else if reachable_ip.is_none()
         && is_tailscale_cgnat_v4(&card.tailscale_ip)
         && !local_wan_online
@@ -1775,9 +1896,15 @@ pub async fn import_and_pair_share_code_flow(
         )
     } else if password_saved {
         if let Some(note) = pair_note {
-            format!("已添加「{}」并记住免密凭据（后台自动配对暂未连通：{note}），确认主机开着 FineDesk 后点「连接桌面」将自动完成配对。", card.name)
+            format!(
+                "已添加「{}」并记住免密凭据（后台自动配对暂未连通：{note}），确认主机开着 FineDesk 后点「连接桌面」将自动完成配对。",
+                card.name
+            )
         } else {
-            format!("已添加「{}」并记住免密凭据！主机在线时点「连接桌面」将自动免密配对直连。", card.name)
+            format!(
+                "已添加「{}」并记住免密凭据！主机在线时点「连接桌面」将自动免密配对直连。",
+                card.name
+            )
         }
     } else {
         format!("已导入设备「{}」", card.name)
@@ -1789,6 +1916,8 @@ pub async fn import_and_pair_share_code_flow(
         wan_ip,
         paired,
         password_saved,
+        local_host_enabled,
+        local_host_note,
         message,
     })
 }

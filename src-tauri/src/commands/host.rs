@@ -161,6 +161,11 @@ pub fn build_temp_invite_view(
     })
 }
 
+fn current_moonlight_exe_for_firewall() -> Option<String> {
+    let exe = default_moonlight_runtime_dir().join("Moonlight.exe");
+    exe.is_file().then(|| exe.to_string_lossy().into_owned())
+}
+
 fn emit_setup_progress(app: &AppHandle, stage: &str, message: impl Into<String>, percent: u8) {
     let _ = app.emit(
         "host://setup-progress",
@@ -629,6 +634,7 @@ pub async fn one_click_enable_host(
             enable_scoped_rdp_100_64: need_rdp,
             enable_pairing_bridge_fw_100_64: need_fw_47995,
             allow_lan_in_pairing_bridge_fw: lan_enabled,
+            allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -674,7 +680,7 @@ pub async fn one_click_enable_host(
             }
             if tokio::time::Instant::now() >= deadline {
                 let _ = std::fs::remove_file(&plan_path);
-                return Err("等待后台提权部署结果超时（180 秒），请在高级诊断中查看服务状态。".into());
+                return Err("等待后台提权部署结果超时（180 秒），请在高级设置中查看服务状态。".into());
             }
             tokio::time::sleep(Duration::from_millis(450)).await;
         };
@@ -1131,6 +1137,7 @@ pub async fn one_click_restore_host(
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: false,
             allow_lan_in_pairing_bridge_fw: false,
+            allow_moonlight_firewall_exe_path: None,
             restore_sunshine_conf_from_latest_bak: restore_sunshine_conf,
             remove_finedesk_firewall_rules: remove_firewall_rules,
             stop_sunshine_service,
@@ -1221,6 +1228,7 @@ pub async fn allow_pairing_bridge_firewall(
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: true,
             allow_lan_in_pairing_bridge_fw: include_lan,
+            allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -1512,6 +1520,7 @@ pub async fn join_tailscale_with_auth_key(
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: false,
             allow_lan_in_pairing_bridge_fw: true,
+            allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -1667,6 +1676,7 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
                 enable_scoped_rdp_100_64: false,
                 enable_pairing_bridge_fw_100_64: false,
                 allow_lan_in_pairing_bridge_fw: true,
+                allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
                 restore_sunshine_conf_from_latest_bak: false,
                 remove_finedesk_firewall_rules: false,
                 stop_sunshine_service: false,
@@ -1845,6 +1855,7 @@ pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, Str
             enable_scoped_rdp_100_64: false,
             enable_pairing_bridge_fw_100_64: false,
             allow_lan_in_pairing_bridge_fw: true,
+            allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
             restore_sunshine_conf_from_latest_bak: false,
             remove_finedesk_firewall_rules: false,
             stop_sunshine_service: false,
@@ -2496,6 +2507,7 @@ pub async fn set_host_auto_mute(
                 enable_scoped_rdp_100_64: false,
                 enable_pairing_bridge_fw_100_64: false,
                 allow_lan_in_pairing_bridge_fw: true,
+                allow_moonlight_firewall_exe_path: current_moonlight_exe_for_firewall(),
                 restore_sunshine_conf_from_latest_bak: false,
                 remove_finedesk_firewall_rules: false,
                 stop_sunshine_service: false,

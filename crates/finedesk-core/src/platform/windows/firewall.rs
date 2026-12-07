@@ -14,6 +14,7 @@ use crate::model::RdpAuditStatus;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const FINEDESK_RDP_RULE_NAME: &str = "FineDesk-RDP-TailscaleOnly";
 pub const FINEDESK_PAIRING_BRIDGE_RULE_NAME: &str = "FineDesk-PairingBridge-TailscaleOnly";
+pub const FINEDESK_MOONLIGHT_RULE_NAME: &str = "FineDesk-Moonlight-Client";
 
 fn read_rdp_enabled_flag() -> bool {
     let mut hkey = HKEY::default();

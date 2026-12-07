@@ -13,7 +13,7 @@ use finedesk_core::engines::installer::{
     MoonlightRuntimeStatus, default_moonlight_runtime_dir, download_and_install_moonlight,
     extract_moonlight_zip, inspect_moonlight_runtime, load_moonlight_component,
 };
-use finedesk_core::engines::moonlight::launch_emergency_rdp;
+use finedesk_core::engines::moonlight::{ensure_portable_base_config, launch_emergency_rdp};
 use finedesk_core::engines::negotiator::negotiate_stream_config;
 use finedesk_core::engines::relay::{ShortCodeClaimResult, claim_short_code};
 use finedesk_core::engines::tailscale::{
@@ -148,6 +148,7 @@ pub async fn install_moonlight_online(app: AppHandle) -> Result<MoonlightRuntime
     })
     .await?;
 
+    let _ = ensure_portable_base_config(&dir);
     let _ = app.emit(
         "runtime://moonlight-progress",
         DownloadProgressEvent {
@@ -179,6 +180,7 @@ pub async fn install_moonlight_from_local_zip(
     .await
     .map_err(|e| format!("离线安装任务异常: {e}"))??;
 
+    let _ = ensure_portable_base_config(&dir);
     Ok(inspect_moonlight_runtime(&dir))
 }
 

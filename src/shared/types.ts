@@ -176,6 +176,8 @@ export interface ImportShareCodeResult {
   wan_ip: string | null;
   paired: boolean;
   password_saved: boolean;
+  local_host_enabled?: boolean;
+  local_host_note?: string | null;
   message: string;
 }
 
