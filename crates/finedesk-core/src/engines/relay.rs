@@ -775,4 +775,21 @@ mod tests {
 
         srv.abort();
     }
+
+    #[test]
+    fn default_relay_settings_uses_official_finedesk_relay_url() {
+        let defaults = RelaySettings::default();
+        assert!(
+            !defaults.relay_url.is_empty(),
+            "Default relay_url must never compile empty — 8-digit pairing depends on a built-in HTTPS relay"
+        );
+        assert!(
+            defaults.relay_url.starts_with("https://"),
+            "Default relay_url must use https://, got: {}",
+            defaults.relay_url
+        );
+        if option_env!("FINEDESK_DEFAULT_RELAY_URL").is_none() {
+            assert_eq!(defaults.relay_url, "https://relay.finedesk.cc");
+        }
+    }
 }

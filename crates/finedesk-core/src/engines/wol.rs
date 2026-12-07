@@ -1752,7 +1752,7 @@ mod tests {
                 description: "Realtek PCIe 2.5GbE Family Controller".into(),
                 adapter_guid: "{11111111-1111-1111-1111-111111111111}".into(),
                 mac_address: "02:00:00:10:20:30".into(),
-                ipv4: Some("192.168.1.50".into()),
+                ipv4: Some("192.168.10.50".into()),
                 prefix_len: Some(24),
                 is_up: true,
                 is_wireless: false,
@@ -1767,7 +1767,7 @@ mod tests {
         };
         let r_pass = evaluate_wol_readiness(&pass_snap);
         assert_eq!(r_pass.overall_status, WolStepStatus::Pass);
-        assert_eq!(r_pass.primary_broadcast_ip.as_deref(), Some("192.168.1.255"));
+        assert_eq!(r_pass.primary_broadcast_ip.as_deref(), Some("192.168.10.255"));
 
         // 2. Wi-Fi only -> Warn
         let wifi_snap = WolHostProbeSnapshot {

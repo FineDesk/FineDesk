@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:app": "tauri dev",
-    "build:app": "tauri build --no-bundle"
+    "build:app": "tauri build --no-bundle",
+    "gate": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1",
+    "release:build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
