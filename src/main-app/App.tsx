@@ -2081,7 +2081,7 @@ export default function App() {
             }`}
           >
             <Settings2 className="h-3.5 w-3.5" />
-            高级诊断
+            高级设置
             {diagnosticIssueCount > 0 && (
               <span className="ml-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-semibold text-white">
                 {diagnosticIssueCount}
@@ -2824,7 +2824,7 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <h1 className="text-lg font-semibold text-slate-900 dark:text-white">
-                  高级诊断与底层配置
+                  高级设置与底层诊断
                 </h1>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   以下底层防坑参数均由系统自动维护，仅在排查网络或画质异常时查看即可

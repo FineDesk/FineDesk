@@ -346,7 +346,7 @@ pub(crate) async fn resolve_connect_credential(raw_input: &str) -> Result<String
     if let Some(short_code) = normalize_short_code(trimmed) {
         let effective_url = crate::state::load_relay_settings().relay_url;
         if effective_url.trim().is_empty() {
-            return Err("检测到 8 位数字连接码，但未配置盲信箱地址；请改用 6 位固定密码或先在高级诊断配置盲信箱。".into());
+            return Err("检测到 8 位数字连接码，但未配置盲信箱地址；请改用 6 位固定密码或先在高级设置配置盲信箱。".into());
         }
         let claimed = claim_short_code(&effective_url, &short_code).await?;
         return match claimed.kind {
