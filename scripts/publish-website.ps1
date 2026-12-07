@@ -16,12 +16,14 @@ if (-not (Test-Path (Join-Path $WebsiteDir "index.html"))) {
   throw "Missing website/index.html under $WebsiteDir"
 }
 
-$promoMp4 = Join-Path $WebsiteDir "assets\finedesk-promo-v4.mp4"
-if (Test-Path $promoMp4) {
-  $mb = [math]::Round((Get-Item $promoMp4).Length / 1MB, 2)
-  Write-Host "Included promo video: $promoMp4 ($mb MB, within Cloudflare Pages 25 MiB limit)" -ForegroundColor Cyan
-} else {
-  Write-Warning "website/assets/finedesk-promo-v4.mp4 not found; page will deploy without inline MP4."
+foreach ($vid in @("assets\finedesk-promo-v4.1.mp4", "assets\finedesk-guide-v1.1.mp4")) {
+  $p = Join-Path $WebsiteDir $vid
+  if (Test-Path $p) {
+    $mb = [math]::Round((Get-Item $p).Length / 1MB, 2)
+    Write-Host "Included video: $p ($mb MB, within Cloudflare Pages 25 MiB limit)" -ForegroundColor Cyan
+  } else {
+    Write-Warning "$p not found; page will deploy without this inline MP4."
+  }
 }
 
 Push-Location $WorkerDir

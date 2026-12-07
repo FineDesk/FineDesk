@@ -14,11 +14,11 @@
 
 ---
 
-## 官方宣传片（v4.0 · 实机特性展示）
+## 官方宣传片（v4.1 · 实机特性展示）
 
-https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
+https://github.com/user-attachments/assets/dc3a2fa9-9f31-41ed-bc58-c09da9e3c4df
 
-> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc](https://finedesk.cc)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Promo-v4.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.0-zh.mp4)。
+> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc](https://finedesk.cc)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Promo-v4.1-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.1-zh.mp4)。
 
 ---
 
@@ -70,11 +70,11 @@ https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
 
 ---
 
-## 30 秒快速上手（含 2 分钟视频教程）
+## 30 秒快速上手（含 2 分钟视频教程 · v1.1）
 
-https://github.com/user-attachments/assets/53f06812-7263-46f6-9e03-15c8bac0034c
+https://github.com/user-attachments/assets/2390aaf8-9b37-4e4b-a063-3d782df72f0b
 
-> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc/#guide](https://finedesk.cc/#guide)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Guide-v1.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.0-zh.mp4)。
+> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc/#guide](https://finedesk.cc/#guide)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Guide-v1.1-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.1-zh.mp4)。
 
 1. **在被控电脑（如办公室台式机）**：
    - 打开 FineDesk，点击底部「启用本机被控 / 生成专属连接码」→ 自动完成主机端配置并生成 **8 位连接码**（5 分钟有效、阅后即焚）。

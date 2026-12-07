@@ -14,11 +14,11 @@
 
 ---
 
-## Official Showcase Video (v4.0)
+## Official Showcase Video (v4.1)
 
-https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
+https://github.com/user-attachments/assets/dc3a2fa9-9f31-41ed-bc58-c09da9e3c4df
 
-> Watch the 1080p 60fps stream at [finedesk.cc](https://finedesk.cc) or download the 60fps master file from Releases: [FineDesk-Promo-v4.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.0-zh.mp4) *(Chinese narration with UI showcase)*.
+> Watch the 1080p 60fps stream at [finedesk.cc](https://finedesk.cc) or download the 60fps master file from Releases: [FineDesk-Promo-v4.1-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Promo-v4.1-zh.mp4) *(Chinese narration with UI showcase)*.
 
 ---
 
@@ -37,11 +37,11 @@ https://github.com/user-attachments/assets/fa330d15-9203-49b7-ad61-b856642d31ef
 
 ---
 
-## Quick Start Video Guide (2 min, 6 Steps)
+## Quick Start Video Guide (v1.1 · 2 min, 6 Steps)
 
-https://github.com/user-attachments/assets/53f06812-7263-46f6-9e03-15c8bac0034c
+https://github.com/user-attachments/assets/2390aaf8-9b37-4e4b-a063-3d782df72f0b
 
-> Watch the 1080p 60fps stream at [finedesk.cc/#guide](https://finedesk.cc/#guide) or download the 60fps master file from Releases: [FineDesk-Guide-v1.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.0-zh.mp4) *(Chinese narration with visual walkthrough)*.
+> Watch the 1080p 60fps stream at [finedesk.cc/#guide](https://finedesk.cc/#guide) or download the 60fps master file from Releases: [FineDesk-Guide-v1.1-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.1-zh.mp4) *(Chinese narration with visual walkthrough)*.
 
 ---
 
