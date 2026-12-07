@@ -2470,7 +2470,7 @@ pub async fn install_vbcable_virtual_mic() -> Result<String, String> {
             .map_err(|e| format!("拉起 VB-CABLE 安装向导失败: {e}"))?;
     }
 
-    Ok("已拉起 VB-CABLE 官方虚拟麦克风安装程序！请在弹出的窗口中点击「Install Driver」，安装后点「刷新音频状态」并在系统声音设置中将默认麦克风选为 CABLE Output。".to_string())
+    Ok("已拉起 VB-CABLE 官方虚拟麦克风安装程序！请在弹出的窗口中点击「Install Driver」，安装后点「刷新音频状态」即可（若系统默认扬声器或麦克风被驱动抢占，点击「一键恢复物理扬声器 / 麦克风」切回实体设备；远控时 FineDesk 会自动临时切换虚拟麦并在断开后复原）。".to_string())
 }
 
 #[tauri::command]

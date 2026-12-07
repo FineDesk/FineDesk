@@ -404,6 +404,16 @@ pub fn run() {
             ensure_tailscale_bridge_started(handle.clone());
 
             // 3. Zero-perception background auto-init if local Sunshine is fresh (`302 /welcome`)
+            //    + heal any stuck VB-CABLE / virtual audio hijack on startup while idle.
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::task::spawn_blocking(|| {
+                    let st = finedesk_core::platform::probe_audio_environment();
+                    if st.playback_hijacked_by.is_some() || st.default_mic_is_virtual {
+                        let _ = finedesk_core::platform::auto_fix_audio_routing_for_remote();
+                    }
+                })
+                .await;
+            });
             let h_auto_init = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let state = h_auto_init.state::<AppState>();

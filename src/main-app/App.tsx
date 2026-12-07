@@ -3192,6 +3192,11 @@ export default function App() {
                       </span>
                     )}
                   </div>
+                  {audioEnv?.default_mic_is_virtual && !incomingSession?.active_streaming && (
+                    <div className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                      提示：当前默认麦克风停留在虚拟麦（{audioEnv.default_capture_name ?? "CABLE Output"}），本机直接点微信/语音输入将无声；请点下方「一键恢复物理扬声器 / 麦克风」切回实体麦。
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -3264,7 +3269,7 @@ export default function App() {
                   </button>
                 )}
                 {(audioEnv?.playback_hijacked_by ||
-                  (audioEnv?.virtual_mic_ready && !audioEnv.default_mic_is_virtual)) && (
+                  (audioEnv?.default_mic_is_virtual && !incomingSession?.active_streaming)) && (
                   <button
                     type="button"
                     disabled={fixingAudioRouting}
@@ -3284,7 +3289,7 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-amber-500 disabled:opacity-60"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    {fixingAudioRouting ? "正在自动修正..." : "一键修正扬声器 / 麦克风"}
+                    {fixingAudioRouting ? "正在自动恢复..." : "一键恢复物理扬声器 / 麦克风"}
                   </button>
                 )}
                 <button

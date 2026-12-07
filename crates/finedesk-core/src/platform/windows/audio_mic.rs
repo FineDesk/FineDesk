@@ -9,7 +9,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, ERole,
     IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture,
-    eCommunications, eConsole, eRender,
+    eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{
     KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -323,6 +323,10 @@ fn is_virtual_mic_capture_source(name: &str) -> bool {
         || lower.contains("voicemeeter output")
 }
 
+fn is_capture_hijack_or_virtual(name: &str) -> bool {
+    is_virtual_mic_capture_source(name) || is_third_party_remote_playback_hijack(name)
+}
+
 fn read_device_id(device: &IMMDevice) -> Option<String> {
     unsafe {
         let pwstr = device.GetId().ok()?;
@@ -388,11 +392,16 @@ pub fn set_windows_default_audio_endpoint(device_id: &str) -> Result<(), String>
         let cfg = raw_ptr as *mut IPolicyConfigRaw;
         let vtbl = (*cfg).vtbl;
         let hr_console = ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eConsole);
+        let hr_multi =
+            ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eMultimedia);
         let hr_comm =
             ((*vtbl).set_default_endpoint)(raw_ptr, PCWSTR(wide.as_ptr()), eCommunications);
         ((*vtbl).release)(raw_ptr);
         if hr_console.is_err() {
             return Err(format!("切换系统默认音频设备失败: {hr_console:?}"));
+        }
+        if hr_multi.is_err() {
+            return Err(format!("切换系统默认多媒体音频设备失败: {hr_multi:?}"));
         }
         if hr_comm.is_err() {
             return Err(format!("切换系统默认通信音频设备失败: {hr_comm:?}"));
@@ -482,9 +491,11 @@ pub fn restore_host_previous_mic_default(state: &HostVirtualMicSwitchState) {
     }
 }
 
-/// One-click audio routing healer:
+/// One-click audio routing healer (idle / post-VB-CABLE install):
 /// 1) If default playback is hijacked by `CABLE Input` / `ToDesk Virtual Audio`, switches back to the first physical speaker.
-/// 2) If VB-CABLE is installed and default capture is not `CABLE Output`, switches default mic to `CABLE Output`.
+/// 2) If default capture (mic) is stuck on `CABLE Output` / third-party virtual mic, switches back to the first physical mic
+///    so local apps (WeChat, voice input, meetings) work natively while idle; FineDesk will auto-switch to `CABLE Output`
+///    only while a remote mic session is active and restore the physical mic immediately upon disconnect.
 pub fn auto_fix_audio_routing_for_remote() -> Result<String, String> {
     let _com = ComGuard::init_mta();
     let en = create_enumerator()?;
@@ -521,13 +532,14 @@ pub fn auto_fix_audio_routing_for_remote() -> Result<String, String> {
         }
     }
 
-    // 2. If VB-CABLE is ready and default capture is not CABLE Output, switch capture to CABLE Output
+    // 2. Heal capture (mic) if hijacked by CABLE Output / virtual mic when idle
     let cur_capture_name = unsafe { en.GetDefaultAudioEndpoint(eCapture, eConsole).ok() }
         .and_then(|d| read_device_friendly_name(&d));
-    if !cur_capture_name
+    if cur_capture_name
         .as_deref()
-        .is_some_and(is_virtual_mic_capture_source)
+        .is_some_and(is_capture_hijack_or_virtual)
     {
+        let mut best_mic: Option<(String, String)> = None;
         if let Ok(coll) = unsafe { en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) } {
             let count = unsafe { coll.GetCount().unwrap_or(0) };
             for i in 0..count {
@@ -535,19 +547,22 @@ pub fn auto_fix_audio_routing_for_remote() -> Result<String, String> {
                     if let (Some(name), Some(id)) =
                         (read_device_friendly_name(&dev), read_device_id(&dev))
                     {
-                        if is_virtual_mic_capture_source(&name) {
-                            set_windows_default_audio_endpoint(&id)?;
-                            actions.push(format!("已将默认麦克风切换为「{name}」"));
+                        if !is_capture_hijack_or_virtual(&name) {
+                            best_mic = Some((id, name));
                             break;
                         }
                     }
                 }
             }
         }
+        if let Some((id, name)) = best_mic {
+            set_windows_default_audio_endpoint(&id)?;
+            actions.push(format!("已将默认麦克风切回物理麦「{name}」"));
+        }
     }
 
     if actions.is_empty() {
-        Ok("当前扬声器与虚拟麦克风配置已正确，无需修改。".to_string())
+        Ok("当前默认扬声器与物理麦克风均正常，无需修改（远控开麦时会自动临时切至虚拟麦，断开自动恢复）。".to_string())
     } else {
         Ok(actions.join("；"))
     }
@@ -1048,6 +1063,9 @@ mod tests {
         assert!(is_playback_hijack_or_virtual_loopback("CABLE Input (VB-Audio Virtual Cable)"));
         assert!(is_playback_hijack_or_virtual_loopback("扬声器 (ToDesk Virtual Audio)"));
         assert!(!is_playback_hijack_or_virtual_loopback("扬声器 (UGREEN CM564 USB Audio )"));
+        assert!(is_capture_hijack_or_virtual("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_capture_hijack_or_virtual("麦克风 (ToDesk Virtual Audio)"));
+        assert!(!is_capture_hijack_or_virtual("麦克风 (UGREEN CM564 USB Audio )"));
     }
 
     #[test]
