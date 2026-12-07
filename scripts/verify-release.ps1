@@ -141,8 +141,13 @@ try {
       }
       if ($sumsOk) { Pass "SHA256SUMS.txt verified byte-exact against all $($sumLines.Count) artifacts" }
 
-      # Verify website/latest.json matches NSIS setup
+      # Verify NSIS installer is the full all-in-one offline installer (>80 MiB)
       $nsisItem = Get-Item -LiteralPath $nsisPath
+      Check ($nsisItem.Length -gt 80MB) `
+        "Full all-in-one NSIS installer embeds offline dependencies ($('{0:N1}' -f ($nsisItem.Length / 1MB)) MiB)" `
+        "NSIS installer unexpectedly small ($('{0:N1}' -f ($nsisItem.Length / 1MB)) MiB) — offline dependencies missing!"
+
+      # Verify website/latest.json matches NSIS setup
       $nsisHash = (Get-FileHash -LiteralPath $nsisPath -Algorithm SHA256).Hash.ToLowerInvariant()
       $winPlat = $latestJson.platforms.'windows-x86_64'
       $manifestMatches = ($winPlat.sha256 -eq $nsisHash) -and ([int64]$winPlat.size_bytes -eq $nsisItem.Length)

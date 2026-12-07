@@ -394,10 +394,16 @@ where
 
     let mut downloaded = 0u64;
     let mut last_reported = 0u64;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("下载中途断流: {e}"))?
+    while let Some(chunk) = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        resp.chunk(),
+    )
+    .await
+    .map_err(|_| {
+        "下载画面引擎超时（25 秒无数据，国内直连 GitHub 可能较慢；建议使用完整离线安装包或离线导入）"
+            .to_string()
+    })?
+    .map_err(|e| format!("下载中途断流: {e}"))?
     {
         out.write_all(&chunk)
             .await
@@ -490,10 +496,18 @@ where
 
     let mut downloaded = 0u64;
     let mut last_reported = 0u64;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("下载 {} 中途断流: {e}", comp.name))?
+    while let Some(chunk) = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        resp.chunk(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "下载 {} 超时（25 秒无数据，建议使用完整离线安装包）",
+            comp.name
+        )
+    })?
+    .map_err(|e| format!("下载 {} 中途断流: {e}", comp.name))?
     {
         out.write_all(&chunk)
             .await

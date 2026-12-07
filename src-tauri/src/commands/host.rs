@@ -613,6 +613,16 @@ pub async fn one_click_enable_host(
         let plan_path = tmp.join(format!("finedesk_host_plan_{stamp}.json"));
         let out_path = tmp.join(format!("finedesk_host_out_{stamp}.json"));
 
+        let svc_probe = finedesk_core::platform::probe_finedesk_service();
+        let autostart_probe = finedesk_core::platform::probe_windows_autostart();
+        let auto_service_action = if !autostart_probe.running_from_temp_dir
+            && (!svc_probe.installed || !svc_probe.running || !svc_probe.matches_current_exe)
+        {
+            Some(finedesk_core::platform::windows::service_manager::ServiceInstallAction::InstallAndStart)
+        } else {
+            None
+        };
+
         let plan = ElevatedApplyPlan {
             install_sunshine_msi_path: sunshine_msi_path.clone(),
             install_tailscale_msi_path: tailscale_msi_path.clone(),
@@ -640,7 +650,7 @@ pub async fn one_click_enable_host(
             stop_sunshine_service: false,
             hide_engine_trays: true,
             set_virtual_sink: None,
-            finedesk_service_action: None,
+            finedesk_service_action: auto_service_action,
             disable_fast_startup_hiberboot: false,
             elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),

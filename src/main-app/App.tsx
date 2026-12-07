@@ -2766,7 +2766,15 @@ export default function App() {
                             ) : (
                               <Play className="h-3.5 w-3.5 fill-current" />
                             )}
-                            {isConnecting ? "准备中..." : "连接桌面"}
+                            {isConnecting
+                              ? downloadProgress && downloadProgress.stage !== "done"
+                                ? downloadProgress.stage === "extracting"
+                                  ? "解压引擎..."
+                                  : downloadProgress.stage === "verifying"
+                                    ? "校验引擎..."
+                                    : `下载引擎 ${progressPercent}%`
+                                : "准备中..."
+                              : "连接桌面"}
                           </button>
                         )}
 

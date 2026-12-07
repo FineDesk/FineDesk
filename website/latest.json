@@ -2,7 +2,7 @@
     "schema_version":  1,
     "version":  "0.2.0",
     "tag":  "v0.2.0",
-    "published_at":  "2026-12-07T11:39:06Z",
+    "published_at":  "2026-12-07T13:43:55Z",
     "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.0",
     "notes":  "FineDesk v0.2.0：详见 GitHub Release 更新日志。",
     "mandatory":  false,
@@ -12,8 +12,8 @@
                                              "mirror_urls":  [
 
                                                              ],
-                                             "sha256":  "e72754fb7177b1bc1a2ddf530d15734faa482bd7a84e2bf7c53530d9d58ae1fe",
-                                             "size_bytes":  3771134,
+                                             "sha256":  "eb7e7e2cc3f34862bdb39e181d064f64654180faeb1af4988d9148cf2bc02a57",
+                                             "size_bytes":  104563382,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"

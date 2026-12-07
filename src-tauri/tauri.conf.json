@@ -37,6 +37,9 @@
     "license": "GPL-3.0-only",
     "licenseFile": "../LICENSE",
     "shortDescription": "Zero-cost HEVC 4:4:4 120Hz open-source remote desktop client",
+    "resources": {
+      "../release-artifacts/upstream-cache/*": "installers/"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -44,13 +47,14 @@
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser",
+        "installMode": "perMachine",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
         "compression": "lzma",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
-        "startMenuFolder": "FineDesk"
+        "startMenuFolder": "FineDesk",
+        "installerHooks": "nsis/hooks.nsh"
       }
     }
   }

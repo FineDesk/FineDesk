@@ -30,7 +30,64 @@ try {
   # 1. Force compile-time built-in relay URL so 8-digit pairing can never silently break
   $env:FINEDESK_DEFAULT_RELAY_URL = $RelayUrl
 
-  # 2. Build frontend + Rust release binary + NSIS installer
+  # 1b. Stage & SHA-256 verify all 3 locked upstream installers into release-artifacts\upstream-cache
+  #     BEFORE `tauri build --bundles nsis` so the NSIS setup.exe embeds all offline dependencies!
+  $lock = Get-Content (Join-Path $repoRoot 'manifests\upstream-lock.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $upstreamCacheDir = Join-Path $repoRoot 'release-artifacts\upstream-cache'
+  New-Item -ItemType Directory -Path $upstreamCacheDir -Force | Out-Null
+
+  $extraCacheDirs = @(
+    $env:FINEDESK_INSTALLER_CACHE_DIR,
+    $upstreamCacheDir
+  ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+
+  $existingOfflineZips = Get-ChildItem -Path (Join-Path $repoRoot 'release-artifacts') -Recurse -Filter 'FineDesk-*-Windows-x64-Offline.zip' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending
+
+  foreach ($prop in $lock.components.PSObject.Properties) {
+    $comp = $prop.Value
+    $cacheTarget = Join-Path $upstreamCacheDir $comp.filename
+    $ready = $false
+    if (Test-Path -LiteralPath $cacheTarget -PathType Leaf) {
+      $existingHash = (Get-FileHash -LiteralPath $cacheTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($existingHash -eq $comp.sha256.ToLowerInvariant()) {
+        $ready = $true
+      }
+    }
+    if (-not $ready) {
+      foreach ($cd in $extraCacheDirs) {
+        $cand = Join-Path $cd $comp.filename
+        if ((Test-Path -LiteralPath $cand -PathType Leaf) -and ($cand -ne $cacheTarget)) {
+          Copy-Item -LiteralPath $cand -Destination $cacheTarget -Force
+          $ready = $true
+          break
+        }
+      }
+    }
+    if (-not $ready) {
+      foreach ($oz in $existingOfflineZips) {
+        $z = [System.IO.Compression.ZipFile]::OpenRead($oz.FullName)
+        try {
+          $entry = $z.GetEntry($comp.filename)
+          if ($null -ne $entry) {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $cacheTarget, $true)
+            $ready = $true
+            break
+          }
+        } finally { $z.Dispose() }
+      }
+    }
+    if (-not $ready) {
+      throw "Upstream installer '$($comp.filename)' not found in cache or prior Offline zip."
+    }
+    $actHash = (Get-FileHash -LiteralPath $cacheTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actHash -ne $comp.sha256.ToLowerInvariant()) {
+      throw "Upstream SHA-256 mismatch for $($comp.filename): expected $($comp.sha256), got $actHash"
+    }
+    Write-Host "  [OK] Upstream verified in cache: $($comp.filename)" -ForegroundColor DarkGray
+  }
+
+  # 2. Build frontend + Rust release binary + Full All-in-One NSIS installer (embeds installers\*)
   & npx.cmd tauri build --bundles nsis
   if ($LASTEXITCODE -ne 0) { throw "tauri build --bundles nsis failed (exit $LASTEXITCODE)" }
 
@@ -68,7 +125,7 @@ FineDesk v$ver (GPL-3.0) — 使用说明
    点击「更多信息」->「仍要运行」即可（可核对 SHA256SUMS.txt 或源码自编译）。
 
 【使用提示】
-- 锁屏自启守护：在右上角「高级设置」中可按需 UAC 提权安装 FineDeskService 系统服务。
+- 锁屏自启守护：安装版已在安装时自动启用 FineDeskService 锁屏前守护服务；绿色版可在右上角「高级设置」或开启本机被控时一键启用。
 - 远程开机（WoL）：点击顶部「远程开机」或设备卡片按钮即可体检或远程唤醒主机。
 - 离线整合包：若目录内附带 Sunshine / Moonlight / Tailscale 安装包，将自动校验 SHA-256 并离线部署。
 - 配置安全：设备列表与加密凭据保存在 %APPDATA%\FineDesk\，升级不会丢失配置。
@@ -80,53 +137,15 @@ FineDesk v$ver (GPL-3.0) — 使用说明
   [System.IO.File]::WriteAllText((Join-Path $stagePortable '使用说明.txt'), $readmeText, $utf8NoBom)
   [System.IO.File]::WriteAllText((Join-Path $stagePortable '.portable'), "portable=true`n", $utf8NoBom)
 
-  # 5. Prepare Offline staging (Portable + SHA-256 verified locked upstream installers)
+  # 5. Prepare Offline staging (Portable + SHA-256 verified locked upstream installers from cache)
   Copy-Item -Path (Join-Path $stagePortable '*') -Destination $stageOffline -Force
   Copy-Item -LiteralPath (Join-Path $stagePortable '.portable') -Destination (Join-Path $stageOffline '.portable') -Force
 
-  $lock = Get-Content (Join-Path $repoRoot 'manifests\upstream-lock.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $cacheDirs = @(
-    $env:FINEDESK_INSTALLER_CACHE_DIR,
-    (Join-Path $repoRoot 'release-artifacts\upstream-cache')
-  ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-
-  # Fallback source: latest existing Offline zip under release-artifacts
-  $existingOfflineZips = Get-ChildItem -Path (Join-Path $repoRoot 'release-artifacts') -Recurse -Filter 'FineDesk-*-Windows-x64-Offline.zip' -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notlike "*\v$ver\*" } |
-    Sort-Object LastWriteTime -Descending
-
   foreach ($prop in $lock.components.PSObject.Properties) {
     $comp = $prop.Value
+    $srcPath  = Join-Path $upstreamCacheDir $comp.filename
     $destPath = Join-Path $stageOffline $comp.filename
-    $found = $false
-    foreach ($cd in $cacheDirs) {
-      $cand = Join-Path $cd $comp.filename
-      if (Test-Path -LiteralPath $cand -PathType Leaf) {
-        Copy-Item -LiteralPath $cand -Destination $destPath -Force
-        $found = $true
-        break
-      }
-    }
-    if (-not $found) {
-      foreach ($oz in $existingOfflineZips) {
-        $z = [System.IO.Compression.ZipFile]::OpenRead($oz.FullName)
-        try {
-          $entry = $z.GetEntry($comp.filename)
-          if ($null -ne $entry) {
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
-            $found = $true
-            break
-          }
-        } finally { $z.Dispose() }
-      }
-    }
-    if (-not $found) {
-      throw "Upstream installer '$($comp.filename)' not found in cache or prior Offline zip."
-    }
-    $actHash = (Get-FileHash -LiteralPath $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actHash -ne $comp.sha256.ToLowerInvariant()) {
-      throw "Upstream SHA-256 mismatch for $($comp.filename): expected $($comp.sha256), got $actHash"
-    }
+    Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
   }
 
   # 6. Build ZIP bundles

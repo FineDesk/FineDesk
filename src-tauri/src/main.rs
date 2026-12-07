@@ -218,6 +218,39 @@ fn main() {
         std::process::exit(2);
     }
 
+    // Headless installer/uninstaller hook modes for FineDeskService (NSIS perMachine):
+    // FineDesk.exe --install-service-silent / --uninstall-service-silent
+    if args.iter().any(|a| a == "--install-service-silent") {
+        #[cfg(windows)]
+        {
+            use finedesk_core::platform::windows::service_manager::{
+                ServiceInstallAction, apply_service_action,
+            };
+            let ok = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| apply_service_action(ServiceInstallAction::InstallAndStart, &exe))
+                .is_ok();
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        #[cfg(not(windows))]
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--uninstall-service-silent") {
+        #[cfg(windows)]
+        {
+            use finedesk_core::platform::windows::service_manager::{
+                ServiceInstallAction, apply_service_action,
+            };
+            let ok = std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| apply_service_action(ServiceInstallAction::Uninstall, &exe))
+                .is_ok();
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        #[cfg(not(windows))]
+        std::process::exit(0);
+    }
+
     // Headless elevated helper mode (ADR-002):
     // FineDesk.exe --elevated-apply "<plan.json>"
     if let Some(idx) = args.iter().position(|a| a == "--elevated-apply") {
