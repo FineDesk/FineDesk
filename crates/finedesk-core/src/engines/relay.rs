@@ -15,9 +15,12 @@ pub const MIN_RELAY_TTL_SECS: u64 = 60;
 pub const MAX_RELAY_TTL_SECS: u64 = 600;
 pub const MAX_RELAY_ENVELOPE_BYTES: usize = 4096;
 
-/// Compile-time optional default relay URL (can be injected via `FINEDESK_DEFAULT_RELAY_URL`
-/// when shipping an official community build with a custom HTTPS domain).
-pub const BUILTIN_DEFAULT_RELAY_URL: Option<&str> = option_env!("FINEDESK_DEFAULT_RELAY_URL");
+/// Default official zero-knowledge blind-mailbox relay URL.
+/// Can be overridden at compile time via `FINEDESK_DEFAULT_RELAY_URL`.
+pub const BUILTIN_DEFAULT_RELAY_URL: Option<&str> = match option_env!("FINEDESK_DEFAULT_RELAY_URL") {
+    Some(v) if !v.is_empty() => Some(v),
+    _ => Some("https://relay.finedesk.cc"),
+};
 
 /// Fixed domain salt used ONLY for the first-stage slow Argon2id master key derivation so both
 /// sender and receiver can deterministically derive the brute-force-hardened `slot_id` solely

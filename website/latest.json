@@ -2,7 +2,7 @@
     "schema_version":  1,
     "version":  "0.2.0",
     "tag":  "v0.2.0",
-    "published_at":  "2026-12-07T10:39:16Z",
+    "published_at":  "2026-12-07T10:52:04Z",
     "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.0",
     "notes":  "FineDesk v0.2.0：新增 Windows 锁屏/未登录态自启守护服务（Session 0）、推送更新与 SHA-256 一键自动更新（含 finedesk.cc 加速清单回退）、局域网直发与零知识中继代理远程开机（WoL）及 BIOS/网卡体检向导。",
     "mandatory":  false,
@@ -12,8 +12,8 @@
                                              "mirror_urls":  [
 
                                                              ],
-                                             "sha256":  "e9383bc8b98bad6718cdf00785fce233ba52e1e8d8c7cea64a325727565868c6",
-                                             "size_bytes":  3755378,
+                                             "sha256":  "cbcb3cd95106dddcbe7bf781e6501e0c45d023b65e172000ce63d23018a2a7f2",
+                                             "size_bytes":  3752912,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"
