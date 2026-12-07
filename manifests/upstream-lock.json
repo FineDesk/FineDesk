@@ -32,6 +32,16 @@
       "signature_policy": "authenticode_tailscale_inc",
       "url": "https://pkgs.tailscale.com/stable/tailscale-setup-1.104.7-amd64.msi",
       "source_repo": "https://github.com/tailscale/tailscale"
+    },
+    "vbcable_windows_x64": {
+      "name": "VB-CABLE Virtual Audio Driver",
+      "version": "Pack46",
+      "license": "Freeware/Donationware (VB-Audio)",
+      "filename": "VBCABLE_Driver_Pack46.zip",
+      "size_bytes": 1324680,
+      "sha256": "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90",
+      "url": "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
+      "source_repo": "https://vb-audio.com/Cable/"
     }
   }
 }

@@ -3518,8 +3518,8 @@ export default function App() {
                   >
                     <Mic className="h-3.5 w-3.5" />
                     {installingVbCable
-                      ? "正在下载官方 VB-CABLE 驱动..."
-                      : "一键下载并安装免费虚拟麦克风（VB-CABLE）"}
+                      ? "正在准备并启动 VB-CABLE 安装向导..."
+                      : "一键安装免费虚拟麦克风（VB-CABLE）"}
                   </button>
                 )}
                 {(audioEnv?.playback_hijacked_by ||

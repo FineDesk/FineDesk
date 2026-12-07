@@ -101,16 +101,35 @@ pub async fn get_daemon_service_status(app: AppHandle) -> Result<DaemonCombinedS
     .await
     .map_err(|e| format!("查询系统服务状态任务异常: {e}"))?;
 
-    let daemon_runtime = probe_daemon_status_default().await;
+    let mut daemon_runtime = probe_daemon_status_default().await;
     let daemon_ipc_reachable = daemon_runtime.is_some();
 
-    let tray_bridge_listening = {
+    let mut tray_bridge_listening = {
         let st = app.state::<AppState>();
         st.bridge_listen_ip
             .lock()
             .ok()
             .is_some_and(|g| g.is_some())
     };
+
+    // Self-heal: if Session 0 daemon is reachable and still holds `:47995` while Tray UI
+    // isn't listening (e.g., daemon restarted or came up after Tray UI), re-trigger handover.
+    if !tray_bridge_listening
+        && daemon_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.bridge_owner == "daemon")
+    {
+        crate::ensure_tailscale_bridge_started(app.clone());
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        daemon_runtime = probe_daemon_status_default().await;
+        tray_bridge_listening = {
+            let st = app.state::<AppState>();
+            st.bridge_listen_ip
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+        };
+    }
 
     let bridge_owner = if let Some(ref rt) = daemon_runtime {
         if rt.bridge_owner == "daemon" || rt.bridge_owner == "tray_ui" {

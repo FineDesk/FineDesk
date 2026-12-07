@@ -533,6 +533,9 @@ pub struct AudioEnvironmentStatus {
     pub default_mic_is_virtual: bool,
 }
 
+pub const VBCABLE_OFFICIAL_ZIP_FILENAME: &str = "VBCABLE_Driver_Pack46.zip";
+pub const VBCABLE_OFFICIAL_ZIP_SHA256: &str =
+    "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90";
 pub const VBCABLE_OFFICIAL_ZIP_URL: &str =
     "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
 pub const VBCABLE_OFFICIAL_PAGE_URL: &str = "https://vb-audio.com/Cable/";
@@ -652,29 +655,59 @@ pub async fn download_and_extract_vbcable(driver_dir: &std::path::Path) -> Resul
         return Ok(setup_exe);
     }
 
-    let zip_path = driver_dir.join("VBCABLE_Driver_Pack46.zip");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("FineDesk/0.1")
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
-    let resp = client
-        .get(VBCABLE_OFFICIAL_ZIP_URL)
-        .send()
-        .await
-        .map_err(|e| format!("下载 VB-CABLE 官方驱动失败，请检查网络：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载 VB-CABLE 官方驱动失败：HTTP {}", resp.status()));
+    let zip_path = driver_dir.join(VBCABLE_OFFICIAL_ZIP_FILENAME);
+    let mut source_zip: Option<std::path::PathBuf> = None;
+
+    // 1. Prefer bundled / local offline archive (e.g. `<install_dir>\installers\VBCABLE_Driver_Pack46.zip`)
+    if let Some(local_cand) =
+        crate::engines::installer::detect_existing_local_installer(VBCABLE_OFFICIAL_ZIP_FILENAME)
+    {
+        let p = std::path::PathBuf::from(local_cand);
+        if crate::engines::installer::verify_file_sha256(&p, VBCABLE_OFFICIAL_ZIP_SHA256).is_ok() {
+            source_zip = Some(p);
+        }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取驱动安装包失败: {e}"))?;
-    std::fs::write(&zip_path, &bytes).map_err(|e| format!("保存驱动压缩包失败: {e}"))?;
+
+    // 2. Reuse verified cached archive in driver_dir if present
+    if source_zip.is_none()
+        && zip_path.is_file()
+        && crate::engines::installer::verify_file_sha256(&zip_path, VBCABLE_OFFICIAL_ZIP_SHA256)
+            .is_ok()
+    {
+        source_zip = Some(zip_path.clone());
+    }
+
+    // 3. Fallback to official download only when bundled archive is unavailable
+    let archive_to_extract = match source_zip {
+        Some(local_zip) => local_zip,
+        None => {
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(45))
+                .user_agent("FineDesk/0.2")
+                .build()
+                .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+            let resp = client
+                .get(VBCABLE_OFFICIAL_ZIP_URL)
+                .send()
+                .await
+                .map_err(|e| format!("下载 VB-CABLE 官方驱动失败，请检查网络：{e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("下载 VB-CABLE 官方驱动失败：HTTP {}", resp.status()));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取驱动安装包失败: {e}"))?;
+            std::fs::write(&zip_path, &bytes).map_err(|e| format!("保存驱动压缩包失败: {e}"))?;
+            crate::engines::installer::verify_file_sha256(&zip_path, VBCABLE_OFFICIAL_ZIP_SHA256)?;
+            zip_path
+        }
+    };
 
     let dir_clone = driver_dir.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let file = std::fs::File::open(&zip_path)
+        let file = std::fs::File::open(&archive_to_extract)
             .map_err(|e| format!("打开 VB-CABLE 压缩包失败: {e}"))?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| format!("解压 VB-CABLE 驱动包失败: {e}"))?;

@@ -183,14 +183,23 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
             (state.pairing_bridge.clone(), snap, rx)
         };
 
-        // Negotiate handover with Session 0 daemon if reachable
-        if let Ok(client) = DaemonIpcClient::default_local() {
-            if client.status().await.is_ok() {
-                let tray_pid = std::process::id();
-                let _ = client.sync_config(&snapshot).await;
-                if client.handover(tray_pid).await.is_ok() {
-                    start_daemon_heartbeat_if_needed(&app, client);
+        // Negotiate handover with Session 0 daemon if reachable.
+        // Retry briefly when FineDeskService is installed to absorb startup races
+        // right after boot, login, or silent installation.
+        let ipc_attempts = if probe_finedesk_service_installed() { 6 } else { 1 };
+        for attempt in 0..ipc_attempts {
+            if let Ok(client) = DaemonIpcClient::default_local() {
+                if client.status().await.is_ok() {
+                    let tray_pid = std::process::id();
+                    let _ = client.sync_config(&snapshot).await;
+                    if client.handover(tray_pid).await.is_ok() {
+                        start_daemon_heartbeat_if_needed(&app, client);
+                        break;
+                    }
                 }
+            }
+            if attempt + 1 < ipc_attempts {
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
         }
 

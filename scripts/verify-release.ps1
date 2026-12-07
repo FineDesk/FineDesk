@@ -187,7 +187,8 @@ try {
             $offOk = $false; Fail "Offline ZIP upstream size mismatch for $($c.filename): $($e.Length) vs $($c.size_bytes)"
           }
         }
-        if ($offOk) { Pass "Offline ZIP layout & 3 locked upstream installers verified" }
+        $compCount = @($lock.components.PSObject.Properties).Count
+        if ($offOk) { Pass "Offline ZIP layout & $compCount locked upstream installers verified" }
       } finally { $zOff.Dispose() }
     }
   } else {

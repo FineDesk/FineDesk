@@ -492,7 +492,10 @@ pub fn build_icacls_ipc_dir_args(path: &Path) -> Vec<String> {
         "/grant:r".into(),
         "*S-1-5-18:(OI)(CI)F".into(),
         "*S-1-5-32-544:(OI)(CI)F".into(),
-        "*S-1-5-11:(X)".into(),
+        // Non-inheriting Traverse (X) + Read Attributes (RA) so non-admin Tray UI can
+        // run `symlink_metadata` / `GetFileAttributesW` reparse-point checks on `ipc\`
+        // while `C:\ProgramData\FineDesk\` and `service-state.json` stay SYSTEM/Admins only.
+        "*S-1-5-11:(X,RA)".into(),
     ]
 }
 
@@ -1705,7 +1708,7 @@ mod tests {
         assert!(token_args.contains(&"*S-1-5-11:R".to_string()));
 
         let ipc_dir_args = build_icacls_ipc_dir_args(&base.join("ipc"));
-        assert!(ipc_dir_args.contains(&"*S-1-5-11:(X)".to_string()));
+        assert!(ipc_dir_args.contains(&"*S-1-5-11:(X,RA)".to_string()));
     }
 
     #[test]
