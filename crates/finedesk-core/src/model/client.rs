@@ -67,6 +67,20 @@ pub struct DeviceCard {
     pub rdp_fallback_enabled: bool,
     #[serde(default)]
     pub prefer_windowed: bool,
+    #[serde(default)]
+    pub mac_address: Option<String>,
+    #[serde(default)]
+    pub lan_ip: Option<String>,
+    #[serde(default)]
+    pub subnet_mask: Option<String>,
+    #[serde(default)]
+    pub wol_broadcast_ip: Option<String>,
+    #[serde(default)]
+    pub wol_port: Option<u16>,
+    #[serde(default)]
+    pub wol_relay_enabled: bool,
+    #[serde(default)]
+    pub wol_channel_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

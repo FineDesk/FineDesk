@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod daemon;
 pub mod diagnostics;
 pub mod file_browser;
 pub mod file_transfer;
@@ -12,3 +13,4 @@ pub mod sunshine;
 pub mod sunshine_api;
 pub mod tailscale;
 pub mod updater;
+pub mod wol;

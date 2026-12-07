@@ -16,6 +16,12 @@ pub struct PortableClientBundle {
     /// Host LAN IPv4 fallbacks so the exclusive code works seamlessly on both LAN and cross-internet.
     #[serde(default)]
     pub lan_ips: Vec<String>,
+    /// Optional Wake-on-LAN channel identifier for automatic cross-network WoL provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_channel_id: Option<String>,
+    /// Optional Wake-on-LAN channel secret embedded in private exclusive bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wol_channel_secret: Option<String>,
     pub security_warning: String,
 }
 
@@ -51,7 +57,19 @@ impl PortableClientBundle {
             tailscale_auth_key,
             access_password,
             lan_ips,
+            wol_channel_id: None,
+            wol_channel_secret: None,
             security_warning,
         }
+    }
+
+    pub fn with_wol_channel(
+        mut self,
+        wol_channel_id: Option<String>,
+        wol_channel_secret: Option<String>,
+    ) -> Self {
+        self.wol_channel_id = wol_channel_id;
+        self.wol_channel_secret = wol_channel_secret;
+        self
     }
 }

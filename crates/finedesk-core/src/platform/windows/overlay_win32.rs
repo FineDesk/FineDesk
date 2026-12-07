@@ -11,6 +11,11 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
     WaitForSingleObject,
 };
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+}
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAP_VIRTUAL_KEY_TYPE,
@@ -632,13 +637,115 @@ where
         });
 }
 
+/// Pure decision predicate for zombie cleanup:
+/// NEVER kills self, NEVER kills Session 0 (`--service` LocalSystem daemon),
+/// NEVER kills processes in a different Windows session, and NEVER kills `--service` or `--elevated-apply` helpers.
+fn is_killable_zombie_process(
+    pid: u32,
+    self_pid: u32,
+    session_id: u32,
+    self_session_id: u32,
+    command_line: Option<&str>,
+) -> bool {
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+    if session_id == 0 {
+        return false;
+    }
+    if self_session_id != 0 && session_id != self_session_id {
+        return false;
+    }
+    if let Some(cmd) = command_line {
+        let lower = cmd.to_ascii_lowercase();
+        if lower.contains("--service") || lower.contains("--elevated-apply") {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_same_session_zombie_pids(exe_name: &str, self_pid: u32, self_session_id: u32) -> Vec<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // Try CIM first so we inspect exact CommandLine (`--service`, `--elevated-apply`) + ProcessId.
+    let escaped = exe_name.replace('\'', "''");
+    let ps_script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='{}'\" | ForEach-Object {{ \"$($_.ProcessId)`t$($_.SessionId)`t$($_.CommandLine)\" }}",
+        escaped
+    );
+    if let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut pids = Vec::new();
+            for line in text.lines() {
+                let mut parts = line.splitn(3, '\t');
+                let Some(pid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+                    continue;
+                };
+                let cim_sid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let cmdline = parts.next();
+
+                let mut real_sid = 0u32;
+                let sid = if unsafe { ProcessIdToSessionId(pid, &mut real_sid) } != 0 {
+                    real_sid
+                } else {
+                    cim_sid
+                };
+                if is_killable_zombie_process(pid, self_pid, sid, self_session_id, cmdline) {
+                    pids.push(pid);
+                }
+            }
+            return pids;
+        }
+    }
+
+    // Fallback: tasklist CSV + ProcessIdToSessionId (never kills Session 0!)
+    let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {exe_name}")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split("\",\"").collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let pid_str = cols[1].trim_matches('"').trim();
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let mut sid = 0u32;
+        if unsafe { ProcessIdToSessionId(pid, &mut sid) } == 0 {
+            continue;
+        }
+        if is_killable_zombie_process(pid, self_pid, sid, self_session_id, None) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 /// Ensure only one interactive FineDesk GUI instance holds the WebView2 `EBWebView` data directory:
 /// - If no other instance exists -> acquires named mutex and returns `Some(guard)`.
 /// - If another instance is alive (wakeup event OR live/tray-hidden `FineDesk` window) ->
 ///   signals its native Tauri wakeup event + focuses its window when `activate_if_existing` is true,
 ///   and returns `None` (caller exits 0).
 /// - If a headless zombie process is stuck holding the mutex/WebView2 lock before setup ->
-///   cleans up the zombie after a short startup grace period so the new launch succeeds cleanly.
+///   cleans up ONLY interactive-session zombie GUI processes (strictly protecting Session 0
+///   `--service` and `--elevated-apply` helpers) so the new launch succeeds cleanly.
 pub fn acquire_single_instance_or_focus_existing(
     activate_if_existing: bool,
 ) -> Option<SingleInstanceGuard> {
@@ -680,7 +787,7 @@ pub fn acquire_single_instance_or_focus_existing(
     }
 
     // No visible/minimized FineDesk window exists after grace period -> headless zombie detected!
-    // Clean up same-named zombie process(es) other than self so WebView2 `0x800700AA` cannot block launch.
+    // Clean up ONLY same-session GUI zombie process(es); NEVER kill Session 0 `--service` or `--elevated-apply`.
     unsafe {
         let _ = CloseHandle(handle);
     }
@@ -688,11 +795,18 @@ pub fn acquire_single_instance_or_focus_existing(
         if let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) {
             use std::os::windows::process::CommandExt;
             let my_pid = std::process::id();
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/FI", &format!("PID ne {my_pid}"), "/IM", exe_name])
-                .creation_flags(0x0800_0000)
-                .output();
-            thread::sleep(Duration::from_millis(450));
+            let mut my_session_id = 0u32;
+            let _ = unsafe { ProcessIdToSessionId(my_pid, &mut my_session_id) };
+            let zombie_pids = find_same_session_zombie_pids(exe_name, my_pid, my_session_id);
+            for zpid in &zombie_pids {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &zpid.to_string()])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+            if !zombie_pids.is_empty() {
+                thread::sleep(Duration::from_millis(450));
+            }
         }
     }
 
@@ -741,5 +855,22 @@ mod tests {
             assert_eq!(inputs[4].Anonymous.ki.wVk, VK_RETURN);
             assert_eq!(inputs[12].Anonymous.ki.wVk, VK_RETURN);
         }
+    }
+
+    #[test]
+    fn zombie_cleanup_protects_session0_service_and_elevated_helpers() {
+        // Never kill self
+        assert!(!is_killable_zombie_process(100, 100, 1, 1, Some("FineDesk.exe")));
+        // Never kill Session 0 (`--service` daemon)
+        assert!(!is_killable_zombie_process(200, 100, 0, 1, Some("FineDesk.exe --service")));
+        assert!(!is_killable_zombie_process(201, 100, 0, 1, None));
+        // Never kill another user session
+        assert!(!is_killable_zombie_process(202, 100, 2, 1, Some("FineDesk.exe")));
+        // Never kill `--service` or `--elevated-apply` even if command line is probed in same session
+        assert!(!is_killable_zombie_process(203, 100, 1, 1, Some(r#""D:\FineDesk\FineDesk.exe" --service"#)));
+        assert!(!is_killable_zombie_process(204, 100, 1, 1, Some(r#""D:\FineDesk\FineDesk.exe" --elevated-apply "C:\plan.json""#)));
+        // Same-session headless GUI zombie IS eligible
+        assert!(is_killable_zombie_process(205, 100, 1, 1, Some(r#""D:\FineDesk\FineDesk.exe" --minimized"#)));
+        assert!(is_killable_zombie_process(206, 100, 1, 1, None));
     }
 }

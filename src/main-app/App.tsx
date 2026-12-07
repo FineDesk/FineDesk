@@ -6,6 +6,9 @@ import DualPaneFileManager from "./DualPaneFileManager";
 import { HostInviteModal } from "./TempInviteModals";
 import { UnifiedAddComputerModal } from "./UnifiedAddComputerModal";
 import { WanOnboardingModal } from "./WanOnboardingModal";
+import { DaemonServiceCard } from "./DaemonServiceCard";
+import { UpdateBadge, UpdateModal } from "./UpdateModal";
+import { WolWizardModal } from "./WolWizardModal";
 import {
   AlertTriangle,
   AppWindow,
@@ -64,11 +67,13 @@ import {
   allowPairingBridgeFirewall,
   applySilentEngineMode,
   bindSunshineCredentials,
-  checkAppUpdate,
+  checkAppUpdateV2,
   clearSavedPeerPassword,
   closeOverlayPreview,
   decideIncomingPairRequest,
   disconnectIncomingHostSession,
+  dismissUpdatePush,
+  downloadAndInstallUpdate,
   encodePortableShareCode,
   exportDiagnosticsZip,
   exportPortableBundle,
@@ -87,10 +92,12 @@ import {
   getSavedHostWanAuthKey,
   getSavedPeerPasswordHosts,
   getTempInviteStatus,
+  getUpdateState,
   getWindowsAutostartStatus,
   inspectLocalPaths,
   installMoonlightFromLocalZip,
   installMoonlightOnline,
+  installReadyUpdate,
   installVbcableVirtualMic,
   isStreamActive,
   joinTailscaleWithAuthKey,
@@ -127,11 +134,12 @@ import {
   startAuthKeyClipboardWatch,
   stopActiveStream,
   stopAuthKeyClipboardWatch,
+  syncDaemonServiceConfig,
   testRelayConnection,
   updateHostAccessPassword,
+  wakeDeviceWol,
 } from "../shared/api";
 import type {
-  AppUpdateCheckResult,
   AudioEnvironmentStatus,
   AutoStartStatus,
   CapturedAuthKeyEvent,
@@ -166,6 +174,8 @@ import type {
   TailscalePingResult,
   TailscaleResumeOutcome,
   TempInviteView,
+  UpdateStateSnapshot,
+  WolWakeResult,
 } from "../shared/types";
 
 type PageView = "home" | "diagnostics";
@@ -390,32 +400,87 @@ export default function App() {
   const [installingRuntime, setInstallingRuntime] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgressEvent | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  const [appUpdateInfo, setAppUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateStateSnapshot | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateStagingPath, setUpdateStagingPath] = useState<string | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [showWolWizard, setShowWolWizard] = useState(false);
+  const [wakingIp, setWakingIp] = useState<string | null>(null);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void checkAppUpdate()
-        .then((res) => {
-          if (res.update_available) {
-            setAppUpdateInfo(res);
-          }
-        })
-        .catch(() => {});
-    }, 6000);
-    return () => window.clearTimeout(timer);
+    let active = true;
+    void getUpdateState()
+      .then((snap) => {
+        if (!active) return;
+        setUpdateState(snap);
+        if (snap.popup_visible && snap.update_available) {
+          setShowUpdateModal(true);
+        }
+      })
+      .catch(() => {});
+
+    const unlistenUpdatePromise = listen<UpdateStateSnapshot>("app://update-state", (ev) => {
+      if (!active) return;
+      setUpdateState(ev.payload);
+      if (ev.payload.popup_visible && ev.payload.update_available) {
+        setShowUpdateModal(true);
+      }
+    });
+
+    const unlistenWolPromise = listen<WolWakeResult>("wol://woke-target", (ev) => {
+      if (!active) return;
+      showToast(`代唤醒助手：${ev.payload.message}`);
+    });
+
+    return () => {
+      active = false;
+      void unlistenUpdatePromise.then((fn) => fn());
+      void unlistenWolPromise.then((fn) => fn());
+    };
   }, []);
 
   async function handleManualUpdateCheck() {
     setCheckingUpdate(true);
     try {
-      const res = await checkAppUpdate();
-      setAppUpdateInfo(res);
-      showToast(res.detail, res.status === "offline");
+      const snap = await checkAppUpdateV2(true);
+      setUpdateState(snap);
+      if (snap.update_available) {
+        setShowUpdateModal(true);
+      } else {
+        showToast(snap.detail, snap.stage === "error");
+      }
     } catch (err) {
       showToast(`检查更新失败：${String(err)}`, true);
     } finally {
       setCheckingUpdate(false);
+    }
+  }
+
+  async function handleWakeDevice(card: DeviceCard) {
+    const mac = card.mac_address?.trim();
+    if (!mac) {
+      showToast("该设备尚未记录网卡 MAC 地址，请先填写 MAC 或打开「远程开机向导」", true);
+      openAddDeviceDialog(card);
+      return;
+    }
+    setWakingIp(card.tailscale_ip);
+    try {
+      const res = await wakeDeviceWol({
+        macAddress: mac,
+        targetName: card.name,
+        lanIp: card.lan_ip ?? card.tailscale_ip,
+        subnetMask: card.subnet_mask ?? null,
+        wolBroadcastIp: card.wol_broadcast_ip ?? null,
+        wolPort: card.wol_port ?? null,
+        wolRelayEnabled: Boolean(card.wol_relay_enabled),
+        wolChannelId: card.wol_channel_id ?? null,
+      });
+      showToast(res.message);
+    } catch (err) {
+      showToast(`远程开机失败：${String(err)}`, true);
+    } finally {
+      setWakingIp(null);
     }
   }
 
@@ -429,6 +494,10 @@ export default function App() {
   const [newIp, setNewIp] = useState("");
   const [newMaxHz, setNewMaxHz] = useState("120");
   const [newPreferWindowed, setNewPreferWindowed] = useState(false);
+  const [newMacAddress, setNewMacAddress] = useState("");
+  const [newSubnetMask, setNewSubnetMask] = useState("");
+  const [newWolBroadcastIp, setNewWolBroadcastIp] = useState("");
+  const [newWolRelayEnabled, setNewWolRelayEnabled] = useState(false);
 
   // P0 8-Digit Blind Mailbox + P1 Lock-Free Clipboard Auto-Capture state
   const [relaySettings, setRelaySettings] = useState<RelaySettings>({
@@ -989,12 +1058,20 @@ export default function App() {
       setNewIp(existing.tailscale_ip);
       setNewMaxHz(String(existing.host_max_refresh_hz));
       setNewPreferWindowed(Boolean(existing.prefer_windowed));
+      setNewMacAddress(existing.mac_address ?? "");
+      setNewSubnetMask(existing.subnet_mask ?? "");
+      setNewWolBroadcastIp(existing.wol_broadcast_ip ?? "");
+      setNewWolRelayEnabled(Boolean(existing.wol_relay_enabled));
     } else {
       setEditingCard(null);
       setNewName("");
       setNewIp("");
       setNewMaxHz("120");
       setNewPreferWindowed(false);
+      setNewMacAddress("");
+      setNewSubnetMask("");
+      setNewWolBroadcastIp("");
+      setNewWolRelayEnabled(false);
     }
     setShowAddModal(true);
   };
@@ -1013,6 +1090,10 @@ export default function App() {
           host_max_refresh_hz: hz,
           target_fps: hz,
           prefer_windowed: newPreferWindowed,
+          mac_address: newMacAddress.trim() || null,
+          subnet_mask: newSubnetMask.trim() || null,
+          wol_broadcast_ip: newWolBroadcastIp.trim() || null,
+          wol_relay_enabled: newWolRelayEnabled,
         }
       : {
           id: `dev-${Date.now()}`,
@@ -1027,6 +1108,11 @@ export default function App() {
           yuv444: true,
           rdp_fallback_enabled: true,
           prefer_windowed: newPreferWindowed,
+          mac_address: newMacAddress.trim() || null,
+          lan_ip: ip,
+          subnet_mask: newSubnetMask.trim() || null,
+          wol_broadcast_ip: newWolBroadcastIp.trim() || null,
+          wol_relay_enabled: newWolRelayEnabled,
         };
 
     const next = [
@@ -1932,20 +2018,19 @@ export default function App() {
             </button>
           )}
 
-          {appUpdateInfo?.update_available && appUpdateInfo.latest_version && (
-            <button
-              onClick={() =>
-                void openExternalUrl(appUpdateInfo.release_url).catch((err) =>
-                  showToast(String(err), true),
-                )
-              }
-              title={`发现新版本 v${appUpdateInfo.latest_version}，点击前往 GitHub Releases 下载`}
-              className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-1 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-500"
-            >
-              <Sparkles className="h-3 w-3" />
-              新版本 v{appUpdateInfo.latest_version}
-            </button>
+          {updateState && (
+            <UpdateBadge state={updateState} onClick={() => setShowUpdateModal(true)} />
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowWolWizard(true)}
+            title="远程遥控开机（WoL）检测向导与跨网代唤醒通道配置"
+            className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:border-blue-300 hover:bg-blue-50/60 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-500/40 dark:hover:text-sky-300"
+          >
+            <Power className="h-3.5 w-3.5 text-blue-500" />
+            远程开机
+          </button>
 
           <button
             onClick={() => setShowWanModal(true)}
@@ -2475,6 +2560,24 @@ export default function App() {
                         </div>
 
                         <button
+                          disabled={isSelf || wakingIp === item.card.tailscale_ip}
+                          onClick={() => void handleWakeDevice(item.card)}
+                          title={
+                            isSelf
+                              ? "当前卡片指向本机"
+                              : item.card.mac_address
+                                ? `远程遥控开机 (${item.card.mac_address})`
+                                : "设置 MAC 地址以启用远程开机"
+                          }
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-amber-300 hover:bg-amber-50/50 hover:text-amber-700 disabled:cursor-not-allowed disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-amber-500/40 dark:hover:text-amber-300"
+                        >
+                          <Power
+                            className={`h-3.5 w-3.5 ${wakingIp === item.card.tailscale_ip ? "animate-pulse text-amber-500" : ""}`}
+                          />
+                          {wakingIp === item.card.tailscale_ip ? "唤醒中" : "远程开机"}
+                        </button>
+
+                        <button
                           disabled={isSelf}
                           onClick={() => openChatDrawer(item.card.tailscale_ip, item.card.name)}
                           title={
@@ -2564,11 +2667,21 @@ export default function App() {
                               onClick={(e) => e.stopPropagation()}
                               className="absolute right-0 top-10 z-30 w-44 rounded-xl border border-slate-200 bg-white p-1.5 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900"
                             >
-                              <button
-                                onClick={() => {
-                                  setOpenMenuIp(null);
-                                  void handlePingDevice(item.card.tailscale_ip);
-                                }}
+                                <button
+                                  onClick={() => {
+                                    setOpenMenuIp(null);
+                                    void handleWakeDevice(item.card);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Power className="h-3.5 w-3.5 text-amber-500" />
+                                  远程遥控开机 (WoL)
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    setOpenMenuIp(null);
+                                    void handlePingDevice(item.card.tailscale_ip);
+                                  }}
                                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                               >
                                 <Radio className="h-3.5 w-3.5 text-emerald-500" />
@@ -2921,6 +3034,17 @@ export default function App() {
                 </div>
               </div>
             </div>
+
+            {/* R1: Windows Session 0 Pre-Login Daemon Service Guard */}
+            <DaemonServiceCard
+              darkMode={darkMode}
+              onShowToast={showToast}
+              onStatusChanged={() => {
+                void getWindowsAutostartStatus()
+                  .then(setAutoStartStatus)
+                  .catch(() => {});
+              }}
+            />
 
             {/* Host Auto-Mute During Remote Session Card */}
             <div className="rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
@@ -3668,7 +3792,7 @@ export default function App() {
                         关于 FineDesk 与开源许可
                       </span>
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                        v{appUpdateInfo?.current_version ?? "0.1.0"}
+                        v{updateState?.current_version ?? "0.2.0"}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -3680,6 +3804,14 @@ export default function App() {
                       >
                         <RefreshCw className={`h-3 w-3 ${checkingUpdate ? "animate-spin" : ""}`} />
                         {checkingUpdate ? "检查中..." : "检查更新"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowWolWizard(true)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <Power className="h-3 w-3 text-blue-500" />
+                        WoL 向导
                       </button>
                       <button
                         type="button"
@@ -3707,26 +3839,22 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                  {appUpdateInfo && (
+                  {updateState && updateState.stage !== "idle" && (
                     <div
                       className={`mt-2.5 flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px] ${
-                        appUpdateInfo.update_available
+                        updateState.update_available
                           ? "bg-blue-50 text-blue-800 dark:bg-blue-500/15 dark:text-blue-200"
                           : "bg-slate-50 text-slate-600 dark:bg-slate-800/80 dark:text-slate-300"
                       }`}
                     >
-                      <span>{appUpdateInfo.detail}</span>
-                      {appUpdateInfo.update_available && (
+                      <span>{updateState.detail}</span>
+                      {updateState.update_available && (
                         <button
                           type="button"
-                          onClick={() =>
-                            void openExternalUrl(appUpdateInfo.release_url).catch((err) =>
-                              showToast(String(err), true),
-                            )
-                          }
+                          onClick={() => setShowUpdateModal(true)}
                           className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1 font-semibold text-white hover:bg-blue-500"
                         >
-                          前往下载
+                          查看与一键更新
                         </button>
                       )}
                     </div>
@@ -4643,6 +4771,50 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                    网卡 MAC（可选 · 远程开机）
+                  </label>
+                  <input
+                    value={newMacAddress}
+                    onChange={(e) => setNewMacAddress(e.target.value)}
+                    placeholder="AA:BB:CC:DD:EE:FF"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                    子网掩码 / 前缀（可选）
+                  </label>
+                  <input
+                    value={newSubnetMask}
+                    onChange={(e) => setNewSubnetMask(e.target.value)}
+                    placeholder="255.255.255.0 或 24"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                  定向广播 IP（可选，留空按子网自动计算）
+                </label>
+                <input
+                  value={newWolBroadcastIp}
+                  onChange={(e) => setNewWolBroadcastIp(e.target.value)}
+                  placeholder="例如：192.168.1.255"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                />
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={newWolRelayEnabled}
+                  onChange={(e) => setNewWolRelayEnabled(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>离线时允许通过跨网盲信箱代唤醒</span>
+              </label>
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <button
@@ -4695,6 +4867,81 @@ export default function App() {
           }}
           onShowToast={showToast}
           onClose={() => setShowUnifiedAddModal(false)}
+        />
+      )}
+
+      {/* Modal: Push Update & One-Click SHA-256 Installer (R2) */}
+      {showUpdateModal && updateState && (
+        <UpdateModal
+          state={updateState}
+          busy={updateBusy}
+          stagingPath={updateStagingPath}
+          onCheckAgain={async () => {
+            setUpdateBusy(true);
+            try {
+              const snap = await checkAppUpdateV2(true);
+              setUpdateState(snap);
+            } catch (err) {
+              showToast(String(err), true);
+            } finally {
+              setUpdateBusy(false);
+            }
+          }}
+          onDownloadAndInstall={async () => {
+            setUpdateBusy(true);
+            try {
+              const out = await downloadAndInstallUpdate();
+              if (out.staging_path) {
+                setUpdateStagingPath(out.staging_path);
+              }
+              showToast(out.message);
+            } catch (err) {
+              showToast(String(err), true);
+            } finally {
+              setUpdateBusy(false);
+            }
+          }}
+          onInstallReady={async () => {
+            setUpdateBusy(true);
+            try {
+              const out = await installReadyUpdate();
+              if (out.staging_path) {
+                setUpdateStagingPath(out.staging_path);
+              }
+              showToast(out.message);
+            } catch (err) {
+              showToast(String(err), true);
+            } finally {
+              setUpdateBusy(false);
+            }
+          }}
+          onDismissPush={async (version) => {
+            try {
+              const snap = await dismissUpdatePush(version ?? null);
+              setUpdateState(snap);
+            } catch {
+              // ignore
+            }
+            setShowUpdateModal(false);
+          }}
+          onOpenReleasePage={async (url) => {
+            await openExternalUrl(url).catch((err) => showToast(String(err), true));
+          }}
+          onRevealStaging={async (path) => {
+            await revealFileInExplorer(path).catch((err) => showToast(String(err), true));
+          }}
+          onClose={() => setShowUpdateModal(false)}
+        />
+      )}
+
+      {/* Modal: BIOS/NIC WoL Wizard & Cross-Network Relay Channels (R3) */}
+      {showWolWizard && (
+        <WolWizardModal
+          onShowToast={showToast}
+          onClose={() => {
+            setShowWolWizard(false);
+            void syncDaemonServiceConfig().catch(() => {});
+          }}
         />
       )}
 

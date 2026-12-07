@@ -384,6 +384,8 @@ pub struct PairingBridgeState {
     pub fail_tracker: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     pub receive_dir: Mutex<PathBuf>,
     pub temp_invite: Mutex<Option<TempInviteSession>>,
+    pub wol_channels: Mutex<Vec<crate::engines::wol::WolChannelSecretEntry>>,
+    pub wol_replay_cache: Mutex<crate::engines::wol::WolReplayCache>,
     invite_listener: Mutex<Option<InviteListener>>,
     mutual_trust_listener: Mutex<Option<MutualTrustListener>>,
 }
@@ -397,9 +399,24 @@ impl PairingBridgeState {
             fail_tracker: Mutex::new(HashMap::new()),
             receive_dir: Mutex::new(default_received_files_dir()),
             temp_invite: Mutex::new(None),
+            wol_channels: Mutex::new(Vec::new()),
+            wol_replay_cache: Mutex::new(crate::engines::wol::WolReplayCache::default()),
             invite_listener: Mutex::new(None),
             mutual_trust_listener: Mutex::new(None),
         }
+    }
+
+    pub fn set_wol_channels(&self, channels: Vec<crate::engines::wol::WolChannelSecretEntry>) {
+        if let Ok(mut g) = self.wol_channels.lock() {
+            *g = channels;
+        }
+    }
+
+    pub fn get_wol_channels(&self) -> Vec<crate::engines::wol::WolChannelSecretEntry> {
+        self.wol_channels
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_mutual_trust_listener<F>(&self, cb: F)
@@ -758,30 +775,69 @@ where
     G: Fn(IncomingFileReceived) + Send + Sync + 'static,
     H: Fn(IncomingChatMessage) + Send + Sync + 'static,
 {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_pairing_bridge_listener_with_shutdown(
+        bind_addr,
+        state,
+        on_incoming_approval,
+        on_file_received,
+        on_chat_received,
+        rx,
+    )
+    .await
+}
+
+/// Start pairing bridge listener with an explicit `watch::Receiver<bool>` shutdown signal
+/// so Session 0 `FineDeskService` can stop `:47995` and release the socket before Tray UI handover.
+pub async fn run_pairing_bridge_listener_with_shutdown<F, G, H>(
+    bind_addr: SocketAddr,
+    state: Arc<PairingBridgeState>,
+    on_incoming_approval: Arc<F>,
+    on_file_received: Arc<G>,
+    on_chat_received: Arc<H>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    F: Fn(IncomingPairApproval) + Send + Sync + 'static,
+    G: Fn(IncomingFileReceived) + Send + Sync + 'static,
+    H: Fn(IncomingChatMessage) + Send + Sync + 'static,
+{
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("绑定内网配对与传文件服务 {bind_addr} 失败: {e}"))?;
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
+        tokio::select! {
+            accept_res = listener.accept() => {
+                let (stream, peer) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
 
-        let allow_lan = state.get_config().allow_lan_pairing;
-        if !is_allowed_peer(peer.ip(), allow_lan) {
-            drop(stream);
-            continue;
+                let allow_lan = state.get_config().allow_lan_pairing;
+                if !is_allowed_peer(peer.ip(), allow_lan) {
+                    drop(stream);
+                    continue;
+                }
+
+                let st = state.clone();
+                let cb_pair = on_incoming_approval.clone();
+                let cb_file = on_file_received.clone();
+                let cb_chat = on_chat_received.clone();
+                tokio::spawn(async move {
+                    let _ = handle_http_connection(stream, peer, st, cb_pair, cb_file, cb_chat).await;
+                });
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
-
-        let st = state.clone();
-        let cb_pair = on_incoming_approval.clone();
-        let cb_file = on_file_received.clone();
-        let cb_chat = on_chat_received.clone();
-        tokio::spawn(async move {
-            let _ = handle_http_connection(stream, peer, st, cb_pair, cb_file, cb_chat).await;
-        });
     }
+
+    drop(listener);
+    Ok(())
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -923,6 +979,7 @@ where
             handle_clipboard_pull_request(body, peer.ip(), &state).await
         }
         ("POST", "/v1/mutual-trust") => handle_mutual_trust_request(body, peer.ip(), &state),
+        ("POST", "/v1/wol-relay") => handle_wol_relay_request(body, peer.ip(), &state).await,
         ("GET", "/v1/audio-status") => {
             let st = tokio::task::spawn_blocking(crate::platform::probe_audio_environment)
                 .await
@@ -2648,6 +2705,256 @@ pub async fn send_remote_mutual_trust_on_port(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WolDirectRelayRequest {
+    #[serde(default)]
+    pub access_password: Option<String>,
+    #[serde(default)]
+    pub target_mac: Option<String>,
+    #[serde(default)]
+    pub broadcast_ip: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub slot_id: Option<String>,
+    #[serde(default)]
+    pub envelope: Option<crate::engines::relay::RelayCipherEnvelope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WolDirectRelayResponse {
+    pub status: String, // "ok" | "rejected" | "error"
+    pub target_mac: Option<String>,
+    #[serde(default)]
+    pub destinations: Vec<String>,
+    pub message: String,
+}
+
+async fn handle_wol_relay_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: WolDirectRelayRequest = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&WolDirectRelayResponse {
+                    status: "error".into(),
+                    target_mac: None,
+                    destinations: vec![],
+                    message: "无效的 WoL 代唤醒请求 JSON".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&WolDirectRelayResponse {
+                status: "rejected".into(),
+                target_mac: None,
+                destinations: vec![],
+                message: "鉴权失败次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let (mac_str, bcast_str, port) = if let Some(pwd) = payload
+        .access_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(
+            state.authenticate_password(pwd, peer_ip),
+            PasswordAuthKind::Permanent
+        ) {
+            state.record_auth_failure(peer_ip);
+            return (
+                "403 Forbidden",
+                serde_json::to_string(&WolDirectRelayResponse {
+                    status: "rejected".into(),
+                    target_mac: None,
+                    destinations: vec![],
+                    message: "仅限本机固定连接密码（拒绝临时邀请码或无效密码）发起直连 WoL 代理".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+        state.clear_auth_failure(peer_ip);
+        let Some(mac) = payload
+            .target_mac
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&WolDirectRelayResponse {
+                    status: "error".into(),
+                    target_mac: None,
+                    destinations: vec![],
+                    message: "缺少 target_mac 参数".into(),
+                })
+                .unwrap_or_default(),
+            );
+        };
+        (
+            mac,
+            payload.broadcast_ip.clone(),
+            payload.port.unwrap_or(crate::engines::wol::DEFAULT_WOL_PORT),
+        )
+    } else if let (Some(slot_id), Some(envelope)) = (
+        payload
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        payload.envelope.as_ref(),
+    ) {
+        let channels = state.get_wol_channels();
+        let local_macs = tokio::task::spawn_blocking(crate::platform::detect_local_physical_macs)
+            .await
+            .unwrap_or_default();
+        let dec_res = {
+            let Ok(mut cache) = state.wol_replay_cache.lock() else {
+                return (
+                    "500 Internal Server Error",
+                    serde_json::to_string(&WolDirectRelayResponse {
+                        status: "error".into(),
+                        target_mac: None,
+                        destinations: vec![],
+                        message: "防重放缓存锁异常".into(),
+                    })
+                    .unwrap_or_default(),
+                );
+            };
+            crate::engines::wol::verify_and_decrypt_direct_wol_envelope(
+                &channels,
+                slot_id,
+                envelope,
+                &local_macs,
+                &mut cache,
+                unix_now_secs(),
+            )
+        };
+        match dec_res {
+            Ok(cmd) => {
+                state.clear_auth_failure(peer_ip);
+                (cmd.target_mac, cmd.broadcast_ip, cmd.port)
+            }
+            Err(err) => {
+                state.record_auth_failure(peer_ip);
+                return (
+                    "403 Forbidden",
+                    serde_json::to_string(&WolDirectRelayResponse {
+                        status: "rejected".into(),
+                        target_mac: None,
+                        destinations: vec![],
+                        message: err,
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+        }
+    } else {
+        state.record_auth_failure(peer_ip);
+        return (
+            "401 Unauthorized",
+            serde_json::to_string(&WolDirectRelayResponse {
+                status: "rejected".into(),
+                target_mac: None,
+                destinations: vec![],
+                message: "缺少 access_password 或 WoL 加密通道信封".into(),
+            })
+            .unwrap_or_default(),
+        );
+    };
+
+    let mac_bytes = match crate::engines::wol::parse_mac_address(&mac_str) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&WolDirectRelayResponse {
+                    status: "error".into(),
+                    target_mac: Some(mac_str),
+                    destinations: vec![],
+                    message: e,
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+    let formatted_mac = crate::engines::wol::format_mac_address(&mac_bytes);
+    let broadcast_ip = bcast_str
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<Ipv4Addr>().ok());
+    let local_lan_ips: Vec<Ipv4Addr> = tokio::task::spawn_blocking(crate::platform::detect_local_lan_ipv4s)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .collect();
+
+    match crate::engines::wol::wake_lan_direct(&mac_bytes, broadcast_ip, port, &local_lan_ips) {
+        Ok(routes) => (
+            "200 OK",
+            serde_json::to_string(&WolDirectRelayResponse {
+                status: "ok".into(),
+                target_mac: Some(formatted_mac),
+                destinations: routes,
+                message: "已通过直连节点代理发送 102 字节 Magic Packet".into(),
+            })
+            .unwrap_or_default(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            serde_json::to_string(&WolDirectRelayResponse {
+                status: "error".into(),
+                target_mac: Some(formatted_mac),
+                destinations: vec![],
+                message: err,
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+pub async fn send_direct_wol_relay_on_port(
+    host_ip: &str,
+    port: u16,
+    req: &WolDirectRelayRequest,
+) -> Result<WolDirectRelayResponse, String> {
+    let client = build_bridge_client(5)?;
+    let url = format!("http://{}:{}/v1/wol-relay", host_ip.trim(), port);
+    let body = serde_json::to_string(req).map_err(|e| format!("序列化 WoL 代理请求失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("发送直连 WoL 代理请求失败: {e}"))?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let parsed: WolDirectRelayResponse =
+        serde_json::from_str(&raw).map_err(|_| format!("HTTP {status}"))?;
+    if status.is_success() && parsed.status == "ok" {
+        Ok(parsed)
+    } else {
+        Err(parsed.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3436,5 +3743,197 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fm_root);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wol_relay_endpoint_enforces_auth_rate_limit_and_shutdown() {
+        use crate::engines::wol::{
+            WolChannelRole, WolChannelSecretEntry, WolRelayCommand, build_magic_packet,
+            encrypt_wol_command,
+        };
+        use tokio::net::UdpSocket as TokioUdpSocket;
+
+        let mut cfg = HostPairingConfig::default();
+        cfg.access_password = "778899".into();
+        let state = Arc::new(PairingBridgeState::new("lan-helper".into(), cfg));
+
+        let target_mac = "02:00:00:AA:BB:CC";
+        let channel_secret = "direct-wol-channel-secret-2026";
+        state.set_wol_channels(vec![WolChannelSecretEntry {
+            channel_id: "ch-direct-01".into(),
+            label: "LAN".into(),
+            secret_dpapi: channel_secret.into(),
+            relay_url: None,
+            role: WolChannelRole::HelperOnly,
+            lan_subnet_cidr: None,
+            helper_target_macs: vec![target_mac.into()],
+        }]);
+        let temp_inv = state.create_temp_invite(30, true);
+
+        let rx_sock = TokioUdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = rx_sock.local_addr().unwrap().port();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_addr = probe_listener.local_addr().unwrap();
+        let port = bridge_addr.port();
+        drop(probe_listener);
+
+        let st_clone = state.clone();
+        let srv = tokio::spawn(async move {
+            let cb_pair = Arc::new(|_req: IncomingPairApproval| {});
+            let cb_file = Arc::new(|_ev: IncomingFileReceived| {});
+            let cb_chat = Arc::new(|_msg: IncomingChatMessage| {});
+            let _ = run_pairing_bridge_listener_with_shutdown(
+                bridge_addr,
+                st_clone,
+                cb_pair,
+                cb_file,
+                cb_chat,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        // Wait briefly for listener bind
+        for _ in 0..20 {
+            if probe_remote_bridge_on_port("127.0.0.1", port).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 1. Reject temp invite password
+        let temp_res = send_direct_wol_relay_on_port(
+            "127.0.0.1",
+            port,
+            &WolDirectRelayRequest {
+                access_password: Some(temp_inv.temp_password.clone()),
+                target_mac: Some(target_mac.into()),
+                broadcast_ip: Some("127.0.0.1".into()),
+                port: Some(udp_port),
+                slot_id: None,
+                envelope: None,
+            },
+        )
+        .await;
+        assert!(temp_res.is_err());
+
+        // 2. Permanent password succeeds and emits exact 102-byte Magic Packet
+        let perm_res = send_direct_wol_relay_on_port(
+            "127.0.0.1",
+            port,
+            &WolDirectRelayRequest {
+                access_password: Some("778899".into()),
+                target_mac: Some(target_mac.into()),
+                broadcast_ip: Some("127.0.0.1".into()),
+                port: Some(udp_port),
+                slot_id: None,
+                envelope: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(perm_res.status, "ok");
+
+        let mut buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), rx_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 102);
+        assert_eq!(
+            &buf[..n],
+            &build_magic_packet(&[0x02, 0x00, 0x00, 0xAA, 0xBB, 0xCC])
+        );
+
+        // 3. Valid WolChannel cipher envelope succeeds, and replay is rejected
+        let cmd = WolRelayCommand {
+            v: 1,
+            request_id: "direct-req-001".into(),
+            target_mac: target_mac.into(),
+            target_name: "Office-PC".into(),
+            broadcast_ip: Some("127.0.0.1".into()),
+            port: udp_port,
+            issued_at_unix: unix_now_secs(),
+            sender_name: "Laptop".into(),
+        };
+        let (slot_id, env) = encrypt_wol_command(channel_secret, &cmd, 120).unwrap();
+
+        let env_res = send_direct_wol_relay_on_port(
+            "127.0.0.1",
+            port,
+            &WolDirectRelayRequest {
+                access_password: None,
+                target_mac: None,
+                broadcast_ip: None,
+                port: None,
+                slot_id: Some(slot_id.clone()),
+                envelope: Some(env.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(env_res.status, "ok");
+
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(2), rx_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n2, 102);
+
+        // Replay MUST be rejected
+        let replay_res = send_direct_wol_relay_on_port(
+            "127.0.0.1",
+            port,
+            &WolDirectRelayRequest {
+                access_password: None,
+                target_mac: None,
+                broadcast_ip: None,
+                port: None,
+                slot_id: Some(slot_id),
+                envelope: Some(env),
+            },
+        )
+        .await;
+        assert!(replay_res.is_err());
+
+        // 4. Repeated bad auth attempts trigger 429 rate limit
+        for _ in 0..4 {
+            let _ = send_direct_wol_relay_on_port(
+                "127.0.0.1",
+                port,
+                &WolDirectRelayRequest {
+                    access_password: Some("000000".into()),
+                    target_mac: Some(target_mac.into()),
+                    broadcast_ip: Some("127.0.0.1".into()),
+                    port: Some(udp_port),
+                    slot_id: None,
+                    envelope: None,
+                },
+            )
+            .await;
+        }
+        let rl = send_direct_wol_relay_on_port(
+            "127.0.0.1",
+            port,
+            &WolDirectRelayRequest {
+                access_password: Some("000000".into()),
+                target_mac: Some(target_mac.into()),
+                broadcast_ip: Some("127.0.0.1".into()),
+                port: Some(udp_port),
+                slot_id: None,
+                envelope: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(rl.contains("次数过多"));
+
+        // 5. Shutdown signal cleanly releases bound port so another listener can immediately rebind
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        let rebound = TcpListener::bind(bridge_addr).await;
+        assert!(rebound.is_ok(), "listener port must be released after shutdown");
     }
 }

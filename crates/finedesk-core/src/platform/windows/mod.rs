@@ -10,4 +10,6 @@ pub mod network;
 pub mod overlay_win32;
 pub mod proxy;
 pub mod service;
+pub mod service_manager;
 pub mod uac;
+pub mod wol_probe;

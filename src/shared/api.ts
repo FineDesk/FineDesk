@@ -6,6 +6,8 @@ import type {
   AutoStartStatus,
   ChatMessage,
   ClientPreferences,
+  CreateWolInviteResult,
+  DaemonCombinedStatusView,
   DeviceCard,
   DiagnosticExportResult,
   EngineTrayStatusView,
@@ -16,7 +18,9 @@ import type {
   HostPairingStatusView,
   HostSetupOverview,
   ImportShareCodeResult,
+  ImportWolInviteResult,
   IncomingFileReceived,
+  InstallExecutionOutcome,
   MicPassthroughState,
   MoonlightRuntimeStatus,
   OneClickHostResult,
@@ -29,6 +33,7 @@ import type {
   RelaySettings,
   RemoteTypeTextResponse,
   RestoreHostResult,
+  ServiceInstallAction,
   ShortCodeClaimResult,
   ShortCodeDepositResult,
   SmartConnectResult,
@@ -39,6 +44,13 @@ import type {
   TailscaleResumeOutcome,
   TailscaleStatus,
   TempInviteView,
+  UpdateStateSnapshot,
+  WolChannelRole,
+  WolChannelUpsert,
+  WolConfigView,
+  WolReadinessReport,
+  WolSelfTestResult,
+  WolWakeResult,
 } from "./types";
 
 export function runPreflight(): Promise<PreflightReport> {
@@ -644,4 +656,129 @@ export function fmDownloadFromRemoteDir(
 
 export function checkAppUpdate(): Promise<AppUpdateCheckResult> {
   return invoke<AppUpdateCheckResult>("check_app_update");
+}
+
+// R1: Session 0 Daemon Service
+export function getDaemonServiceStatus(): Promise<DaemonCombinedStatusView> {
+  return invoke<DaemonCombinedStatusView>("get_daemon_service_status");
+}
+
+export function setWindowsServiceDaemon(
+  action: ServiceInstallAction,
+): Promise<DaemonCombinedStatusView> {
+  return invoke<DaemonCombinedStatusView>("set_windows_service_daemon", { action });
+}
+
+export function syncDaemonServiceConfig(): Promise<void> {
+  return invoke<void>("sync_daemon_service_config");
+}
+
+// R2: Auto-Updater
+export function getUpdateState(): Promise<UpdateStateSnapshot> {
+  return invoke<UpdateStateSnapshot>("get_update_state");
+}
+
+export function checkAppUpdateV2(manual = true): Promise<UpdateStateSnapshot> {
+  return invoke<UpdateStateSnapshot>("check_app_update_v2", { manual });
+}
+
+export function downloadAndInstallUpdate(): Promise<InstallExecutionOutcome> {
+  return invoke<InstallExecutionOutcome>("download_and_install_update");
+}
+
+export function installReadyUpdate(): Promise<InstallExecutionOutcome> {
+  return invoke<InstallExecutionOutcome>("install_ready_update");
+}
+
+export function dismissUpdatePush(
+  version: string | null = null,
+): Promise<UpdateStateSnapshot> {
+  return invoke<UpdateStateSnapshot>("dismiss_update_push", { version });
+}
+
+// R3: Wake-on-LAN
+export function getWolConfig(): Promise<WolConfigView> {
+  return invoke<WolConfigView>("get_wol_config");
+}
+
+export function saveWolConfig(
+  helperEnabled: boolean,
+  helperPollIntervalSecs: number,
+  channels: WolChannelUpsert[],
+): Promise<WolConfigView> {
+  return invoke<WolConfigView>("save_wol_config", {
+    helperEnabled,
+    helperPollIntervalSecs,
+    channels,
+  });
+}
+
+export function createWolChannelInvite(
+  label: string,
+  targetMacs: string[],
+  relayUrlOverride: string | null = null,
+  role: WolChannelRole | null = null,
+): Promise<CreateWolInviteResult> {
+  return invoke<CreateWolInviteResult>("create_wol_channel_invite", {
+    label,
+    targetMacs,
+    relayUrlOverride,
+    role,
+  });
+}
+
+export function importWolChannelInvite(
+  rawInvite: string,
+  role: WolChannelRole | null = null,
+  helperTargetMacs: string[] | null = null,
+  lanSubnetCidr: string | null = null,
+): Promise<ImportWolInviteResult> {
+  return invoke<ImportWolInviteResult>("import_wol_channel_invite", {
+    rawInvite,
+    role,
+    helperTargetMacs,
+    lanSubnetCidr,
+  });
+}
+
+export function runWolReadinessWizard(): Promise<WolReadinessReport> {
+  return invoke<WolReadinessReport>("run_wol_readiness_wizard");
+}
+
+export function disableWindowsFastStartup(): Promise<WolReadinessReport> {
+  return invoke<WolReadinessReport>("disable_windows_fast_startup");
+}
+
+export function wakeDeviceWol(params: {
+  macAddress: string;
+  targetName?: string | null;
+  lanIp?: string | null;
+  subnetMask?: string | null;
+  wolBroadcastIp?: string | null;
+  wolPort?: number | null;
+  wolRelayEnabled?: boolean | null;
+  wolChannelId?: string | null;
+  forceRelay?: boolean | null;
+}): Promise<WolWakeResult> {
+  return invoke<WolWakeResult>("wake_device_wol", {
+    macAddress: params.macAddress,
+    targetName: params.targetName ?? null,
+    lanIp: params.lanIp ?? null,
+    subnetMask: params.subnetMask ?? null,
+    wolBroadcastIp: params.wolBroadcastIp ?? null,
+    wolPort: params.wolPort ?? null,
+    wolRelayEnabled: params.wolRelayEnabled ?? null,
+    wolChannelId: params.wolChannelId ?? null,
+    forceRelay: params.forceRelay ?? null,
+  });
+}
+
+export function testWolLocalMagicPacket(
+  macAddress: string,
+  port: number | null = null,
+): Promise<WolSelfTestResult> {
+  return invoke<WolSelfTestResult>("test_wol_local_magic_packet", {
+    macAddress,
+    port,
+  });
 }

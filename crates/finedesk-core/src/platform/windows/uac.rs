@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -6,14 +7,23 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::HWND;
+use sha2::{Digest, Sha256};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    STARTUPINFOW, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SW_HIDE};
 use windows::core::{PCWSTR, w};
+
+use super::service_manager::{
+    ServiceInstallAction, apply_service_action, start_finedesk_service, stop_finedesk_service,
+};
 
 use crate::engines::sunshine::{
     SunshineConfigOptions, merge_optimal_sunshine_conf, resolve_real_config_path,
@@ -24,6 +34,22 @@ use crate::platform::windows::firewall::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ElevatedUpdateInstall {
+    pub installer_path: String,
+    pub expected_sha256: String,
+    #[serde(default)]
+    pub silent_args: Vec<String>,
+    #[serde(default)]
+    pub wait_for_pid: Option<u32>,
+    #[serde(default)]
+    pub stop_service_before_install: bool,
+    #[serde(default)]
+    pub start_service_after_install: bool,
+    #[serde(default)]
+    pub relaunch_exe_path: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ElevatedApplyPlan {
@@ -62,6 +88,12 @@ pub struct ElevatedApplyPlan {
     /// Optional surgical update to `virtual_sink` in `sunshine.conf` (`Some("")` clears it).
     #[serde(default)]
     pub set_virtual_sink: Option<String>,
+    #[serde(default)]
+    pub finedesk_service_action: Option<ServiceInstallAction>,
+    #[serde(default)]
+    pub disable_fast_startup_hiberboot: bool,
+    #[serde(default)]
+    pub elevated_update_install: Option<ElevatedUpdateInstall>,
     pub status_output_path: String,
 }
 
@@ -1079,6 +1111,52 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         logs.push("已停止本机后台被控引擎服务（SunshineService）".into());
     }
 
+    // 11. Optional FineDeskService SCM lifecycle action (InstallAndStart / Start / Stop / Uninstall / Repair)
+    if all_ok {
+        if let Some(action) = plan.finedesk_service_action {
+            match std::env::current_exe() {
+                Ok(exe_path) => match apply_service_action(action, &exe_path) {
+                    Ok(probe) => {
+                        logs.push(format!(
+                            "FineDeskService 操作完成（{action:?}，当前状态: {}，自动启动: {}）",
+                            probe.current_state, probe.start_type_auto
+                        ));
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        logs.push(format!("执行 FineDeskService 操作（{action:?}）失败: {e}"));
+                    }
+                },
+                Err(e) => {
+                    all_ok = false;
+                    logs.push(format!("获取当前 FineDesk 可执行路径失败: {e}"));
+                }
+            }
+        }
+    }
+
+    // 12. Optional disable Windows Fast Startup (`HiberbootEnabled = 0`) for reliable WoL S5 wake
+    if all_ok && plan.disable_fast_startup_hiberboot {
+        match disable_windows_fast_startup_hiberboot() {
+            Ok(()) => logs.push("已禁用 Windows 快速启动（HiberbootEnabled = 0），保障关机态远程唤醒（WoL）".into()),
+            Err(e) => {
+                all_ok = false;
+                logs.push(format!("禁用 Windows 快速启动失败: {e}"));
+            }
+        }
+    }
+
+    // 13. Optional verified one-click self-update installer execution (with SHA-256 re-check & service stop/restart)
+    if all_ok {
+        if let Some(ref upd) = plan.elevated_update_install {
+            let (upd_ok, upd_logs) = execute_elevated_update_install(upd);
+            logs.extend(upd_logs);
+            if !upd_ok {
+                all_ok = false;
+            }
+        }
+    }
+
     let res = ElevatedApplyResult {
         success: all_ok,
         logs,
@@ -1090,6 +1168,351 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
     }
 
     res
+}
+
+pub fn verify_file_sha256_hex(path: &Path, expected_sha256: &str) -> Result<String, String> {
+    let expected = expected_sha256.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("更新安装包预期 SHA-256 校验值格式无效（必须为 64 位十六进制）".into());
+    }
+    if !path.is_file() {
+        return Err(format!("更新安装包文件不存在: {}", path.display()));
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("打开更新安装包失败（{}）: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取更新安装包计算 SHA-256 失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "安全拦截：安装包 SHA-256 校验不匹配（预期 {}，实测 {}），已中止安装",
+            expected.to_ascii_lowercase(),
+            actual
+        ));
+    }
+    Ok(actual)
+}
+
+fn wait_for_process_exit(pid: u32, timeout: Duration) {
+    if pid == 0 {
+        return;
+    }
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return;
+    };
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    unsafe {
+        let _ = WaitForSingleObject(handle, wait_ms);
+        let _ = CloseHandle(handle);
+    }
+}
+
+fn disable_windows_fast_startup_hiberboot() -> Result<(), String> {
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_err() {
+        return Err(format!("打开电源策略注册表项失败: {status:?}"));
+    }
+    let val: u32 = 0;
+    let bytes = val.to_le_bytes();
+    let set_res = unsafe {
+        RegSetValueExW(
+            hkey,
+            w!("HiberbootEnabled"),
+            Some(0),
+            REG_DWORD,
+            Some(&bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if set_res.is_err() {
+        return Err(format!("写入 HiberbootEnabled=0 失败: {set_res:?}"));
+    }
+    Ok(())
+}
+
+pub fn execute_elevated_update_install_with<FWait, FStop, FRun, FStart, FRelaunch>(
+    spec: &ElevatedUpdateInstall,
+    wait_pid: FWait,
+    stop_service: FStop,
+    run_installer: FRun,
+    start_service: FStart,
+    relaunch_app: FRelaunch,
+) -> (bool, Vec<String>)
+where
+    FWait: FnOnce(u32, Duration),
+    FStop: FnOnce() -> Result<(), String>,
+    FRun: FnOnce(&Path, &[String]) -> Result<i32, String>,
+    FStart: FnOnce() -> Result<(), String>,
+    FRelaunch: FnOnce(&Path) -> Result<(), String>,
+{
+    let mut logs = Vec::new();
+    let installer_path = PathBuf::from(spec.installer_path.trim());
+
+    // 1. Strict pre-execution SHA-256 re-verification (TOCTOU guard)
+    match verify_file_sha256_hex(&installer_path, &spec.expected_sha256) {
+        Ok(digest) => {
+            logs.push(format!("安装包 SHA-256 提权前复核通过（{}）", &digest[..16]));
+        }
+        Err(e) => {
+            logs.push(e);
+            return (false, logs);
+        }
+    }
+
+    // 2. Wait up to 8s for Tray UI PID to exit cleanly so files are unlocked
+    if let Some(pid) = spec.wait_for_pid {
+        wait_pid(pid, Duration::from_secs(8));
+        logs.push(format!("已等待旧版桌面进程（PID {pid}）退出"));
+    }
+
+    // 3. Stop FineDeskService before overwriting binaries if requested
+    if spec.stop_service_before_install {
+        match stop_service() {
+            Ok(()) => logs.push("已停止 FineDeskService 以解除文件占用".into()),
+            Err(e) => {
+                logs.push(format!("停止 FineDeskService 失败: {e}"));
+                return (false, logs);
+            }
+        }
+    }
+
+    // 4. Execute verified installer
+    match run_installer(&installer_path, &spec.silent_args) {
+        Ok(code) => {
+            logs.push(format!("静默更新安装器执行完成（退出码 {code}）"));
+        }
+        Err(e) => {
+            logs.push(format!("执行静默更新安装器失败: {e}"));
+            if spec.start_service_after_install {
+                let _ = start_service();
+            }
+            return (false, logs);
+        }
+    }
+
+    // 5. Restart FineDeskService if requested
+    if spec.start_service_after_install {
+        match start_service() {
+            Ok(()) => logs.push("已重新启动 FineDeskService 守护服务".into()),
+            Err(e) => {
+                logs.push(format!("升级后重启 FineDeskService 失败: {e}"));
+                return (false, logs);
+            }
+        }
+    }
+
+    // 6. Relaunch Tray UI (`--minimized`) if requested
+    if let Some(ref relaunch) = spec.relaunch_exe_path {
+        let p = Path::new(relaunch.trim());
+        if !relaunch.trim().is_empty() {
+            match relaunch_app(p) {
+                Ok(()) => logs.push(format!("已拉起新版 FineDesk: {}", p.display())),
+                Err(e) => logs.push(format!("拉起新版 FineDesk 提示: {e}")),
+            }
+        }
+    }
+
+    (true, logs)
+}
+
+pub fn build_installer_command_spec(installer_path: &Path, args: &[String]) -> (String, Vec<String>) {
+    let is_msi = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+    if is_msi {
+        let mut full_args = vec!["/i".to_string(), installer_path.to_string_lossy().into_owned()];
+        full_args.extend(args.iter().cloned());
+        ("msiexec.exe".to_string(), full_args)
+    } else {
+        (installer_path.to_string_lossy().into_owned(), args.to_vec())
+    }
+}
+
+fn try_relaunch_de_elevated_via_shell_token(exe_path: &Path, arg: &str) -> Result<(), String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn DuplicateTokenEx(
+            existing_token: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_attributes: *const std::ffi::c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            new_token: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: *mut std::ffi::c_void,
+            logon_flags: u32,
+            application_name: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *const std::ffi::c_void,
+            current_directory: *const u16,
+            startup_info: *const STARTUPINFOW,
+            process_information: *mut PROCESS_INFORMATION,
+        ) -> i32;
+    }
+
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.0.is_null() {
+        return Err("未找到桌面 Shell 窗口".into());
+    }
+    let mut shell_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+    }
+    if shell_pid == 0 {
+        return Err("无法获取桌面 Shell 进程 PID".into());
+    }
+
+    let shell_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+        .map_err(|e| format!("打开桌面 Shell 进程失败: {e}"))?;
+
+    let mut shell_token: *mut std::ffi::c_void = std::ptr::null_mut();
+    let open_tok_ok = unsafe {
+        OpenProcessToken(
+            shell_proc.0,
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut shell_token,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(shell_proc);
+    }
+    if open_tok_ok == 0 || shell_token.is_null() {
+        return Err("获取桌面 Shell 令牌失败".into());
+    }
+
+    let mut primary_token: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dup_ok = unsafe {
+        DuplicateTokenEx(
+            shell_token,
+            MAXIMUM_ALLOWED,
+            std::ptr::null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut primary_token,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(HANDLE(shell_token));
+    }
+    if dup_ok == 0 || primary_token.is_null() {
+        return Err("复制桌面用户主令牌失败".into());
+    }
+
+    let exe_w = to_wide_null(&exe_path.to_string_lossy());
+    let mut cmd_w = to_wide_null(&format!("\"{}\" {arg}", exe_path.to_string_lossy()));
+    let cwd_w = exe_path
+        .parent()
+        .map(|p| to_wide_null(&p.to_string_lossy()));
+    let cwd_ptr = cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        CreateProcessWithTokenW(
+            primary_token,
+            0,
+            exe_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            cwd_ptr,
+            &si,
+            &mut pi,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(HANDLE(primary_token));
+        if created != 0 {
+            if !pi.hThread.is_invalid() {
+                let _ = CloseHandle(pi.hThread);
+            }
+            if !pi.hProcess.is_invalid() {
+                let _ = CloseHandle(pi.hProcess);
+            }
+        }
+    }
+    if created == 0 {
+        return Err("CreateProcessWithTokenW 启动降权进程失败".into());
+    }
+    Ok(())
+}
+
+fn execute_elevated_update_install(spec: &ElevatedUpdateInstall) -> (bool, Vec<String>) {
+    execute_elevated_update_install_with(
+        spec,
+        wait_for_process_exit,
+        || stop_finedesk_service().map(|_| ()),
+        |installer_path, args| {
+            let (program, full_args) = build_installer_command_spec(installer_path, args);
+            let status = Command::new(&program)
+                .args(&full_args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("启动安装器失败: {e}"))?;
+            let code = status.code().unwrap_or(-1);
+            if status.success() || code == 3010 {
+                Ok(code)
+            } else {
+                Err(format!("安装器返回非零退出码 {code}"))
+            }
+        },
+        || start_finedesk_service().map(|_| ()),
+        |relaunch| {
+            if !relaunch.is_file() {
+                return Err(format!("可执行文件不存在: {}", relaunch.display()));
+            }
+            if try_relaunch_de_elevated_via_shell_token(relaunch, "--minimized").is_ok() {
+                return Ok(());
+            }
+            Command::new(relaunch)
+                .arg("--minimized")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动新版应用失败: {e}"))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1144,6 +1567,156 @@ mod tests {
             .to_str()
             .unwrap()
             .ends_with("20261203_143000"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deserializes_legacy_plan_without_r1_r2_r3_fields_and_roundtrips_new_fields() {
+        let legacy = r#"{
+            "sync_refresh_rate": false,
+            "use_nvenc": false,
+            "restart_sunshine_service": false,
+            "enable_scoped_rdp_100_64": false,
+            "status_output_path": "C:\\Temp\\out.json"
+        }"#;
+        let parsed: ElevatedApplyPlan = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.finedesk_service_action.is_none());
+        assert!(!parsed.disable_fast_startup_hiberboot);
+        assert!(parsed.elevated_update_install.is_none());
+
+        let with_r1 = ElevatedApplyPlan {
+            finedesk_service_action: Some(ServiceInstallAction::InstallAndStart),
+            disable_fast_startup_hiberboot: true,
+            elevated_update_install: Some(ElevatedUpdateInstall {
+                installer_path: r"D:\Updates\FineDesk_0.2.0_x64-setup.exe".into(),
+                expected_sha256: "a".repeat(64),
+                silent_args: vec!["/S".into()],
+                wait_for_pid: Some(1234),
+                stop_service_before_install: true,
+                start_service_after_install: true,
+                relaunch_exe_path: Some(r"D:\FineDesk\FineDesk.exe".into()),
+            }),
+            status_output_path: r"D:\Temp\out.json".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&with_r1).unwrap();
+        let back: ElevatedApplyPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.finedesk_service_action,
+            Some(ServiceInstallAction::InstallAndStart)
+        );
+        assert!(back.disable_fast_startup_hiberboot);
+        assert_eq!(back.elevated_update_install.unwrap().silent_args, vec!["/S"]);
+    }
+
+    #[test]
+    fn elevated_update_install_verifies_sha256_and_aborts_on_mismatch() {
+        let tmp = std::env::temp_dir().join(format!("finedesk_uac_upd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let installer = tmp.join("setup.exe");
+        let payload = b"synthetic-finedesk-installer-bytes";
+        fs::write(&installer, payload).unwrap();
+
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let good_sha = hex::encode(hasher.finalize());
+
+        // Tampered / mismatched hash must abort BEFORE stopping service or launching installer
+        let mut called_stop = false;
+        let mut called_run = false;
+        let bad_spec = ElevatedUpdateInstall {
+            installer_path: installer.to_string_lossy().into_owned(),
+            expected_sha256: "0".repeat(64),
+            silent_args: vec!["/S".into()],
+            wait_for_pid: Some(999),
+            stop_service_before_install: true,
+            start_service_after_install: true,
+            relaunch_exe_path: None,
+        };
+        let (ok_bad, logs_bad) = execute_elevated_update_install_with(
+            &bad_spec,
+            |_, _| {},
+            || {
+                called_stop = true;
+                Ok(())
+            },
+            |_, _| {
+                called_run = true;
+                Ok(0)
+            },
+            || Ok(()),
+            |_| Ok(()),
+        );
+        assert!(!ok_bad);
+        assert!(!called_stop);
+        assert!(!called_run);
+        assert!(logs_bad.iter().any(|l| l.contains("SHA-256")));
+
+        // Matching hash executes full ordered sequence
+        let events = std::cell::RefCell::new(Vec::new());
+        let good_spec = ElevatedUpdateInstall {
+            installer_path: installer.to_string_lossy().into_owned(),
+            expected_sha256: good_sha,
+            silent_args: vec!["/S".into()],
+            wait_for_pid: Some(555),
+            stop_service_before_install: true,
+            start_service_after_install: true,
+            relaunch_exe_path: Some(r"D:\FineDesk\FineDesk.exe".into()),
+        };
+        let (ok_good, _) = execute_elevated_update_install_with(
+            &good_spec,
+            |pid, _| events.borrow_mut().push(format!("wait:{pid}")),
+            || {
+                events.borrow_mut().push("stop".into());
+                Ok(())
+            },
+            |p, args| {
+                events.borrow_mut().push(format!(
+                    "run:{}:{:?}",
+                    p.file_name().unwrap().to_string_lossy(),
+                    args
+                ));
+                Ok(0)
+            },
+            || {
+                events.borrow_mut().push("start".into());
+                Ok(())
+            },
+            |p| {
+                events.borrow_mut().push(format!("relaunch:{}", p.display()));
+                Ok(())
+            },
+        );
+        assert!(ok_good);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "wait:555",
+                "stop",
+                "run:setup.exe:[\"/S\"]",
+                "start",
+                r"relaunch:D:\FineDesk\FineDesk.exe",
+            ]
+        );
+
+        let (msi_prog, msi_args) = build_installer_command_spec(
+            Path::new(r"D:\Updates\FineDesk_0.2.0.MSI"),
+            &["/qn".into(), "/norestart".into()],
+        );
+        assert_eq!(msi_prog, "msiexec.exe");
+        assert_eq!(
+            msi_args,
+            vec!["/i", r"D:\Updates\FineDesk_0.2.0.MSI", "/qn", "/norestart"]
+        );
+
+        let (exe_prog, exe_args) = build_installer_command_spec(
+            Path::new(r"D:\Updates\FineDesk_0.2.0_x64-setup.exe"),
+            &["/S".into()],
+        );
+        assert_eq!(exe_prog, r"D:\Updates\FineDesk_0.2.0_x64-setup.exe");
+        assert_eq!(exe_args, vec!["/S"]);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

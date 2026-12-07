@@ -61,6 +61,7 @@ impl Default for RelaySettings {
 pub enum RelayPayloadKind {
     Share,
     Invite,
+    WolWake,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

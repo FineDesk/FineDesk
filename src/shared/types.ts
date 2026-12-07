@@ -123,6 +123,13 @@ export interface DeviceCard {
   yuv444: boolean;
   rdp_fallback_enabled: boolean;
   prefer_windowed?: boolean;
+  mac_address?: string | null;
+  lan_ip?: string | null;
+  subnet_mask?: string | null;
+  wol_broadcast_ip?: string | null;
+  wol_port?: number | null;
+  wol_relay_enabled?: boolean;
+  wol_channel_id?: string | null;
 }
 
 export interface StreamLaunchConfig {
@@ -158,6 +165,8 @@ export interface PortableClientBundle {
   tailscale_auth_key: string | null;
   access_password?: string | null;
   lan_ips?: string[];
+  wol_channel_id?: string | null;
+  wol_channel_secret?: string | null;
   security_warning: string;
 }
 
@@ -415,7 +424,7 @@ export interface EngineTrayStatusView {
   all_hidden: boolean;
 }
 
-export type RelayPayloadKind = "share" | "invite";
+export type RelayPayloadKind = "share" | "invite" | "wol_wake";
 
 export interface RelaySettings {
   relay_url: string;
@@ -479,6 +488,7 @@ export interface ClientPreferences {
   auto_enable_mic_on_connect: boolean;
   minimize_to_tray_on_close: boolean;
   windows_autostart_opt_out?: boolean;
+  dismissed_update_version?: string | null;
 }
 
 export interface AutoStartStatus {
@@ -489,6 +499,17 @@ export interface AutoStartStatus {
   running_from_temp_dir?: boolean;
   registered_command: string | null;
   current_exe_path: string;
+  service_installed?: boolean;
+  service_running?: boolean;
+  service_start_auto?: boolean;
+  service_matches_current_exe?: boolean;
+  service_binary_path?: string | null;
+  autostart_mode?:
+    | "service_and_tray"
+    | "service_only"
+    | "tray_only"
+    | "disabled"
+    | string;
 }
 
 export interface TailscaleResumeOutcome {
@@ -589,4 +610,208 @@ export interface AppUpdateCheckResult {
   published_at: string | null;
   status: "up_to_date" | "update_available" | "not_published_yet" | "offline" | string;
   detail: string;
+}
+
+// R1: Session 0 Daemon Service & Tray Takeover
+export type ServiceInstallAction =
+  | "install_and_start"
+  | "start"
+  | "stop"
+  | "uninstall"
+  | "repair";
+
+export interface WindowsServiceProbe {
+  service_name: string;
+  installed: boolean;
+  running: boolean;
+  current_state:
+    | "running"
+    | "stopped"
+    | "start_pending"
+    | "stop_pending"
+    | "not_installed"
+    | "unknown"
+    | string;
+  start_type_auto: boolean;
+  binary_path: string | null;
+  matches_current_exe: boolean;
+}
+
+export interface DaemonRuntimeStatus {
+  daemon_running: boolean;
+  session_mode: string;
+  started_at_unix: number;
+  bridge_owner: "daemon" | "tray_ui" | "stopped" | string;
+  tray_ui_pid: number | null;
+  last_heartbeat_unix: number | null;
+  sunshine_guard_ok: boolean;
+  sunshine_guard_detail: string;
+  tailscale_guard_ok: boolean;
+  tailscale_guard_detail: string;
+  wol_helper_active: boolean;
+  prelogin_events: string[];
+}
+
+export interface DaemonCombinedStatusView {
+  service: WindowsServiceProbe;
+  autostart: AutoStartStatus;
+  daemon_ipc_reachable: boolean;
+  daemon_runtime: DaemonRuntimeStatus | null;
+  bridge_owner: "daemon" | "tray_ui" | "standalone_tray" | "offline" | string;
+  tray_bridge_listening: boolean;
+  prelogin_guard_summary: string;
+}
+
+// R2: Push Update, latest.json Fallback, SHA-256 Verification & One-Click Upgrade
+export type UpdateStage =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready_to_install"
+  | "installing"
+  | "error";
+
+export interface UpdatePackageSpec {
+  installer_url: string;
+  mirror_urls: string[];
+  sha256: string;
+  size_bytes: number;
+  installer_kind: "nsis_exe" | "msi" | "portable_zip" | string;
+  silent_args: string[];
+  file_name?: string | null;
+}
+
+export interface UpdateStateSnapshot {
+  stage: UpdateStage;
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  mandatory: boolean;
+  source: "github_release" | "accelerated_manifest" | string | null;
+  release_url: string;
+  release_notes: string | null;
+  published_at: string | null;
+  package: UpdatePackageSpec | null;
+  is_portable: boolean;
+  requires_service_stop: boolean;
+  one_click_supported: boolean;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  verified_installer_path: string | null;
+  verified_sha256: string | null;
+  detail: string;
+  error: string | null;
+  badge_visible: boolean;
+  popup_visible: boolean;
+  dismissed_version: string | null;
+  checked_at_unix: number | null;
+}
+
+export type InstallExecutionMode =
+  | "direct_silent_exit"
+  | "elevated_service_update_exit"
+  | "portable_staged_manual_replace";
+
+export interface InstallExecutionOutcome {
+  mode: InstallExecutionMode;
+  should_exit_app: boolean;
+  staging_path: string | null;
+  message: string;
+}
+
+// R3: LAN + Cross-Network Relay WoL & BIOS/NIC Wizard
+export type WolChannelRole =
+  | "controller_only"
+  | "helper_only"
+  | "helper_and_controller";
+
+export type WolStepStatus = "pass" | "warn" | "fail";
+
+export interface WolReadinessStep {
+  id: string;
+  title: string;
+  status: WolStepStatus;
+  summary: string;
+  detail: string;
+  action_hint: string | null;
+  can_autofix_fast_startup: boolean;
+}
+
+export interface WolReadinessReport {
+  overall_status: WolStepStatus;
+  primary_mac: string | null;
+  primary_ipv4: string | null;
+  primary_subnet_mask: string | null;
+  primary_broadcast_ip: string | null;
+  adapter_name: string | null;
+  fast_startup_enabled: boolean | null;
+  steps: WolReadinessStep[];
+}
+
+export interface WolChannelView {
+  channel_id: string;
+  label: string;
+  has_secret: boolean;
+  relay_url: string | null;
+  role: WolChannelRole;
+  lan_subnet_cidr: string | null;
+  helper_target_macs: string[];
+}
+
+export interface WolConfigView {
+  helper_enabled: boolean;
+  helper_poll_interval_secs: number;
+  channels: WolChannelView[];
+  local_macs: string[];
+  local_lan_ips: string[];
+}
+
+export interface WolChannelUpsert {
+  channel_id: string;
+  label: string;
+  secret?: string | null;
+  relay_url?: string | null;
+  role: WolChannelRole;
+  lan_subnet_cidr?: string | null;
+  helper_target_macs: string[];
+}
+
+export interface CreateWolInviteResult {
+  channel_id: string;
+  invite_code: string;
+  relay_url: string | null;
+  target_macs: string[];
+  config: WolConfigView;
+}
+
+export interface ImportWolInviteResult {
+  channel_id: string;
+  label: string;
+  relay_url: string | null;
+  target_macs: string[];
+  config: WolConfigView;
+}
+
+export interface WolSelfTestResult {
+  verified_102_bytes: boolean;
+  received_port: number;
+  target_mac: string;
+  detail: string;
+}
+
+export type WolSendStatus =
+  | "lan_direct_sent"
+  | "relay_queued"
+  | "already_queued"
+  | "skipped";
+
+export interface WolWakeResult {
+  status: WolSendStatus;
+  target_mac: string;
+  slot_id: string | null;
+  destinations: string[];
+  message: string;
 }

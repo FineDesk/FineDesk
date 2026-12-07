@@ -365,6 +365,9 @@ pub(crate) async fn resolve_connect_credential(raw_input: &str) -> Result<String
                 let inv = decode_temp_invite_code(&claimed.payload)?;
                 Ok(inv.temp_password)
             }
+            RelayPayloadKind::WolWake => {
+                Err("该 8 位码为远程开机 (WoL) 唤醒信标，请在「远程开机」向导中使用。".into())
+            }
         };
     }
 
@@ -1280,6 +1283,13 @@ pub async fn connect_via_temp_invite_flow(
         yuv444: true,
         rdp_fallback_enabled: false,
         prefer_windowed,
+        mac_address: None,
+        lan_ip: None,
+        subnet_mask: None,
+        wol_broadcast_ip: None,
+        wol_port: None,
+        wol_relay_enabled: false,
+        wol_channel_id: None,
     };
 
     let already_paired = is_host_paired_in_ini(&runtime_dir, &best_ip);
@@ -1641,7 +1651,66 @@ pub async fn import_and_pair_share_code_flow(
     }
 
     // Step 3: Persist device card & DPAPI-encrypted password for all host candidate IPs
+    if card.wol_channel_id.is_none() {
+        card.wol_channel_id = bundle.wol_channel_id.clone();
+    }
+    let has_bundled_wol_channel = bundle
+        .wol_channel_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        && bundle
+            .wol_channel_secret
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if has_bundled_wol_channel {
+        card.wol_relay_enabled = true;
+    }
     crate::commands::client::upsert_saved_device(card.clone())?;
+
+    // Auto-import bundled WoL channel secret (ControllerOnly) so client can wake this host over WAN/LAN
+    if let (Some(ch_id), Some(ch_secret)) = (
+        bundle
+            .wol_channel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        bundle
+            .wol_channel_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let wol_path = crate::commands::wol::wol_config_path();
+        let mut wol_cfg = finedesk_core::engines::wol::load_wol_local_config_at(&wol_path);
+        let relay_url = crate::state::load_relay_settings().relay_url;
+        let encrypted_secret = finedesk_core::platform::encrypt_local_secret(ch_secret)
+            .unwrap_or_else(|_| ch_secret.to_string());
+        if let Some(existing) = wol_cfg.channels.iter_mut().find(|c| c.channel_id == ch_id) {
+            existing.secret_dpapi = encrypted_secret;
+            if existing.relay_url.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && !relay_url.trim().is_empty()
+            {
+                existing.relay_url = Some(relay_url);
+            }
+        } else {
+            wol_cfg.channels.push(finedesk_core::engines::wol::WolChannelSecretEntry {
+                channel_id: ch_id.to_string(),
+                label: format!("{} (自动导入)", card.name),
+                secret_dpapi: encrypted_secret,
+                relay_url: if relay_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(relay_url)
+                },
+                role: finedesk_core::engines::wol::WolChannelRole::ControllerOnly,
+                lan_subnet_cidr: None,
+                helper_target_macs: Vec::new(),
+            });
+        }
+        let _ = finedesk_core::engines::wol::save_wol_local_config_at(&wol_path, &wol_cfg);
+    }
     let mut password_saved = false;
     let embedded_pwd = bundle
         .access_password

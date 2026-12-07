@@ -28,6 +28,35 @@ pub struct AutoStartStatus {
     pub running_from_temp_dir: bool,
     pub registered_command: Option<String>,
     pub current_exe_path: String,
+    #[serde(default)]
+    pub service_installed: bool,
+    #[serde(default)]
+    pub service_running: bool,
+    #[serde(default)]
+    pub service_start_auto: bool,
+    #[serde(default)]
+    pub service_matches_current_exe: bool,
+    #[serde(default)]
+    pub service_binary_path: Option<String>,
+    /// "service_and_tray" | "service_only" | "tray_only" | "disabled"
+    #[serde(default)]
+    pub autostart_mode: String,
+}
+
+/// Classify the effective Windows autostart coverage combining user-session Tray (`HKCU\...\Run`)
+/// and Session 0 pre-login system service (`FineDeskService` with `SERVICE_AUTO_START`).
+pub fn classify_autostart_mode(
+    tray_enabled: bool,
+    service_installed: bool,
+    service_start_auto: bool,
+) -> &'static str {
+    let service_auto_active = service_installed && service_start_auto;
+    match (service_auto_active, tray_enabled) {
+        (true, true) => "service_and_tray",
+        (true, false) => "service_only",
+        (false, true) => "tray_only",
+        (false, false) => "disabled",
+    }
 }
 
 /// Detect whether FineDesk is being launched directly out of an archive preview / Windows `%TEMP%`
@@ -249,6 +278,10 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
 
     let blocked_by_task_manager = enabled && read_startup_approved_disabled();
     let running_from_temp_dir = is_ephemeral_temp_exe_path(&exe_path);
+    let svc = super::service_manager::probe_finedesk_service();
+    let tray_effective = enabled && !blocked_by_task_manager;
+    let autostart_mode =
+        classify_autostart_mode(tray_effective, svc.installed, svc.start_type_auto).to_string();
 
     AutoStartStatus {
         enabled,
@@ -258,6 +291,12 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
         running_from_temp_dir,
         registered_command,
         current_exe_path: exe_path.to_string_lossy().into_owned(),
+        service_installed: svc.installed,
+        service_running: svc.running,
+        service_start_auto: svc.start_type_auto,
+        service_matches_current_exe: svc.matches_current_exe,
+        service_binary_path: svc.binary_path,
+        autostart_mode,
     }
 }
 
@@ -381,5 +420,34 @@ mod tests {
         assert!(!is_ephemeral_temp_exe_path(Path::new(
             r"D:\FineDesk\FineDesk.exe"
         )));
+    }
+
+    #[test]
+    fn classifies_all_four_autostart_modes_accurately() {
+        assert_eq!(classify_autostart_mode(true, true, true), "service_and_tray");
+        assert_eq!(classify_autostart_mode(false, true, true), "service_only");
+        assert_eq!(classify_autostart_mode(true, false, false), "tray_only");
+        assert_eq!(classify_autostart_mode(true, true, false), "tray_only");
+        assert_eq!(classify_autostart_mode(false, false, false), "disabled");
+        assert_eq!(classify_autostart_mode(false, true, false), "disabled");
+    }
+
+    #[test]
+    fn deserializes_legacy_autostart_status_without_r1_service_fields() {
+        let legacy = r#"{
+            "enabled": true,
+            "matches_current_exe": true,
+            "starts_minimized": true,
+            "registered_command": "\"D:\\FineDesk\\FineDesk.exe\" --minimized",
+            "current_exe_path": "D:\\FineDesk\\FineDesk.exe"
+        }"#;
+        let parsed: AutoStartStatus = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.enabled);
+        assert!(!parsed.service_installed);
+        assert!(!parsed.service_running);
+        assert!(!parsed.service_start_auto);
+        assert!(!parsed.service_matches_current_exe);
+        assert!(parsed.service_binary_path.is_none());
+        assert!(parsed.autostart_mode.is_empty());
     }
 }

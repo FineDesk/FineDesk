@@ -116,6 +116,9 @@ export function UnifiedAddComputerModal({
   const [manualIp, setManualIp] = useState("");
   const [manualMaxHz, setManualMaxHz] = useState("120");
   const [manualPreferWindowed, setManualPreferWindowed] = useState(false);
+  const [manualMac, setManualMac] = useState("");
+  const [manualSubnetMask, setManualSubnetMask] = useState("");
+  const [manualWolRelay, setManualWolRelay] = useState(false);
 
   useEffect(() => {
     setRelayUrlDraft(relaySettings.relay_url);
@@ -270,6 +273,10 @@ export function UnifiedAddComputerModal({
       yuv444: true,
       rdp_fallback_enabled: true,
       prefer_windowed: manualPreferWindowed,
+      mac_address: manualMac.trim() || null,
+      lan_ip: ip,
+      subnet_mask: manualSubnetMask.trim() || null,
+      wol_relay_enabled: manualWolRelay,
     };
     await onManualSaved(card);
     onClose();
@@ -684,6 +691,39 @@ export function UnifiedAddComputerModal({
                     </button>
                   </div>
                 </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                      网卡 MAC（可选 · 远程开机）
+                    </label>
+                    <input
+                      value={manualMac}
+                      onChange={(e) => setManualMac(e.target.value)}
+                      placeholder="AA:BB:CC:DD:EE:FF"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-slate-600 dark:text-slate-300">
+                      子网掩码 / 前缀（可选）
+                    </label>
+                    <input
+                      value={manualSubnetMask}
+                      onChange={(e) => setManualSubnetMask(e.target.value)}
+                      placeholder="255.255.255.0 或 24"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:focus:bg-slate-900"
+                    />
+                  </div>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={manualWolRelay}
+                    onChange={(e) => setManualWolRelay(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600"
+                  />
+                  <span>离线时启用跨网盲信箱代唤醒（需配置 WoL 通道）</span>
+                </label>
 
                 {error && <p className="text-xs text-rose-500">{error}</p>}
 

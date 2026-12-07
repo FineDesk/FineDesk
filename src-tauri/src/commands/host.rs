@@ -205,7 +205,7 @@ pub async fn preview_sunshine_conf_diff(
 #[tauri::command]
 pub async fn export_portable_bundle(
     app: AppHandle,
-    device: DeviceCard,
+    mut device: DeviceCard,
     tailscale_auth_key: Option<String>,
     include_access_password: Option<bool>,
 ) -> Result<PortableClientBundle, String> {
@@ -232,9 +232,87 @@ pub async fn export_portable_bundle(
         None
     };
 
-    let lan_ips = tokio::task::spawn_blocking(finedesk_core::platform::detect_local_lan_ipv4s)
-        .await
-        .unwrap_or_default();
+    let (lan_ips, wol_probe, wol_cfg) = tokio::task::spawn_blocking(|| {
+        let lan_ips = finedesk_core::platform::detect_local_lan_ipv4s();
+        let probe = finedesk_core::platform::probe_windows_wol_host();
+        let wol_cfg = finedesk_core::engines::wol::load_wol_local_config_at(
+            &crate::commands::wol::wol_config_path(),
+        );
+        (lan_ips, probe, wol_cfg)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            Vec::new(),
+            finedesk_core::platform::WolHostProbeSnapshot {
+                adapters: Vec::new(),
+                fast_startup_enabled: None,
+                powercfg_wake_armed_devices: Vec::new(),
+                powercfg_error: None,
+            },
+            finedesk_core::engines::wol::WolLocalConfig::default(),
+        )
+    });
+
+    let readiness = finedesk_core::engines::wol::evaluate_wol_readiness(&wol_probe);
+    if device
+        .mac_address
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        device.mac_address = readiness.primary_mac;
+    }
+    if device
+        .lan_ip
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        device.lan_ip = readiness.primary_ipv4;
+    }
+    if device
+        .subnet_mask
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        device.subnet_mask = readiness.primary_subnet_mask;
+    }
+    if device
+        .wol_broadcast_ip
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        device.wol_broadcast_ip = readiness.primary_broadcast_ip;
+    }
+    if device.wol_port.is_none() {
+        device.wol_port = Some(finedesk_core::engines::wol::DEFAULT_WOL_PORT);
+    }
+
+    let matching_wol_channel = if let Some(ref wanted_id) = device.wol_channel_id {
+        wol_cfg
+            .channels
+            .iter()
+            .find(|c| c.channel_id == *wanted_id && !c.secret_dpapi.trim().is_empty())
+    } else {
+        wol_cfg
+            .channels
+            .iter()
+            .find(|c| !c.secret_dpapi.trim().is_empty())
+    };
+
+    if device.wol_channel_id.is_none() {
+        device.wol_channel_id = matching_wol_channel.map(|c| c.channel_id.clone());
+    }
+    if matching_wol_channel.is_some() || device.wol_channel_id.is_some() {
+        device.wol_relay_enabled = true;
+    }
 
     let stream_cfg = negotiate_stream_config(
         &device,
@@ -242,13 +320,19 @@ pub async fn export_portable_bundle(
         Some((device.preferred_width, device.preferred_height)),
         None,
     );
-    Ok(PortableClientBundle::new(
+    let mut bundle = PortableClientBundle::new(
         device,
         stream_cfg,
         clean_key,
         embedded_pwd,
         lan_ips,
-    ))
+    );
+    if let Some(ch) = matching_wol_channel {
+        let plain_secret = finedesk_core::engines::wol::decrypt_channel_secret(ch)
+            .unwrap_or_else(|_| ch.secret_dpapi.clone());
+        bundle = bundle.with_wol_channel(Some(ch.channel_id.clone()), Some(plain_secret));
+    }
+    Ok(bundle)
 }
 
 #[tauri::command]
@@ -550,6 +634,9 @@ pub async fn one_click_enable_host(
             stop_sunshine_service: false,
             hide_engine_trays: true,
             set_virtual_sink: None,
+            finedesk_service_action: None,
+            disable_fast_startup_hiberboot: false,
+            elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -672,6 +759,7 @@ pub async fn one_click_enable_host(
 
     // 6. Dynamically start pairing bridge on available interfaces
     crate::ensure_tailscale_bridge_started(app.clone());
+    crate::spawn_sync_daemon_config(&app);
 
     // Never prompt users to log into a web page after enabling local host control!
     let needs_tailscale_login = false;
@@ -698,6 +786,7 @@ pub async fn auto_init_sunshine_now(app: AppHandle) -> Result<HostPairingStatusV
     cfg.sunshine_password = Some(p);
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
+    crate::spawn_sync_daemon_config(&app);
 
     let view = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", view.clone());
@@ -838,6 +927,7 @@ pub async fn bind_sunshine_credentials(
     cfg.sunshine_password = Some(password);
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
+    crate::spawn_sync_daemon_config(&app);
 
     let view = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", view.clone());
@@ -864,6 +954,7 @@ pub async fn update_host_access_password(
     cfg.allow_password_pairing = allow_password_pairing;
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
+    crate::spawn_sync_daemon_config(&app);
 
     let view = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", view.clone());
@@ -880,6 +971,7 @@ pub async fn set_allow_lan_pairing(
     cfg.allow_lan_pairing = allow_lan;
     save_host_pairing_config(&cfg)?;
     state.pairing_bridge.update_config(cfg);
+    crate::spawn_sync_daemon_config(&app);
 
     let view = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", view.clone());
@@ -1044,6 +1136,9 @@ pub async fn one_click_restore_host(
             stop_sunshine_service,
             hide_engine_trays: false,
             set_virtual_sink: None,
+            finedesk_service_action: None,
+            disable_fast_startup_hiberboot: false,
+            elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1078,6 +1173,8 @@ pub async fn one_click_restore_host(
             return Err(format!("还原操作未全部完成：\n{}", logs.join("\n")));
         }
     }
+
+    crate::spawn_sync_daemon_config(&app);
 
     let pairing_status = get_host_pairing_status(app.clone()).await?;
     let _ = app.emit("host://pairing-updated", pairing_status.clone());
@@ -1129,6 +1226,9 @@ pub async fn allow_pairing_bridge_firewall(
             stop_sunshine_service: false,
             hide_engine_trays: false,
             set_virtual_sink: None,
+            finedesk_service_action: None,
+            disable_fast_startup_hiberboot: false,
+            elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)
@@ -1417,6 +1517,9 @@ pub async fn join_tailscale_with_auth_key(
             stop_sunshine_service: false,
             hide_engine_trays: true,
             set_virtual_sink: None,
+            finedesk_service_action: None,
+            disable_fast_startup_hiberboot: false,
+            elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
 
@@ -1569,6 +1672,9 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
                 stop_sunshine_service: false,
                 hide_engine_trays: true,
                 set_virtual_sink: None,
+                finedesk_service_action: None,
+                disable_fast_startup_hiberboot: false,
+                elevated_update_install: None,
                 status_output_path: out_path.to_string_lossy().into_owned(),
             };
             let raw = serde_json::to_string_pretty(&plan)
@@ -1615,9 +1721,12 @@ pub async fn install_tailscale_only(app: AppHandle) -> Result<TailscaleStatus, S
 pub async fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     let allowed = trimmed.starts_with("https://login.tailscale.com/")
-        || trimmed.starts_with("https://tailscale.com/");
+        || trimmed.starts_with("https://tailscale.com/")
+        || trimmed.starts_with("https://github.com/FineDesk/")
+        || trimmed == "https://finedesk.cc"
+        || trimmed.starts_with("https://finedesk.cc/");
     if !allowed {
-        return Err("仅允许打开受信任的官方组网控制台链接".to_string());
+        return Err("仅允许打开受信任的官方链接".to_string());
     }
     #[cfg(windows)]
     {
@@ -1741,6 +1850,9 @@ pub async fn apply_silent_engine_mode(app: AppHandle) -> Result<Vec<String>, Str
             stop_sunshine_service: false,
             hide_engine_trays: true,
             set_virtual_sink: None,
+            finedesk_service_action: None,
+            disable_fast_startup_hiberboot: false,
+            elevated_update_install: None,
             status_output_path: out_path.to_string_lossy().into_owned(),
         };
         let raw = serde_json::to_string_pretty(&plan)
@@ -1800,6 +1912,7 @@ pub async fn get_relay_settings() -> Result<RelaySettings, String> {
 
 #[tauri::command]
 pub async fn save_relay_settings(
+    app: AppHandle,
     relay_url: String,
     ttl_secs: Option<u64>,
 ) -> Result<RelaySettings, String> {
@@ -1817,6 +1930,7 @@ pub async fn save_relay_settings(
             .clamp(MIN_RELAY_TTL_SECS, MAX_RELAY_TTL_SECS),
     };
     crate::state::save_relay_settings(&next)?;
+    crate::spawn_sync_daemon_config(&app);
     Ok(next)
 }
 
@@ -2387,6 +2501,9 @@ pub async fn set_host_auto_mute(
                 stop_sunshine_service: false,
                 hide_engine_trays: false,
                 set_virtual_sink: Some(desired_sink_id.unwrap_or_default()),
+                finedesk_service_action: None,
+                disable_fast_startup_hiberboot: false,
+                elevated_update_install: None,
                 status_output_path: out_path.to_string_lossy().into_owned(),
             };
             let raw = serde_json::to_string_pretty(&plan)

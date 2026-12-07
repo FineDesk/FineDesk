@@ -2,6 +2,23 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **Windows Session 0 Lock-Screen Auto-Start Guard (`FineDeskService`)**:
+  - New Win32 SCM system service daemon (`--service`) that boots before Windows desktop login to guard `SunshineService`, `Tailscale --unattended`, and the `:47995` pairing/control & WoL listener while sitting on the lock screen.
+  - Seamless tray UI takeover (`handover` + `5s` heartbeat) upon desktop login, with automatic Session 0 reclamation on exit or heartbeat timeout.
+  - Least-privilege `asInvoker` installer preserved; one-click in-app UAC elevation (`ShellExecuteW("runas")`) to install/start/stop/remove the service, with `SYSTEM + Administrators` DACL and `CRYPTPROTECT_LOCAL_MACHINE` DPAPI protection for `%PROGRAMDATA%\FineDesk\service-state.json`.
+- **Push Update Notification & One-Click Verified Auto-Updater**:
+  - Proactive update banner/modal & badge (`UpdateModal`), in-app installer download with progress, mandatory `https://` and dual SHA-256 verification (post-download + pre-install anti-TOCTOU).
+  - Automatic fallback to `https://finedesk.cc/latest.json` (`schema_version: 1`) when GitHub Releases is unreachable, with anti-downgrade guard.
+  - Portable install guard (`.portable` marker prevents blind NSIS overwrite + Zip-Slip protection) and UAC `--elevated-apply` stop-service -> upgrade -> restart-service flow when `FineDeskService` is installed.
+  - Added `website/latest.json` manifest and `scripts/generate-latest-manifest.ps1`.
+- **Wake-on-LAN (LAN Direct + Zero-Knowledge Relay Proxy) & BIOS/NIC Wizard**:
+  - Persistent MAC address, subnet broadcast, and WoL port storage on paired device cards (automatically propagated via `FD-SHARE` pairing bundles with `wol_relay_enabled` on by default).
+  - Standard 102-byte Magic Packet multi-NIC broadcast for LAN wakeup, plus cross-network proxy wakeup via existing `https://relay.finedesk.cc` v1 blind mailbox (MAC-derived `slot_id` + AES-256-GCM encryption, `409 Conflict` duplicate guard, role anti-self-consumption, timestamp skew & `request_id` replay protection).
+  - Built-in Windows BIOS/NIC Wake-on-LAN readiness probe & wizard (`WolWizardModal`) with one-click elevated disable of Windows Fast Startup (`HiberbootEnabled`).
+
 ## [0.1.0] - 2026-12-06
 
 Initial open-source public release (`GPL-3.0-only`).

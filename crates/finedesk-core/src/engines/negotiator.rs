@@ -128,6 +128,13 @@ mod tests {
             yuv444: true,
             rdp_fallback_enabled: true,
             prefer_windowed: false,
+            mac_address: None,
+            lan_ip: None,
+            subnet_mask: None,
+            wol_broadcast_ip: None,
+            wol_port: None,
+            wol_relay_enabled: false,
+            wol_channel_id: None,
         };
         let rtx2070 = GpuAdapterInfo {
             name: "NVIDIA GeForce RTX 2070".into(),
@@ -167,6 +174,13 @@ mod tests {
             yuv444: true,
             rdp_fallback_enabled: true,
             prefer_windowed: true,
+            mac_address: None,
+            lan_ip: None,
+            subnet_mask: None,
+            wol_broadcast_ip: None,
+            wol_port: None,
+            wol_relay_enabled: false,
+            wol_channel_id: None,
         };
         let cfg = negotiate_stream_config(&card, &[], Some((2560, 1440)), Some(120));
         assert_eq!(cfg.window_mode, WindowMode::Windowed);
@@ -190,6 +204,13 @@ mod tests {
             yuv444: true,
             rdp_fallback_enabled: false,
             prefer_windowed: false,
+            mac_address: None,
+            lan_ip: None,
+            subnet_mask: None,
+            wol_broadcast_ip: None,
+            wol_port: None,
+            wol_relay_enabled: false,
+            wol_channel_id: None,
         };
         let cfg = negotiate_stream_config(&card, &[], Some((1920, 1080)), Some(60));
         assert_eq!(cfg.fps, 60);

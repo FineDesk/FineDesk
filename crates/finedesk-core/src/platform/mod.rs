@@ -337,6 +337,28 @@ pub fn is_encrypted_local_secret(stored: &str) -> bool {
     }
 }
 
+pub fn dpapi_encrypt_machine_string(plaintext: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::dpapi_encrypt_machine_string(plaintext)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(plaintext.to_string())
+    }
+}
+
+pub fn dpapi_decrypt_machine_string(stored: &str) -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    {
+        windows::dpapi::dpapi_decrypt_machine_string(stored)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok((stored.to_string(), false))
+    }
+}
+
 pub fn random_secret_alphanumeric(len: usize) -> String {
     #[cfg(windows)]
     {
@@ -734,6 +756,18 @@ pub struct AutoStartStatus {
     pub running_from_temp_dir: bool,
     pub registered_command: Option<String>,
     pub current_exe_path: String,
+    #[serde(default)]
+    pub service_installed: bool,
+    #[serde(default)]
+    pub service_running: bool,
+    #[serde(default)]
+    pub service_start_auto: bool,
+    #[serde(default)]
+    pub service_matches_current_exe: bool,
+    #[serde(default)]
+    pub service_binary_path: Option<String>,
+    #[serde(default)]
+    pub autostart_mode: String,
 }
 
 pub fn probe_windows_autostart() -> AutoStartStatus {
@@ -751,8 +785,114 @@ pub fn probe_windows_autostart() -> AutoStartStatus {
             running_from_temp_dir: false,
             registered_command: None,
             current_exe_path: String::new(),
+            service_installed: false,
+            service_running: false,
+            service_start_auto: false,
+            service_matches_current_exe: false,
+            service_binary_path: None,
+            autostart_mode: "disabled".to_string(),
         }
     }
+}
+
+#[cfg(windows)]
+pub use windows::service_manager::{
+    FINEDESK_SERVICE_NAME, ServiceInstallAction, WindowsServiceProbe, apply_service_action,
+    format_service_image_path, probe_finedesk_service, run_scm_service_dispatcher,
+    service_command_matches_exe,
+};
+
+#[cfg(not(windows))]
+pub const FINEDESK_SERVICE_NAME: &str = "FineDeskService";
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceInstallAction {
+    InstallAndStart,
+    Start,
+    Stop,
+    Uninstall,
+    Repair,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WindowsServiceProbe {
+    pub service_name: String,
+    pub installed: bool,
+    pub running: bool,
+    pub current_state: String,
+    pub start_type_auto: bool,
+    pub binary_path: Option<String>,
+    pub matches_current_exe: bool,
+}
+
+#[cfg(not(windows))]
+pub fn probe_finedesk_service() -> WindowsServiceProbe {
+    WindowsServiceProbe {
+        service_name: FINEDESK_SERVICE_NAME.to_string(),
+        installed: false,
+        running: false,
+        current_state: "not_installed".to_string(),
+        start_type_auto: false,
+        binary_path: None,
+        matches_current_exe: false,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_service_action(
+    _action: ServiceInstallAction,
+    _exe_path: &std::path::Path,
+) -> Result<WindowsServiceProbe, String> {
+    Err("Windows 系统守护服务仅支持 Windows 平台。".to_string())
+}
+
+#[cfg(windows)]
+pub use windows::wol_probe::{
+    WolAdapterSnapshot, WolHostProbeSnapshot, detect_local_physical_macs, probe_windows_wol_host,
+};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WolAdapterSnapshot {
+    pub name: String,
+    pub description: String,
+    pub adapter_guid: String,
+    pub mac_address: String,
+    pub ipv4: Option<String>,
+    pub prefix_len: Option<u8>,
+    pub is_up: bool,
+    pub is_wireless: bool,
+    pub is_virtual: bool,
+    pub wake_on_magic_packet: Option<bool>,
+    pub shutdown_wake_on_lan: Option<bool>,
+    pub wake_armed: bool,
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WolHostProbeSnapshot {
+    pub adapters: Vec<WolAdapterSnapshot>,
+    pub fast_startup_enabled: Option<bool>,
+    pub powercfg_wake_armed_devices: Vec<String>,
+    pub powercfg_error: Option<String>,
+}
+
+#[cfg(not(windows))]
+pub fn probe_windows_wol_host() -> WolHostProbeSnapshot {
+    WolHostProbeSnapshot {
+        adapters: Vec::new(),
+        fast_startup_enabled: None,
+        powercfg_wake_armed_devices: Vec::new(),
+        powercfg_error: Some("非 Windows 系统暂不支持硬件 WoL 探测".to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_local_physical_macs() -> Vec<String> {
+    Vec::new()
 }
 
 pub fn set_windows_autostart(

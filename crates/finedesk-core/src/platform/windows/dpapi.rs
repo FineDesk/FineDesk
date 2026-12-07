@@ -3,12 +3,14 @@ use std::slice;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB,
-    CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows::core::w;
 
 pub const DPAPI_PREFIX: &str = "dpapi:v1:";
+pub const DPAPI_MACHINE_PREFIX: &str = "dpapi-lm:v1:";
 const FINEDESK_ENTROPY: &[u8] = b"FineDesk.LocalHostCredentials.v1";
+const FINEDESK_MACHINE_ENTROPY: &[u8] = b"FineDesk.ServiceState.v1";
 
 /// Encrypt a UTF-8 secret using Windows DPAPI (`CryptProtectData`, CurrentUser scope).
 /// The resulting ciphertext (`dpapi:v1:<hex>`) can only be decrypted by the same Windows
@@ -61,6 +63,9 @@ pub fn dpapi_encrypt_string(plaintext: &str) -> Result<String, String> {
 /// Legacy plaintext strings without the prefix are returned as-is along with `was_encrypted = false`
 /// so callers can transparently migrate them to DPAPI on next save.
 pub fn dpapi_decrypt_string(stored: &str) -> Result<(String, bool), String> {
+    if stored.starts_with(DPAPI_MACHINE_PREFIX) {
+        return Err("DPAPI 作用域不匹配：检测到 LocalMachine 密文，拒绝作为 CurrentUser 凭据解密".to_string());
+    }
     let Some(hex_payload) = stored.strip_prefix(DPAPI_PREFIX) else {
         return Ok((stored.to_string(), false));
     };
@@ -106,6 +111,108 @@ pub fn dpapi_decrypt_string(stored: &str) -> Result<(String, bool), String> {
 
     let text = String::from_utf8(plain_vec)
         .map_err(|e| format!("DPAPI 解密结果不是有效 UTF-8 文本: {e}"))?;
+    Ok((text, true))
+}
+
+/// Encrypt a UTF-8 secret using Windows DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE`).
+/// The resulting ciphertext (`dpapi-lm:v1:<hex>`) can be decrypted by `LocalSystem` (Session 0
+/// `FineDeskService`) and local Administrators on the same machine, bound to `FineDesk.ServiceState.v1`.
+pub fn dpapi_encrypt_machine_string(plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut plain_bytes = plaintext.as_bytes().to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: plain_bytes.len() as u32,
+        pbData: plain_bytes.as_mut_ptr(),
+    };
+
+    let mut entropy_bytes = FINEDESK_MACHINE_ENTROPY.to_vec();
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let res = unsafe {
+        CryptProtectData(
+            &in_blob,
+            w!("FineDesk Machine Service State"),
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+
+    if let Err(e) = res {
+        return Err(format!("Windows LocalMachine DPAPI 加密服务状态失败: {e}"));
+    }
+
+    let cipher_hex = unsafe {
+        let bytes = slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let encoded = hex::encode(bytes);
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
+        encoded
+    };
+
+    Ok(format!("{DPAPI_MACHINE_PREFIX}{cipher_hex}"))
+}
+
+/// Decrypt a machine-scope DPAPI-protected string (`dpapi-lm:v1:<hex>`).
+/// Legacy/unencrypted strings without the `dpapi-lm:v1:` prefix return `(stored, false)`
+/// unless they carry a `dpapi:v1:` CurrentUser prefix (which is rejected as wrong scope).
+pub fn dpapi_decrypt_machine_string(stored: &str) -> Result<(String, bool), String> {
+    if stored.starts_with(DPAPI_PREFIX) {
+        return Err("DPAPI 作用域不匹配：检测到 CurrentUser 密文，拒绝作为 LocalMachine 服务凭据解密".to_string());
+    }
+    let Some(hex_payload) = stored.strip_prefix(DPAPI_MACHINE_PREFIX) else {
+        return Ok((stored.to_string(), false));
+    };
+
+    let mut cipher_bytes = hex::decode(hex_payload.trim())
+        .map_err(|e| format!("解析 LocalMachine DPAPI 密文十六进制失败: {e}"))?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cipher_bytes.len() as u32,
+        pbData: cipher_bytes.as_mut_ptr(),
+    };
+
+    let mut entropy_bytes = FINEDESK_MACHINE_ENTROPY.to_vec();
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let res = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            Some(&entropy_blob),
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+
+    if let Err(e) = res {
+        return Err(format!(
+            "Windows LocalMachine DPAPI 解密失败（可能是作用域或本机密钥不匹配）: {e}"
+        ));
+    }
+
+    let plain_vec = unsafe {
+        let bytes = slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let copy = bytes.to_vec();
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut _)));
+        copy
+    };
+
+    let text = String::from_utf8(plain_vec)
+        .map_err(|e| format!("LocalMachine DPAPI 解密结果不是有效 UTF-8 文本: {e}"))?;
     Ok((text, true))
 }
 
@@ -215,5 +322,45 @@ mod tests {
         let pin = csprng_six_digits();
         assert_eq!(pin.len(), 6);
         assert!(pin.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn dpapi_machine_round_trip_encrypts_and_decrypts_cleanly() {
+        let secret = "FineDesk_ServiceState_Secret_2026!@#";
+        let encrypted = dpapi_encrypt_machine_string(secret).expect("machine dpapi encrypt");
+        assert!(encrypted.starts_with(DPAPI_MACHINE_PREFIX));
+        assert_ne!(encrypted, secret);
+        assert!(!encrypted.contains(secret));
+
+        let (decrypted, was_enc) =
+            dpapi_decrypt_machine_string(&encrypted).expect("machine dpapi decrypt");
+        assert!(was_enc);
+        assert_eq!(decrypted, secret);
+
+        // Empty string stays empty
+        assert_eq!(dpapi_encrypt_machine_string("").unwrap(), "");
+        assert_eq!(
+            dpapi_decrypt_machine_string("plain-text").unwrap(),
+            ("plain-text".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn dpapi_rejects_cross_scope_and_wrong_entropy_decryption() {
+        let secret = "CrossScopeSecret_9911";
+        let user_enc = dpapi_encrypt_string(secret).expect("user dpapi encrypt");
+        let machine_enc = dpapi_encrypt_machine_string(secret).expect("machine dpapi encrypt");
+
+        // CurrentUser payload must fail machine decrypt both with original prefix and relabeled prefix
+        assert!(dpapi_decrypt_machine_string(&user_enc).is_err());
+        let user_hex = user_enc.strip_prefix(DPAPI_PREFIX).unwrap();
+        let relabeled_to_machine = format!("{DPAPI_MACHINE_PREFIX}{user_hex}");
+        assert!(dpapi_decrypt_machine_string(&relabeled_to_machine).is_err());
+
+        // Machine payload must fail user decrypt both with original prefix and relabeled prefix
+        assert!(dpapi_decrypt_string(&machine_enc).is_err());
+        let machine_hex = machine_enc.strip_prefix(DPAPI_MACHINE_PREFIX).unwrap();
+        let relabeled_to_user = format!("{DPAPI_PREFIX}{machine_hex}");
+        assert!(dpapi_decrypt_string(&relabeled_to_user).is_err());
     }
 }

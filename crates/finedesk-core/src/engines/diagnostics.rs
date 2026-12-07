@@ -107,7 +107,7 @@ fn redact_json_value(val: &mut serde_json::Value, redacted: &mut usize) {
                     if !v.is_null() {
                         let marker = if v
                             .as_str()
-                            .is_some_and(|s| s.starts_with("dpapi:v1:"))
+                            .is_some_and(|s| s.starts_with("dpapi:v1:") || s.starts_with("dpapi-lm:v1:"))
                         {
                             "[REDACTED_DPAPI_PROTECTED]"
                         } else {
@@ -360,6 +360,26 @@ auth=tskey-auth-k999999-secret
         assert!(!clean.contains("deadbeef1234"));
         assert!(clean.contains("[REDACTED_DPAPI_PROTECTED]"));
         assert!(clean.contains("\"allow_password_pairing\": true"));
+    }
+
+    #[test]
+    fn redacts_wol_channel_secret_ipc_token_and_machine_dpapi() {
+        let raw = r#"{
+          "ipc_token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "wol_channels": [
+            {
+              "channel_id": "abc123",
+              "wol_channel_secret": "dpapi-lm:v1:cafebabe",
+              "secret_dpapi": "dpapi:v1:feedface"
+            }
+          ]
+        }"#;
+        let (clean, count) = sanitize_json_text(raw);
+        assert_eq!(count, 3);
+        assert!(!clean.contains("0123456789abcdef"));
+        assert!(!clean.contains("cafebabe"));
+        assert!(!clean.contains("feedface"));
+        assert!(clean.contains("[REDACTED_DPAPI_PROTECTED]"));
     }
 
     #[test]

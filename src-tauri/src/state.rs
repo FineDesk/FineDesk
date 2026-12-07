@@ -441,6 +441,8 @@ pub struct ClientPreferences {
     /// installs automatically enable zero-UAC silent tray auto-start on boot and self-heal moved paths.
     #[serde(default)]
     pub windows_autostart_opt_out: bool,
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
 }
 
 impl Default for ClientPreferences {
@@ -449,6 +451,7 @@ impl Default for ClientPreferences {
             auto_enable_mic_on_connect: true,
             minimize_to_tray_on_close: true,
             windows_autostart_opt_out: false,
+            dismissed_update_version: None,
         }
     }
 }
@@ -491,6 +494,9 @@ pub struct AppState {
     pub clipboard_watch_stop: Mutex<Option<Arc<AtomicBool>>>,
     pub minimize_to_tray_on_close: AtomicBool,
     pub app_quitting: AtomicBool,
+    pub updater: Arc<finedesk_core::engines::updater::UpdaterManager>,
+    pub bridge_shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub daemon_ipc_active: AtomicBool,
 }
 
 impl AppState {
@@ -500,6 +506,9 @@ impl AppState {
             .unwrap_or_else(|_| "FineDesk-Host".to_string());
         let cfg = load_or_init_host_pairing_config();
         let prefs = load_client_preferences();
+        let updater = Arc::new(finedesk_core::engines::updater::UpdaterManager::with_defaults(
+            prefs.dismissed_update_version.clone(),
+        ));
         Self {
             active_session: Mutex::new(None),
             managed_stream: Mutex::new(None),
@@ -510,6 +519,9 @@ impl AppState {
             clipboard_watch_stop: Mutex::new(None),
             minimize_to_tray_on_close: AtomicBool::new(prefs.minimize_to_tray_on_close),
             app_quitting: AtomicBool::new(false),
+            updater,
+            bridge_shutdown_tx: Mutex::new(None),
+            daemon_ipc_active: AtomicBool::new(false),
         }
     }
 }
@@ -597,6 +609,7 @@ mod tests {
             auto_enable_mic_on_connect: false,
             minimize_to_tray_on_close: false,
             windows_autostart_opt_out: true,
+            dismissed_update_version: Some("0.2.0".to_string()),
         };
         save_client_preferences_at(&tmp, &disabled).unwrap();
         let reloaded = load_client_preferences_at(&tmp);

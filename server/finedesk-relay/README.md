@@ -67,3 +67,20 @@ cargo build --release
 - `FINEDESK_RELAY_PUT_RPM`：单 IP 每分钟最多存件次数（默认 `10`）
 - `FINEDESK_RELAY_MAX_SLOTS`：内存最大并发槽位上限（默认 `10000`）
 - `FINEDESK_TRUST_PROXY`：若前置 Nginx/Caddy 反代，设为 `true` 以读取 `X-Real-IP` / `X-Forwarded-For`
+
+---
+
+## 跨网远程开机（WoL）信封兼容性与轮询限流建议
+
+FineDesk 跨网远程开机（Wake-on-LAN）代理完全复用现有 `v1` 盲信箱接口（`/v1/mailbox/{slot_id}`），**无需修改服务端代码或升级 KV 数据结构**：
+
+1. **信封格式兼容**：主控端投递标准 `v1` 密文信封 `{ v: 1, salt, nonce, ct, ttl_secs }`（`AES-256-GCM` 加密，密文内含 `WolRelayCommand` 与防重放 `request_id`，`ttl_secs` 默认 `120`，总请求体严格 `<= 4096 B`）。服务端全程无法获知目标 MAC 地址、广播 IP 或 WoL 通道密钥。
+2. **按目标 MAC 隔离的 `slot_id`**：
+   - `slot_id = hex(SHA256("finedesk-wol-v1-slot:" || master_key || target_mac_bytes))`（64 位小写 hex）。
+   - 每台被唤醒电脑拥有独立槽位，避免主控端“自烧”或同通道多台主机互相覆盖；若前一条唤醒指令尚未被局域网助手取走，`PUT` 返回 `409 Conflict`（客户端按 `AlreadyQueued` 正常处理，不会误删待唤醒槽位）。
+3. **默认 `20s` 轮询与 `5 RPM` 限流兼容**：
+   - 局域网代唤醒助手（Helper）默认轮询间隔为 **`20` 秒**（每台目标设备约 `3 GET/min`），可直接稳定运行在 Cloudflare Worker / EdgeOne / Rust 服务端的默认 **`5 RPM`**（`GET_RATE_LIMIT_PER_MIN=5` / `FINEDESK_RELAY_GET_RPM=5`）限流阈值之下，且客户端遇到 `HTTP 429` 会自动退避 `60s`。
+4. **自建部署高响应度建议（可选）**：
+   - 若自建中继并希望开启 **`5s`–`10s` 高频轮询**，或同一局域网出口 IP 下有多个代唤醒目标 MAC，建议在部署环境变量中设置：
+     - **Cloudflare Worker / EdgeOne**：`GET_RATE_LIMIT_PER_MIN=15`（或按目标数量适当调高）
+     - **Rust / Docker 自建服务端**：`FINEDESK_RELAY_GET_RPM=15`

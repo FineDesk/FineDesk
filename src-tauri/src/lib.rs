@@ -18,7 +18,17 @@ use finedesk_core::engines::installer::{
     default_moonlight_runtime_dir, extract_moonlight_zip, inspect_moonlight_runtime,
     load_moonlight_component,
 };
-use finedesk_core::engines::pairing_bridge::{PAIRING_BRIDGE_PORT, run_pairing_bridge_listener};
+use finedesk_core::engines::daemon::{
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, DaemonConfigSnapshot, DaemonIpcClient, DaemonWolChannelConfig,
+};
+use finedesk_core::engines::pairing_bridge::{
+    PAIRING_BRIDGE_PORT, run_pairing_bridge_listener_with_shutdown,
+};
+use finedesk_core::engines::wol::{
+    MAX_HELPER_POLL_INTERVAL_SECS, MIN_HELPER_POLL_INTERVAL_SECS, WolChannelRole,
+    WolReplayCache, decrypt_channel_secret, load_wol_local_config_at, poll_wol_config_once,
+};
+use finedesk_core::engines::updater::probe_finedesk_service_installed;
 use finedesk_core::engines::sunshine_api::{
     SunshineAuthState, auto_initialize_sunshine_credentials, close_active_sunshine_app,
     probe_sunshine_auth_state, probe_sunshine_serverinfo_busy,
@@ -26,10 +36,127 @@ use finedesk_core::engines::sunshine_api::{
 
 use state::{AppState, append_chat_message, save_host_pairing_config};
 
+fn wol_role_to_str(role: WolChannelRole) -> &'static str {
+    match role {
+        WolChannelRole::ControllerOnly => "controller_only",
+        WolChannelRole::HelperOnly => "helper_only",
+        WolChannelRole::HelperAndController => "helper_and_controller",
+    }
+}
+
+pub fn build_full_daemon_config_snapshot(state: &AppState) -> DaemonConfigSnapshot {
+    let mut cfg = state.pairing_bridge.get_config();
+    if cfg.access_password.trim().is_empty() {
+        cfg = state::load_or_init_host_pairing_config();
+    }
+    let relay = state::load_relay_settings();
+    let receive_dir = state.pairing_bridge.receive_dir();
+    let wol_cfg = load_wol_local_config_at(&commands::wol::wol_config_path());
+    state.pairing_bridge.set_wol_channels(wol_cfg.channels.clone());
+
+    let wol_channels = wol_cfg
+        .channels
+        .iter()
+        .filter_map(|c| {
+            let secret = decrypt_channel_secret(c).ok()?;
+            Some(DaemonWolChannelConfig {
+                channel_id: c.channel_id.clone(),
+                label: c.label.clone(),
+                wol_channel_secret: secret,
+                relay_url: c.relay_url.clone(),
+                role: wol_role_to_str(c.role).to_string(),
+                lan_subnet_cidr: c.lan_subnet_cidr.clone(),
+                helper_target_macs: c.helper_target_macs.clone(),
+            })
+        })
+        .collect();
+
+    DaemonConfigSnapshot {
+        host_name: state.pairing_bridge.host_name.clone(),
+        access_password: cfg.access_password,
+        sunshine_username: cfg.sunshine_username,
+        sunshine_password: cfg.sunshine_password,
+        allow_password_pairing: cfg.allow_password_pairing,
+        allow_lan_pairing: cfg.allow_lan_pairing,
+        receive_dir: Some(receive_dir.to_string_lossy().into_owned()),
+        relay_url: relay.relay_url,
+        relay_ttl_secs: relay.ttl_secs,
+        wol_helper_enabled: wol_cfg.helper_enabled,
+        wol_helper_poll_interval_secs: wol_cfg.helper_poll_interval_secs,
+        wol_channels,
+    }
+}
+
+pub fn spawn_sync_daemon_config(app: &AppHandle) {
+    let snapshot = {
+        let st = app.state::<AppState>();
+        build_full_daemon_config_snapshot(&st)
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Ok(client) = DaemonIpcClient::default_local() {
+            let _ = client.sync_config(&snapshot).await;
+        }
+    });
+}
+
+fn start_daemon_heartbeat_if_needed(app: &AppHandle, client: DaemonIpcClient) {
+    let st = app.state::<AppState>();
+    if st.daemon_ipc_active.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tray_pid = std::process::id();
+    let hb_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(
+            DEFAULT_HEARTBEAT_INTERVAL_SECS,
+        ));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let st = hb_app.state::<AppState>();
+            if st.app_quitting.load(Ordering::SeqCst)
+                || !st.daemon_ipc_active.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            if client.heartbeat(tray_pid).await.is_err() {
+                st.daemon_ipc_active.store(false, Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+}
+
+pub async fn sync_tray_daemon_bridge_after_service_action(
+    app: &AppHandle,
+    service_started: bool,
+) {
+    let st = app.state::<AppState>();
+    if !service_started {
+        st.daemon_ipc_active.store(false, Ordering::SeqCst);
+        return;
+    }
+    let tray_holds_bridge = st
+        .bridge_listen_ip
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    if !tray_holds_bridge {
+        return;
+    }
+    if let Ok(client) = DaemonIpcClient::default_local() {
+        let snapshot = build_full_daemon_config_snapshot(&st);
+        let _ = client.sync_config(&snapshot).await;
+        if client.handover(std::process::id()).await.is_ok() {
+            start_daemon_heartbeat_if_needed(app, client);
+        }
+    }
+}
+
 /// Start the unified FineDesk local bridge listener on `0.0.0.0:47995` once.
-/// Every accepted socket is strictly gated by `is_allowed_peer(peer_ip, cfg.allow_lan_pairing)`
-/// BEFORE any HTTP bytes are read: Tailscale (`100.64.0.0/10`) and loopback are always allowed,
-/// RFC1918 LAN is allowed only when toggled on, and public internet IPs are ALWAYS rejected.
+/// If Session 0 `FineDeskService` is running, Tray UI syncs config, executes IPC `handover`
+/// so Session 0 stops its `:47995` listener cleanly, binds `:47995` with retry/backoff,
+/// and maintains a `5s` IPC heartbeat (with standalone fallback if daemon is absent).
 pub fn ensure_tailscale_bridge_started(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let bind_ip_str = "0.0.0.0".to_string();
@@ -37,18 +164,36 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
             return;
         };
 
-        let state = app.state::<AppState>();
-        {
-            let Ok(mut g) = state.bridge_listen_ip.lock() else {
-                return;
-            };
-            if g.is_some() {
-                return;
+        let (bridge_state, snapshot, shutdown_rx) = {
+            let state = app.state::<AppState>();
+            {
+                let Ok(mut g) = state.bridge_listen_ip.lock() else {
+                    return;
+                };
+                if g.is_some() {
+                    return;
+                }
+                *g = Some(bind_ip_str.clone());
             }
-            *g = Some(bind_ip_str.clone());
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            if let Ok(mut g) = state.bridge_shutdown_tx.lock() {
+                *g = Some(tx);
+            }
+            let snap = build_full_daemon_config_snapshot(&state);
+            (state.pairing_bridge.clone(), snap, rx)
+        };
+
+        // Negotiate handover with Session 0 daemon if reachable
+        if let Ok(client) = DaemonIpcClient::default_local() {
+            if client.status().await.is_ok() {
+                let tray_pid = std::process::id();
+                let _ = client.sync_config(&snapshot).await;
+                if client.handover(tray_pid).await.is_ok() {
+                    start_daemon_heartbeat_if_needed(&app, client);
+                }
+            }
         }
 
-        let bridge_state = state.pairing_bridge.clone();
         let h_pair = app.clone();
         let on_incoming_pair = Arc::new(move |req| {
             let _ = h_pair.emit("host://incoming-pair-request", req);
@@ -118,14 +263,30 @@ pub fn ensure_tailscale_bridge_started(app: AppHandle) {
         });
 
         let addr = SocketAddr::new(ip, PAIRING_BRIDGE_PORT);
-        let _ = run_pairing_bridge_listener(
-            addr,
-            bridge_state,
-            on_incoming_pair,
-            on_file_received,
-            on_chat_received,
-        )
-        .await;
+        let backoff_ms = [120u64, 200, 300, 450, 600, 800, 1000, 1200];
+        for (idx, delay) in backoff_ms.iter().enumerate() {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let res = run_pairing_bridge_listener_with_shutdown(
+                addr,
+                bridge_state.clone(),
+                on_incoming_pair.clone(),
+                on_file_received.clone(),
+                on_chat_received.clone(),
+                shutdown_rx.clone(),
+            )
+            .await;
+            if res.is_ok() || *shutdown_rx.borrow() || idx + 1 == backoff_ms.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(*delay)).await;
+        }
+
+        let st = app.state::<AppState>();
+        if let Ok(mut g) = st.bridge_listen_ip.lock() {
+            *g = None;
+        }
     });
 }
 
@@ -134,6 +295,35 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+fn release_daemon_bridge_sync(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if let Ok(mut g) = st.bridge_shutdown_tx.lock() {
+        if let Some(tx) = g.take() {
+            let _ = tx.send(true);
+        }
+    }
+    if st.daemon_ipc_active.swap(false, Ordering::SeqCst) {
+        let tray_pid = std::process::id();
+        let handle = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async {
+                    if let Ok(client) = DaemonIpcClient::default_local() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(900),
+                            client.release(tray_pid),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        let _ = handle.join();
     }
 }
 
@@ -146,6 +336,7 @@ pub fn trigger_clean_app_exit(app: &AppHandle) {
             let _ = proc.child.kill();
         }
     }
+    release_daemon_bridge_sync(app);
     app.exit(0);
 }
 
@@ -378,6 +569,13 @@ pub fn run() {
                                         yuv444: true,
                                         rdp_fallback_enabled: false,
                                         prefer_windowed: false,
+                                        mac_address: None,
+                                        lan_ip: None,
+                                        subnet_mask: None,
+                                        wol_broadcast_ip: None,
+                                        wol_port: None,
+                                        wol_relay_enabled: false,
+                                        wol_channel_id: None,
                                     };
                                     if let Ok(all) = commands::client::upsert_saved_device(card) {
                                         let _ = h_trust.emit("client://devices-updated", all);
@@ -427,6 +625,7 @@ pub fn run() {
                         cfg.sunshine_password = Some(p);
                         if save_host_pairing_config(&cfg).is_ok() {
                             state.pairing_bridge.update_config(cfg);
+                            spawn_sync_daemon_config(&h_auto_init);
                             if let Ok(view) =
                                 commands::host::get_host_pairing_status(h_auto_init.clone()).await
                             {
@@ -514,6 +713,87 @@ pub fn run() {
                         let _ = close_active_sunshine_app(&u, &p).await;
                         paused_since = None;
                     }
+                }
+            });
+
+            // 5. Startup + 6h periodic zero-telemetry update check emitting `"app://update-state"`
+            let h_upd = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+                loop {
+                    ticker.tick().await;
+                    let st = h_upd.state::<AppState>();
+                    if st.app_quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let svc_installed = tokio::task::spawn_blocking(probe_finedesk_service_installed)
+                        .await
+                        .unwrap_or(false);
+                    st.updater.set_service_installed(svc_installed);
+                    let emit_app = h_upd.clone();
+                    let _ = st
+                        .updater
+                        .check_for_update(false, move |snap| {
+                            let _ = emit_app.emit(
+                                commands::updater::UPDATE_STATE_EVENT,
+                                snap.clone(),
+                            );
+                        })
+                        .await;
+                }
+            });
+
+            // 6. Background WoL cross-network relay helper polling loop (active when Session 0
+            //    daemon is not already handling polling, and keeps PairingBridgeState synced)
+            let h_wol = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let mut replay_cache = WolReplayCache::default();
+                loop {
+                    let st = h_wol.state::<AppState>();
+                    if st.app_quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let wol_cfg = load_wol_local_config_at(&commands::wol::wol_config_path());
+                    st.pairing_bridge.set_wol_channels(wol_cfg.channels.clone());
+
+                    let mut sleep_secs = wol_cfg
+                        .helper_poll_interval_secs
+                        .clamp(MIN_HELPER_POLL_INTERVAL_SECS, MAX_HELPER_POLL_INTERVAL_SECS);
+
+                    let daemon_running = st.daemon_ipc_active.load(Ordering::SeqCst);
+                    if wol_cfg.helper_enabled && !wol_cfg.channels.is_empty() && !daemon_running {
+                        let relay = state::load_relay_settings();
+                        let (local_macs, local_lan_ips) = tokio::task::spawn_blocking(|| {
+                            let macs = finedesk_core::platform::detect_local_physical_macs();
+                            let ips: Vec<std::net::Ipv4Addr> =
+                                finedesk_core::platform::detect_local_lan_ipv4s()
+                                    .into_iter()
+                                    .filter_map(|s| s.parse::<std::net::Ipv4Addr>().ok())
+                                    .collect();
+                            (macs, ips)
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let outcome = poll_wol_config_once(
+                            &wol_cfg,
+                            &relay.relay_url,
+                            &local_macs,
+                            &local_lan_ips,
+                            &mut replay_cache,
+                        )
+                        .await;
+                        for woken in outcome.woken_targets {
+                            let _ = h_wol.emit("wol://woke-target", woken);
+                        }
+                        if let Some(backoff) = outcome.rate_limited_backoff_secs {
+                            sleep_secs = sleep_secs.max(backoff);
+                        }
+                    }
+
+                    tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
                 }
             });
 
@@ -622,6 +902,22 @@ pub fn run() {
             commands::overlay::send_remote_voice_text,
             commands::overlay::get_remote_mic_state,
             commands::overlay::toggle_remote_mic_passthrough,
+            commands::daemon::get_daemon_service_status,
+            commands::daemon::set_windows_service_daemon,
+            commands::daemon::sync_daemon_service_config,
+            commands::updater::get_update_state,
+            commands::updater::check_app_update_v2,
+            commands::updater::download_and_install_update,
+            commands::updater::install_ready_update,
+            commands::updater::dismiss_update_push,
+            commands::wol::get_wol_config,
+            commands::wol::save_wol_config,
+            commands::wol::create_wol_channel_invite,
+            commands::wol::import_wol_channel_invite,
+            commands::wol::run_wol_readiness_wizard,
+            commands::wol::disable_windows_fast_startup,
+            commands::wol::wake_device_wol,
+            commands::wol::test_wol_local_magic_packet,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FineDesk application")
@@ -631,6 +927,7 @@ pub fn run() {
                 tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
             ) {
                 commands::overlay::stop_remote_mic_passthrough(app_handle);
+                release_daemon_bridge_sync(app_handle);
             }
         });
 }
