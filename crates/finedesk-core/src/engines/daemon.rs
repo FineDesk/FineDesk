@@ -388,47 +388,66 @@ pub fn default_daemon_programdata_dir() -> PathBuf {
 }
 
 fn check_single_path_not_reparse(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "安全拦截：检测到符号链接/重解析点路径，拒绝访问 {}",
-                    path.display()
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(format!(
-                "检查路径元数据失败（{}）: {e}",
-                path.display()
-            ));
-        }
-    }
-
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError,
+        };
         use windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
         };
         use windows::core::PCWSTR;
 
+        // On Windows, `GetFileAttributesW` inspects the path entry directly (without following
+        // symlinks/junctions) and checks `FILE_ATTRIBUTE_REPARSE_POINT` without requiring
+        // `CreateFileW` handle-open rights on SYSTEM-hardened parent directories such as
+        // `C:\ProgramData\FineDesk`.
         let wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return Ok(());
+            }
             return Err(format!(
-                "安全拦截：检测到 Windows 重解析点/目录联接（Junction），拒绝访问 {}",
+                "检查路径属性失败（{}）: Win32 error {}",
+                path.display(),
+                err.0
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!(
+                "安全拦截：检测到 Windows 符号链接/重解析点/目录联接（Junction），拒绝访问 {}",
                 path.display()
             ));
         }
+        Ok(())
     }
 
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "安全拦截：检测到符号链接/重解析点路径，拒绝访问 {}",
+                        path.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "检查路径元数据失败（{}）: {e}",
+                path.display()
+            )),
+        }
+    }
 }
 
 /// Reject any `..` parent traversal, symlink, junction, or reparse point at `target` or any of its existing ancestors.
@@ -1915,5 +1934,18 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = sup_task.await;
         let _ = fs::remove_dir_all(&paths.base_dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "live probe against installed Windows FineDeskService"]
+    async fn live_production_daemon_ipc_probe() {
+        let client = DaemonIpcClient::default_local()
+            .expect("non-admin DaemonIpcClient::default_local must succeed");
+        let st = client
+            .status()
+            .await
+            .expect("non-admin DaemonIpcClient::status must return HTTP 200");
+        assert!(st.daemon_running, "FineDeskService should be running");
+        println!("LIVE_DAEMON_STATUS={:?}", st);
     }
 }
