@@ -28,6 +28,7 @@
 
         <nav class="nav-links" aria-label="主导航">
           <a href="#features" data-i18n="nav_features">核心功能</a>
+          <a href="#guide" data-i18n="nav_guide">上手教程</a>
           <a href="#compare" data-i18n="nav_compare">为什么选 FineDesk</a>
           <a href="#security" data-i18n="nav_security">隐私与安全</a>
           <a href="#faq" data-i18n="nav_faq">常见问题</a>
@@ -124,6 +125,9 @@
             </div>
             <div class="cinema-caption" data-i18n="cinema_caption">
               全流程实机特性展示：4:4:4 120Hz · 8 位码互信 · 悬浮顶边条 · 双栏文件管理 · 办公自动静音
+            </div>
+            <div class="cinema-jump">
+              <a href="#guide" data-i18n="cinema_jump_guide">刚安装好？直接看 2 分钟新手上手操作教程 ↓</a>
             </div>
           </div>
         </div>
@@ -233,8 +237,8 @@
         </div>
       </section>
 
-      <!-- 3-Step Quickstart -->
-      <section class="section">
+      <!-- 3-Step Quickstart & Hands-On Guide Video -->
+      <section id="guide" class="section">
         <div class="container">
           <div class="section-head">
             <div class="section-eyebrow" data-i18n="step_eyebrow">QUICK START</div>
@@ -263,6 +267,31 @@
               <p data-i18n="s3_d">
                 点击卡片「连接桌面」，自动协商 HEVC 4:4:4 1:1 画质、同步剪贴板与语音麦克风。
               </p>
+            </div>
+          </div>
+
+          <div class="cinema-wrap">
+            <div class="cinema-frame">
+              <div class="cinema-topbar">
+                <div class="cinema-dots" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </div>
+                <span class="cinema-title-text" data-i18n="guide_video_title">FineDesk v1.0 新手上手操作教程 · 1080p 60fps 全步骤演示</span>
+                <span class="cinema-codec-tag">6-STEP GUIDE</span>
+              </div>
+              <video
+                class="cinema-video"
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/guide-poster.jpg"
+              >
+                <source src="./assets/finedesk-guide-v1.mp4" type="video/mp4" />
+                你的浏览器不支持 HTML5 视频播放，可前往 GitHub Releases 查看新手上手教程视频。
+              </video>
+            </div>
+            <div class="cinema-caption" data-i18n="guide_video_caption">
+              6 步从零配通：下载与安全放行 · 被控端生成 8 位码 · 主控端互信 · 顶边条切屏开麦 · 双栏传文件与临时协助 · 办公防打扰与实体麦守护
             </div>
           </div>
         </div>

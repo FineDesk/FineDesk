@@ -29,6 +29,14 @@
 
 ---
 
+## Quick Start Video Guide (2 min, 6 Steps)
+
+https://github.com/user-attachments/assets/53f06812-7263-46f6-9e03-15c8bac0034c
+
+> Watch the 1080p 60fps stream at [finedesk.cc/#guide](https://finedesk.cc/#guide) or download the 60fps master file from Releases: [FineDesk-Guide-v1.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.0-zh.mp4) *(Chinese narration with visual walkthrough)*.
+
+---
+
 ## Download & Installation
 
 Get the latest binaries from [GitHub Releases](https://github.com/FineDesk/FineDesk/releases) or [finedesk.cc](https://finedesk.cc):

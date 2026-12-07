@@ -62,7 +62,11 @@
 
 ---
 
-## 30 秒快速上手
+## 30 秒快速上手（含 2 分钟视频教程）
+
+https://github.com/user-attachments/assets/53f06812-7263-46f6-9e03-15c8bac0034c
+
+> 也可前往官网在线观看 1080p 60fps 流畅版：[finedesk.cc/#guide](https://finedesk.cc/#guide)，或在 Releases 下载 1080p 60fps 母带版：[FineDesk-Guide-v1.0-zh.mp4](https://github.com/FineDesk/FineDesk/releases/download/v0.1.0/FineDesk-Guide-v1.0-zh.mp4)。
 
 1. **在被控电脑（如办公室台式机）**：
    - 打开 FineDesk，点击底部「启用本机被控 / 生成专属连接码」→ 自动完成主机端配置并生成 **8 位连接码**（5 分钟有效、阅后即焚）。
