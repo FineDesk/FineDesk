@@ -630,20 +630,30 @@ pub fn run() {
                 if state.pairing_bridge.get_config().sunshine_bound() {
                     return;
                 }
-                if probe_sunshine_auth_state().await == SunshineAuthState::Uninitialized {
-                    if let Ok((u, p)) = auto_initialize_sunshine_credentials().await {
-                        let mut cfg = state.pairing_bridge.get_config();
-                        cfg.sunshine_username = Some(u);
-                        cfg.sunshine_password = Some(p);
-                        if save_host_pairing_config(&cfg).is_ok() {
-                            state.pairing_bridge.update_config(cfg);
-                            spawn_sync_daemon_config(&h_auto_init);
-                            if let Ok(view) =
-                                commands::host::get_host_pairing_status(h_auto_init.clone()).await
-                            {
-                                let _ = h_auto_init.emit("host://pairing-updated", view);
+                for attempt in 0..5 {
+                    match probe_sunshine_auth_state().await {
+                        SunshineAuthState::Uninitialized => {
+                            if let Ok((u, p)) = auto_initialize_sunshine_credentials().await {
+                                let mut cfg = state.pairing_bridge.get_config();
+                                cfg.sunshine_username = Some(u);
+                                cfg.sunshine_password = Some(p);
+                                if save_host_pairing_config(&cfg).is_ok() {
+                                    state.pairing_bridge.update_config(cfg);
+                                    spawn_sync_daemon_config(&h_auto_init);
+                                    if let Ok(view) =
+                                        commands::host::get_host_pairing_status(h_auto_init.clone())
+                                            .await
+                                    {
+                                        let _ = h_auto_init.emit("host://pairing-updated", view);
+                                    }
+                                }
                             }
+                            break;
                         }
+                        SunshineAuthState::Unreachable if attempt < 4 => {
+                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                        }
+                        _ => break,
                     }
                 }
             });

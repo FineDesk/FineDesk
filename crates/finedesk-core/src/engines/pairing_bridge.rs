@@ -1133,7 +1133,7 @@ where
             &payload.pin,
             &effective_client_name,
             Some(&peer_ip.to_string()),
-            10,
+            12,
         )
         .await
         {
@@ -1546,7 +1546,7 @@ pub async fn send_remote_pair_request(
     host_ip: &str,
     payload: &PairRequestPayload,
 ) -> Result<PairRequestResponse, String> {
-    let client = build_bridge_client(22)?;
+    let client = build_bridge_client(38)?;
     let url = format!(
         "http://{}:{}/v1/pair-request",
         host_ip.trim(),

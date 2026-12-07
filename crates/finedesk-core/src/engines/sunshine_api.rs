@@ -98,17 +98,40 @@ struct InitPasswordPayload<'a> {
     confirm_new_password: &'a str,
 }
 
-fn build_local_client() -> Result<reqwest::Client, String> {
+fn build_local_client_with_timeout(timeout_secs: u64) -> Result<reqwest::Client, String> {
     // Strictly only used against 127.0.0.1:47990 self-signed Sunshine local WebUI.
     // Disable redirect following so `302 /welcome` on fresh installs is detected cleanly.
+    // Disable idle HTTP/1.1 connection pooling (`pool_max_idle_per_host(0)`) so Sunshine's
+    // Simple-Web-Server never resets a reused TLS socket mid-request (e.g. GET /api/csrf-token
+    // immediately followed by POST /api/pin).
     reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("创建本地被控引擎 API 客户端失败: {e}"))
+}
+
+fn build_local_client() -> Result<reqwest::Client, String> {
+    build_local_client_with_timeout(8)
+}
+
+fn format_local_reqwest_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "请求超时（Sunshine 等待 Moonlight 跨网握手耗时过长）"
+    } else if err.is_connect() {
+        "无法连接本机 Sunshine 47990 端口"
+    } else {
+        "本地 HTTP/TLS 传输异常"
+    };
+    if let Some(src) = std::error::Error::source(err) {
+        format!("{kind}: {err} ({src})")
+    } else {
+        format!("{kind}: {err}")
+    }
 }
 
 /// Probe whether local Sunshine is unreachable, brand-new (`302 /welcome`), or already configured (`401`).
@@ -321,10 +344,10 @@ pub async fn approve_pending_pairing_by_pin(
         tokio::time::sleep(Duration::from_millis(350)).await;
     };
 
-    let client = build_local_client()?;
+    let csrf_client = build_local_client()?;
 
     // Fetch optional CSRF token as defense-in-depth (matches Sunshine v2026 confighttp.cpp)
-    let csrf_token = match client
+    let csrf_token = match csrf_client
         .get(format!("{SUNSHINE_LOCAL_BASE}/api/csrf-token"))
         .basic_auth(username.trim(), Some(password))
         .send()
@@ -346,19 +369,37 @@ pub async fn approve_pending_pairing_by_pin(
     };
     let body = serde_json::to_string(&payload).map_err(|e| format!("序列化 PIN 请求失败: {e}"))?;
 
-    let mut req = client
-        .post(format!("{SUNSHINE_LOCAL_BASE}/api/pin"))
-        .basic_auth(username.trim(), Some(password))
-        .header("Content-Type", "application/json")
-        .body(body);
-    if let Some(tok) = csrf_token {
-        req = req.header("X-CSRF-Token", tok);
+    // Sunshine's `POST /api/pin` blocks synchronously until Moonlight finishes the multi-round
+    // RSA/AES pairing handshake over LAN/WAN. Use a dedicated 25s fresh-connection client
+    // (no keep-alive reuse) with one fast retry on transient non-timeout transport resets.
+    let pin_client = build_local_client_with_timeout(25)?;
+    let mut last_err = String::new();
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        let mut req = pin_client
+            .post(format!("{SUNSHINE_LOCAL_BASE}/api/pin"))
+            .basic_auth(username.trim(), Some(password))
+            .header("Content-Type", "application/json")
+            .body(body.clone());
+        if let Some(ref tok) = csrf_token {
+            req = req.header("X-CSRF-Token", tok.as_str());
+        }
+        match req.send().await {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("提交 PIN 给本机 Sunshine 失败: {}", format_local_reqwest_error(&e));
+                if attempt == 0 && !e.is_timeout() {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
+                }
+                break;
+            }
+        }
     }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("提交 PIN 给本机 Sunshine 失败: {e}"))?;
+    let resp = resp_opt.ok_or(last_err)?;
 
     let status_code = resp.status();
     let resp_text = resp.text().await.unwrap_or_default();

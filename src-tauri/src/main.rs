@@ -220,14 +220,96 @@ fn main() {
 
     // Headless installer/uninstaller hook modes for FineDeskService (NSIS perMachine):
     // FineDesk.exe --install-service-silent / --uninstall-service-silent
+    // On install (already running elevated inside NSIS POSTINSTALL):
+    //   1) Silently install missing Sunshine & Tailscale MSIs from `<install_dir>\installers\`
+    //      after strict SHA-256 verification (existing installations are left completely untouched
+    //      so active remote sessions and VPN tunnels never drop).
+    //   2) Pre-authorize FineDesk :47995 firewall rule & silence newly installed engine trays.
+    //   3) Register & start `FineDeskService` (Session 0 lock-screen guard).
     if args.iter().any(|a| a == "--install-service-silent") {
         #[cfg(windows)]
         {
+            use finedesk_core::engines::installer::{
+                load_sunshine_component, load_tailscale_component, verify_file_sha256,
+            };
             use finedesk_core::platform::windows::service_manager::{
                 ServiceInstallAction, apply_service_action,
             };
-            let ok = std::env::current_exe()
-                .map_err(|e| e.to_string())
+            use finedesk_core::platform::windows::uac::{
+                ElevatedApplyPlan, execute_elevated_plan, probe_engine_tray_status,
+            };
+
+            let exe_res = std::env::current_exe().map_err(|e| e.to_string());
+            if let Ok(ref exe) = exe_res {
+                if let Some(installers_dir) = exe.parent().map(|d| d.join("installers")) {
+                    let tray_status = probe_engine_tray_status();
+
+                    let sunshine_msi = if !tray_status.sunshine_installed {
+                        load_sunshine_component().ok().and_then(|comp| {
+                            let cand = installers_dir.join(&comp.filename);
+                            let expected = comp.sha256.as_deref()?;
+                            if cand.is_file() && verify_file_sha256(&cand, expected).is_ok() {
+                                Some(cand.to_string_lossy().into_owned())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
+                    let tailscale_msi = if !tray_status.tailscale_installed {
+                        load_tailscale_component().ok().and_then(|comp| {
+                            let cand = installers_dir.join(&comp.filename);
+                            let expected = comp.sha256.as_deref()?;
+                            if cand.is_file() && verify_file_sha256(&cand, expected).is_ok() {
+                                Some(cand.to_string_lossy().into_owned())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
+                    let installing_sunshine = sunshine_msi.is_some();
+                    let installing_tailscale = tailscale_msi.is_some();
+                    let has_nvenc = if installing_sunshine {
+                        finedesk_core::platform::probe_gpus()
+                            .iter()
+                            .any(|g| g.supports_nvenc)
+                    } else {
+                        false
+                    };
+
+                    let tmp = std::env::temp_dir();
+                    let pid = std::process::id();
+                    let plan_path = tmp.join(format!("finedesk_postinstall_plan_{pid}.json"));
+                    let out_path = tmp.join(format!("finedesk_postinstall_out_{pid}.json"));
+
+                    let plan = ElevatedApplyPlan {
+                        install_sunshine_msi_path: sunshine_msi,
+                        install_tailscale_msi_path: tailscale_msi,
+                        apply_optimal_sunshine_config: installing_sunshine,
+                        sync_refresh_rate: true,
+                        use_nvenc: has_nvenc,
+                        restart_sunshine_service: installing_sunshine,
+                        enable_pairing_bridge_fw_100_64: true,
+                        allow_lan_in_pairing_bridge_fw: true,
+                        hide_engine_trays: installing_sunshine || installing_tailscale,
+                        status_output_path: out_path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    };
+                    if let Ok(raw) = serde_json::to_string_pretty(&plan) {
+                        if std::fs::write(&plan_path, raw).is_ok() {
+                            let _ = execute_elevated_plan(&plan_path);
+                            let _ = std::fs::remove_file(&out_path);
+                        }
+                    }
+                }
+            }
+
+            let ok = exe_res
                 .and_then(|exe| apply_service_action(ServiceInstallAction::InstallAndStart, &exe))
                 .is_ok();
             std::process::exit(if ok { 0 } else { 1 });

@@ -560,7 +560,7 @@ async fn wait_for_pair_child_and_connect(
 ) -> Result<SmartConnectResult, String> {
     let runtime_dir = default_moonlight_runtime_dir();
     let host_ip = card.tailscale_ip.trim().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     loop {
         // Moonlight v6.2.0 writes `1\srvcert=` to Moonlight.ini as soon as `pairchallenge` finishes,
         // even if its Qt background event loop takes extra seconds (or stays alive due to mDNS).
@@ -1377,7 +1377,7 @@ pub async fn connect_via_temp_invite_flow(
 
     match bridge_res {
         Ok(resp) if resp.status == "approved" => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
             loop {
                 if is_host_paired_in_ini(&runtime_dir, &best_ip) {
                     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -1544,7 +1544,7 @@ pub async fn silent_pair_with_password(
 
     match resp {
         Ok(r) if r.status == "approved" => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
             loop {
                 if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
                     tokio::time::sleep(Duration::from_millis(350)).await;

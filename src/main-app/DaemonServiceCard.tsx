@@ -317,8 +317,21 @@ export function DaemonServiceCard({
             <p className={subText}>{status.prelogin_guard_summary}</p>
             {rt && (
               <div className="flex flex-wrap gap-2 pt-0.5 text-[11px]">
-                <span className={rt.sunshine_guard_ok ? "text-emerald-500" : "text-amber-500"}>
-                  Sunshine: {rt.sunshine_guard_ok ? "正常" : "异常"}
+                <span
+                  className={
+                    rt.sunshine_guard_ok
+                      ? "text-emerald-500"
+                      : rt.sunshine_guard_detail.includes("未安装")
+                        ? "text-slate-400"
+                        : "text-amber-500"
+                  }
+                >
+                  Sunshine:{" "}
+                  {rt.sunshine_guard_ok
+                    ? "正常"
+                    : rt.sunshine_guard_detail.includes("未安装")
+                      ? "未开启被控"
+                      : "异常"}
                 </span>
                 <span className={rt.tailscale_guard_ok ? "text-emerald-500" : "text-amber-500"}>
                   Tailscale: {rt.tailscale_guard_ok ? "正常" : "异常"}
