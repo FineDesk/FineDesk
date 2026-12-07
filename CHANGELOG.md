@@ -2,22 +2,29 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
-## [0.2.0] - 2026-12-07
+## [0.2.0] - 2026-12-08
 
 ### Added
+- **All-in-One System-Wide Offline Installer (`perMachine` NSIS)**:
+  - `FineDesk_0.2.0_x64-setup.exe` now embeds SHA-256 locked official open-source upstream engines (`Sunshine`, `Moonlight Portable`, `Tailscale`), automatically installs missing engines on `POSTINSTALL` without interrupting existing running services, and registers/starts `FineDeskService` (with clean pre-uninstall teardown).
+  - Virtual microphone (`VB-CABLE`) remains an optional on-demand official download with pinned SHA-256 verification (not bundled in public releases to respect upstream redistribution terms).
 - **Windows Session 0 Lock-Screen Auto-Start Guard (`FineDeskService`)**:
   - New Win32 SCM system service daemon (`--service`) that boots before Windows desktop login to guard `SunshineService`, `Tailscale --unattended`, and the `:47995` pairing/control & WoL listener while sitting on the lock screen.
-  - Seamless tray UI takeover (`handover` + `5s` heartbeat) upon desktop login, with automatic Session 0 reclamation on exit or heartbeat timeout.
-  - Least-privilege `asInvoker` installer preserved; one-click in-app UAC elevation (`ShellExecuteW("runas")`) to install/start/stop/remove the service, with `SYSTEM + Administrators` DACL and `CRYPTPROTECT_LOCAL_MACHINE` DPAPI protection for `%PROGRAMDATA%\FineDesk\service-state.json`.
+  - Seamless non-admin tray UI takeover (`handover` + `5s` heartbeat via hardened `%PROGRAMDATA%\FineDesk\ipc` ACL and `GetFileAttributesW` reparse-point check) upon desktop login, with automatic Session 0 reclamation on exit or heartbeat timeout.
+  - `%PROGRAMDATA%\FineDesk\service-state.json` protected with `SYSTEM + Administrators` DACL and `CRYPTPROTECT_LOCAL_MACHINE` DPAPI encryption.
 - **Push Update Notification & One-Click Verified Auto-Updater**:
-  - Proactive update banner/modal & badge (`UpdateModal`), in-app installer download with progress, mandatory `https://` and dual SHA-256 verification (post-download + pre-install anti-TOCTOU).
-  - Automatic fallback to `https://finedesk.cc/latest.json` (`schema_version: 1`) when GitHub Releases is unreachable, with anti-downgrade guard.
-  - Portable install guard (`.portable` marker prevents blind NSIS overwrite + Zip-Slip protection) and UAC `--elevated-apply` stop-service -> upgrade -> restart-service flow when `FineDeskService` is installed.
-  - Added `website/latest.json` manifest and `scripts/generate-latest-manifest.ps1`.
+  - Proactive update modal & header badge (`UpdateModal`), startup + 6-hour zero-telemetry polling, in-app streaming download with progress, mandatory `https://` and dual SHA-256 verification (post-download + pre-install anti-TOCTOU).
+  - Automatic fallback to `https://finedesk.cc/latest.json` (`schema_version: 1`) when GitHub Releases is unreachable, with strict anti-downgrade guard.
+  - Portable install guard (`.portable` marker prevents blind NSIS overwrite + Zip-Slip protection), detached temporary elevated updater helper (prevents `$INSTDIR\finedesk-app.exe` self-lock / Restart Manager interruption during silent upgrade), and UAC `ShellExecuteW("runas")` launch for `perMachine` installers.
+  - Added `website/latest.json` manifest, `scripts/generate-latest-manifest.ps1`, `scripts/build-release.ps1`, and `scripts/verify-release.ps1` (18-check release gate).
 - **Wake-on-LAN (LAN Direct + Zero-Knowledge Relay Proxy) & BIOS/NIC Wizard**:
   - Persistent MAC address, subnet broadcast, and WoL port storage on paired device cards (automatically propagated via `FD-SHARE` pairing bundles with `wol_relay_enabled` on by default).
-  - Standard 102-byte Magic Packet multi-NIC broadcast for LAN wakeup, plus cross-network proxy wakeup via existing `https://relay.finedesk.cc` v1 blind mailbox (MAC-derived `slot_id` + AES-256-GCM encryption, `409 Conflict` duplicate guard, role anti-self-consumption, timestamp skew & `request_id` replay protection).
+  - Standard 102-byte Magic Packet multi-NIC broadcast for LAN wakeup, plus cross-network proxy wakeup via built-in `https://relay.finedesk.cc` v1 blind mailbox (MAC-derived `slot_id` + AES-256-GCM encryption, `409 Conflict` duplicate guard, role anti-self-consumption, timestamp skew & `request_id` replay protection).
   - Built-in Windows BIOS/NIC Wake-on-LAN readiness probe & wizard (`WolWizardModal`) with one-click elevated disable of Windows Fast Startup (`HiberbootEnabled`).
+- **Pairing, Streaming & Usability Upgrades**:
+  - Permanent 8-digit code import automatically enables local host mode and establishes bidirectional mutual trust (temporary guest invites remain strictly one-way and zero-residue).
+  - 2D dynamic bitrate matrix (`LAN / Cross-Network × Resolution × Quality Preset`), Moonlight `mdns=false` / `detectnetblocking=false` pre-configuration with firewall pre-authorization, and built-in default relay `https://relay.finedesk.cc`.
+  - Unified UI terminology (`高级设置`), Sunshine first-boot credential warmup retries, and hardened local API timeouts (`25s` pin / `38s` cross-network pairing).
 
 ## [0.1.0] - 2026-12-06
 

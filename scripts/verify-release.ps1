@@ -188,8 +188,19 @@ try {
           }
         }
         $compCount = @($lock.components.PSObject.Properties).Count
-        if ($offOk) { Pass "Offline ZIP layout & $compCount locked upstream installers verified" }
+        $hasVbcable = $null -ne $zOff.GetEntry('VBCABLE_Driver_Pack46.zip')
+        if ($hasVbcable) {
+          $offOk = $false; Fail "License compliance FAILED: VBCABLE_Driver_Pack46.zip must NOT be bundled in public Offline ZIP"
+        }
+        if ($offOk) { Pass "Offline ZIP layout & $compCount locked open-source upstream installers verified (no bundled VB-CABLE)" }
       } finally { $zOff.Dispose() }
+
+      # Verify upstream-cache only contains locked open-source installers (no VB-CABLE leaked into NSIS glob)
+      $cacheDir = Join-Path $repoRoot 'release-artifacts\upstream-cache'
+      $strayVbcable = Test-Path -LiteralPath (Join-Path $cacheDir 'VBCABLE_Driver_Pack46.zip')
+      Check (-not $strayVbcable) `
+        "License compliance: upstream-cache contains no bundled VB-CABLE archive" `
+        "License compliance FAILED: VBCABLE_Driver_Pack46.zip still present in release-artifacts/upstream-cache"
     }
   } else {
     Write-Host "[INFO] release-artifacts/v$ver not present yet; skipping bundle checks." -ForegroundColor Yellow

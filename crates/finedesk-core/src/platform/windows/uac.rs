@@ -627,6 +627,147 @@ fn run_msi_silent_install(msi_path: &str, extra_props: &[&str]) -> Result<i32, S
     }
 }
 
+pub const DETACHED_UPDATER_HELPER_PREFIX: &str = "finedesk_updater_helper_";
+
+/// Format command-line arguments safely for Win32 `ShellExecuteW` `lpParameters`.
+pub fn format_shell_execute_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"')
+            {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Copy the current FineDesk executable to a detached temporary path outside `$INSTDIR`
+/// before launching an elevated self-update, so Windows Restart Manager / NSIS silent
+/// overwrite never encounters a file lock or kills the active updater helper process.
+pub fn stage_detached_elevated_helper(
+    source_exe: &Path,
+    temp_dir: &Path,
+    pid: u32,
+    stamp: u64,
+) -> Result<PathBuf, String> {
+    if !source_exe.is_file() {
+        return Err(format!(
+            "待复制的提权更新助手源文件不存在: {}",
+            source_exe.display()
+        ));
+    }
+    fs::create_dir_all(temp_dir)
+        .map_err(|e| format!("创建临时提权更新助手目录失败: {e}"))?;
+
+    // Best-effort cleanup of stale detached helpers from prior updates.
+    if let Ok(entries) = fs::read_dir(temp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with(DETACHED_UPDATER_HELPER_PREFIX)
+                        && name.ends_with(".exe")
+                    {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    let helper_path =
+        temp_dir.join(format!("{DETACHED_UPDATER_HELPER_PREFIX}{pid}_{stamp}.exe"));
+    fs::copy(source_exe, &helper_path)
+        .map_err(|e| format!("复制独立提权更新助手到临时目录失败: {e}"))?;
+    Ok(helper_path)
+}
+
+/// Launch an installer or system binary elevated (`runas`) via Win32 `ShellExecuteW`.
+/// Required for `perMachine` NSIS installers (`RequestExecutionLevel admin`), where
+/// direct `CreateProcessW` / `Command::spawn` from a standard user fails with OS Error 740.
+pub fn launch_program_elevated(program: &str, args: &[String]) -> Result<(), String> {
+    let prog_wide = to_wide_null(program);
+    let params = format_shell_execute_args(args);
+    let params_wide = to_wide_null(&params);
+    let params_ptr = if params.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(params_wide.as_ptr())
+    };
+
+    let result = unsafe {
+        ShellExecuteW(
+            Some(HWND::default()),
+            w!("runas"),
+            PCWSTR(prog_wide.as_ptr()),
+            params_ptr,
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+
+    if (result.0 as isize) <= 32 {
+        return Err(format!(
+            "管理员授权被取消或启动安装程序失败（ShellExecuteW 返回码: {}）",
+            result.0 as isize
+        ));
+    }
+    Ok(())
+}
+
+/// Launch a detached temp copy of the current FineDesk executable elevated (`runas`)
+/// with `--elevated-apply <plan_path>` so `$INSTDIR\finedesk-app.exe` remains completely
+/// unlocked during silent NSIS upgrade.
+pub fn launch_detached_self_elevated(plan_path: &Path) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取自身可执行路径: {e}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let helper_exe =
+        stage_detached_elevated_helper(&exe, &std::env::temp_dir(), std::process::id(), stamp)?;
+    let args = vec![
+        "--elevated-apply".to_string(),
+        plan_path.to_string_lossy().into_owned(),
+    ];
+    if let Err(err) = launch_program_elevated(&helper_exe.to_string_lossy(), &args) {
+        let _ = fs::remove_file(&helper_exe);
+        return Err(err);
+    }
+    Ok(helper_exe)
+}
+
+fn schedule_self_delete_on_reboot_if_detached_helper() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
+
+    if let Ok(exe) = std::env::current_exe() {
+        let is_detached = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(DETACHED_UPDATER_HELPER_PREFIX));
+        if is_detached {
+            let exe_wide = to_wide_null(&exe.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(exe_wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+    }
+}
+
 /// Launch current FineDesk executable elevated (`runas`) with `--elevated-apply <plan_path>`.
 pub fn launch_self_elevated(plan_path: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取自身可执行路径: {e}"))?;
@@ -1210,6 +1351,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
             if !upd_ok {
                 all_ok = false;
             }
+            schedule_self_delete_on_reboot_if_detached_helper();
         }
     }
 
@@ -1776,5 +1918,53 @@ mod tests {
         assert_eq!(exe_args, vec!["/S"]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detached_updater_helper_stages_outside_install_dir_and_prunes_stale_helpers() {
+        let root = std::env::temp_dir().join(format!(
+            "finedesk_detached_helper_test_{}",
+            std::process::id()
+        ));
+        let install_dir = root.join("install");
+        let temp_dir = root.join("temp");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let source_exe = install_dir.join("finedesk-app.exe");
+        fs::write(&source_exe, b"FAKE-PE-BINARY-V020").unwrap();
+        let stale_helper = temp_dir.join(format!("{DETACHED_UPDATER_HELPER_PREFIX}999_1.exe"));
+        fs::write(&stale_helper, b"OLD-HELPER").unwrap();
+
+        let staged = stage_detached_elevated_helper(&source_exe, &temp_dir, 4242, 1700000000)
+            .expect("detached helper should stage cleanly");
+
+        assert!(staged.is_file());
+        assert_eq!(staged.parent(), Some(temp_dir.as_path()));
+        assert_ne!(staged.parent(), source_exe.parent());
+        assert_eq!(fs::read(&staged).unwrap(), b"FAKE-PE-BINARY-V020");
+        assert!(
+            !stale_helper.exists(),
+            "stale helper from prior update should be pruned"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_shell_execute_args_quotes_spaces_and_preserves_flags() {
+        let formatted = format_shell_execute_args(&[
+            "/i".to_string(),
+            r"C:\Users\Test User\Downloads\FineDesk Setup.msi".to_string(),
+            "/qn".to_string(),
+            "/norestart".to_string(),
+        ]);
+        assert_eq!(
+            formatted,
+            r#"/i "C:\Users\Test User\Downloads\FineDesk Setup.msi" /qn /norestart"#
+        );
+
+        assert_eq!(format_shell_execute_args(&["/S".to_string()]), "/S");
     }
 }

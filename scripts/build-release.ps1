@@ -87,6 +87,16 @@ try {
     Write-Host "  [OK] Upstream verified in cache: $($comp.filename)" -ForegroundColor DarkGray
   }
 
+  # Prune any stray/unlisted files from upstream-cache so Tauri NSIS glob (`../release-artifacts/upstream-cache/*`)
+  # NEVER embeds third-party freeware or non-locked binaries (e.g. VB-CABLE) into public releases.
+  $allowedUpstreamNames = @($lock.components.PSObject.Properties | ForEach-Object { $_.Value.filename.ToLowerInvariant() })
+  Get-ChildItem -LiteralPath $upstreamCacheDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($allowedUpstreamNames -notcontains $_.Name.ToLowerInvariant()) {
+      Write-Host "  [PRUNE] Removing non-locked file from upstream-cache: $($_.Name)" -ForegroundColor Yellow
+      Remove-Item -LiteralPath $_.FullName -Force
+    }
+  }
+
   # 2. Build frontend + Rust release binary + Full All-in-One NSIS installer (embeds installers\*)
   & npx.cmd tauri build --bundles nsis
   if ($LASTEXITCODE -ne 0) { throw "tauri build --bundles nsis failed (exit $LASTEXITCODE)" }

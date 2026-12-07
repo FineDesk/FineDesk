@@ -293,37 +293,27 @@ impl InstallerLauncher for SystemInstallerLauncher {
     fn launch_direct_installer(&self, req: &InstallerLaunchRequest) -> Result<(), String> {
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
             if !req.installer_path.is_file() {
                 return Err(format!(
                     "安装包不存在: {}",
                     req.installer_path.display()
                 ));
             }
-            if req.installer_kind.eq_ignore_ascii_case("msi") {
-                let mut cmd = std::process::Command::new("msiexec.exe");
-                cmd.arg("/i").arg(&req.installer_path);
-                if req.silent_args.is_empty() {
-                    cmd.args(["/qn", "/norestart"]);
+            let effective_args = if req.silent_args.is_empty() {
+                if req.installer_kind.eq_ignore_ascii_case("msi") {
+                    vec!["/qn".to_string(), "/norestart".to_string()]
                 } else {
-                    cmd.args(&req.silent_args);
+                    vec!["/S".to_string()]
                 }
-                cmd.creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
             } else {
-                let mut cmd = std::process::Command::new(&req.installer_path);
-                if req.silent_args.is_empty() {
-                    cmd.arg("/S");
-                } else {
-                    cmd.args(&req.silent_args);
-                }
-                cmd.creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map_err(|e| format!("启动安装程序失败: {e}"))?;
-            }
+                req.silent_args.clone()
+            };
+            let (program, full_args) =
+                crate::platform::windows::uac::build_installer_command_spec(
+                    &req.installer_path,
+                    &effective_args,
+                );
+            crate::platform::windows::uac::launch_program_elevated(&program, &full_args)?;
             Ok(())
         }
         #[cfg(not(windows))]
@@ -380,7 +370,9 @@ impl InstallerLauncher for SystemInstallerLauncher {
             fs::write(&plan_path, serialized)
                 .map_err(|e| format!("写入提权更新计划失败: {e}"))?;
 
-            if let Err(err) = crate::platform::windows::uac::launch_self_elevated(&plan_path) {
+            if let Err(err) =
+                crate::platform::windows::uac::launch_detached_self_elevated(&plan_path)
+            {
                 let _ = fs::remove_file(&plan_path);
                 return Err(err);
             }

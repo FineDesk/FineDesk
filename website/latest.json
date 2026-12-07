@@ -2,9 +2,9 @@
     "schema_version":  1,
     "version":  "0.2.0",
     "tag":  "v0.2.0",
-    "published_at":  "2026-12-07T15:27:44Z",
+    "published_at":  "2026-12-07T16:07:02Z",
     "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.0",
-    "notes":  "FineDesk v0.2.0：详见 GitHub Release 更新日志。",
+    "notes":  "FineDesk v0.2.0：一步到位全量离线安装版、锁屏自启守护服务（FineDeskService）、一键 SHA-256 自动更新、远程开机（WoL）、8 位码双向自动互信与 2D 动态码率矩阵。",
     "mandatory":  false,
     "platforms":  {
                       "windows-x86_64":  {
@@ -12,8 +12,8 @@
                                              "mirror_urls":  [
 
                                                              ],
-                                             "sha256":  "56c6034efc87710604d5c043142ec5ab172521e8368e522495ec8c8d22f7e0d3",
-                                             "size_bytes":  105889778,
+                                             "sha256":  "840aece625ce0ce818c3c9a65400000c46e24e6b399a907f1b2fcd7ad910eeba",
+                                             "size_bytes":  104575242,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"
