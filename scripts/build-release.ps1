@@ -1,11 +1,10 @@
 ﻿<#
 .SYNOPSIS
   Canonical single-entry FineDesk release builder (`npm run release:build`).
-  Always injects the official built-in relay URL, builds the NSIS installer,
-  packages Portable & Offline ZIP bundles (with `.portable` marker and SHA-256 verified
-  upstream installers), updates `SHA256SUMS.txt` and `website/latest.json`, and runs
-  the mandatory `scripts/verify-release.ps1` gate before declaring success.
-  Compatible with Windows PowerShell 5.1.
+  Builds the single official all-in-one offline NSIS installer (`FineDesk_<ver>_x64-setup.exe`)
+  with SHA-256 locked open-source upstream engines (Sunshine, Moonlight Portable, Tailscale),
+  updates `SHA256SUMS.txt` and `website/latest.json`, and runs `scripts/verify-release.ps1`
+  before declaring success. Compatible with Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +14,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
@@ -25,13 +23,13 @@ try {
   $ver = $tauriJson.version.Trim()
   if ([string]::IsNullOrWhiteSpace($ver)) { throw "Empty version in src-tauri/tauri.conf.json" }
 
-  Write-Host "=== Building FineDesk v$ver (Relay=$RelayUrl) ===" -ForegroundColor Cyan
+  Write-Host "=== Building FineDesk v$ver Single All-in-One Installer (Relay=$RelayUrl) ===" -ForegroundColor Cyan
 
   # 1. Force compile-time built-in relay URL so 8-digit pairing can never silently break
   $env:FINEDESK_DEFAULT_RELAY_URL = $RelayUrl
 
-  # 1b. Stage & SHA-256 verify all 3 locked upstream installers into release-artifacts\upstream-cache
-  #     BEFORE `tauri build --bundles nsis` so the NSIS setup.exe embeds all offline dependencies!
+  # 1b. Stage & SHA-256 verify all locked open-source upstream installers into release-artifacts\upstream-cache
+  #     BEFORE `tauri build --bundles nsis` so the NSIS setup.exe embeds all offline dependencies.
   $lock = Get-Content (Join-Path $repoRoot 'manifests\upstream-lock.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   $upstreamCacheDir = Join-Path $repoRoot 'release-artifacts\upstream-cache'
   New-Item -ItemType Directory -Path $upstreamCacheDir -Force | Out-Null
@@ -40,9 +38,6 @@ try {
     $env:FINEDESK_INSTALLER_CACHE_DIR,
     $upstreamCacheDir
   ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-
-  $existingOfflineZips = Get-ChildItem -Path (Join-Path $repoRoot 'release-artifacts') -Recurse -Filter 'FineDesk-*-Windows-x64-Offline.zip' -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending
 
   foreach ($prop in $lock.components.PSObject.Properties) {
     $comp = $prop.Value
@@ -65,20 +60,7 @@ try {
       }
     }
     if (-not $ready) {
-      foreach ($oz in $existingOfflineZips) {
-        $z = [System.IO.Compression.ZipFile]::OpenRead($oz.FullName)
-        try {
-          $entry = $z.GetEntry($comp.filename)
-          if ($null -ne $entry) {
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $cacheTarget, $true)
-            $ready = $true
-            break
-          }
-        } finally { $z.Dispose() }
-      }
-    }
-    if (-not $ready) {
-      throw "Upstream installer '$($comp.filename)' not found in cache or prior Offline zip."
+      throw "Upstream installer '$($comp.filename)' not found in release-artifacts/upstream-cache."
     }
     $actHash = (Get-FileHash -LiteralPath $cacheTarget -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actHash -ne $comp.sha256.ToLowerInvariant()) {
@@ -102,13 +84,11 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "tauri build --bundles nsis failed (exit $LASTEXITCODE)" }
 
   $outDir = Join-Path $repoRoot "release-artifacts\v$ver"
-  $stagePortable = Join-Path $outDir '_stage_portable'
-  $stageOffline  = Join-Path $outDir '_stage_offline'
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
   New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-  Remove-Item -LiteralPath $stagePortable, $stageOffline -Recurse -Force -ErrorAction SilentlyContinue
-  New-Item -ItemType Directory -Path $stagePortable, $stageOffline -Force | Out-Null
+
+  # Remove any legacy zip bundles from current version artifact folder (single-installer policy)
+  Get-ChildItem -LiteralPath $outDir -Filter 'FineDesk-*-Windows-x64-*.zip' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
   # 3. Copy NSIS setup exe
   $nsisName = "FineDesk_${ver}_x64-setup.exe"
@@ -117,74 +97,19 @@ try {
   if (-not (Test-Path -LiteralPath $nsisSrc)) { throw "Expected NSIS installer not found: $nsisSrc" }
   Copy-Item -LiteralPath $nsisSrc -Destination $nsisDst -Force
 
-  # 4. Prepare Portable staging (always includes `.portable` marker)
-  $readmeText = @"
-============================================================
-FineDesk v$ver (GPL-3.0) — 使用说明
-官网：https://finedesk.cc
-开源：https://github.com/FineDesk/FineDesk
-============================================================
-
-【重要提示】
-1. 请务必先将压缩包完整解压到固定目录（例如 D:\FineDeskApp\），
-   再双击运行 FineDesk.exe！切勿在压缩包预览窗口中直接双击。
-2. 压缩包内已附带 .portable 便携标记文件，自动更新模块会识别为
-   便携模式，避免 NSIS 安装包误覆写你的绿色目录；如需升级，只需
-   下载新版便携包覆盖 FineDesk.exe，原有配置不会丢失。
-3. 首次运行若弹出蓝色 Windows SmartScreen「已保护你的电脑」，
-   点击「更多信息」->「仍要运行」即可（可核对 SHA256SUMS.txt 或源码自编译）。
-
-【使用提示】
-- 锁屏自启守护：安装版已在安装时自动启用 FineDeskService 锁屏前守护服务；绿色版可在右上角「高级设置」或开启本机被控时一键启用。
-- 远程开机（WoL）：点击顶部「远程开机」或设备卡片按钮即可体检或远程唤醒主机。
-- 离线整合包：若目录内附带 Sunshine / Moonlight / Tailscale 安装包，将自动校验 SHA-256 并离线部署。
-- 配置安全：设备列表与加密凭据保存在 %APPDATA%\FineDesk\，升级不会丢失配置。
-"@
-
-  Copy-Item -LiteralPath (Join-Path $repoRoot 'target\release\finedesk-app.exe') -Destination (Join-Path $stagePortable 'FineDesk.exe') -Force
-  Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $stagePortable 'LICENSE') -Force
-  Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $stagePortable 'THIRD_PARTY_NOTICES.md') -Force
-  [System.IO.File]::WriteAllText((Join-Path $stagePortable '使用说明.txt'), $readmeText, $utf8NoBom)
-  [System.IO.File]::WriteAllText((Join-Path $stagePortable '.portable'), "portable=true`n", $utf8NoBom)
-
-  # 5. Prepare Offline staging (Portable + SHA-256 verified locked upstream installers from cache)
-  Copy-Item -Path (Join-Path $stagePortable '*') -Destination $stageOffline -Force
-  Copy-Item -LiteralPath (Join-Path $stagePortable '.portable') -Destination (Join-Path $stageOffline '.portable') -Force
-
-  foreach ($prop in $lock.components.PSObject.Properties) {
-    $comp = $prop.Value
-    $srcPath  = Join-Path $upstreamCacheDir $comp.filename
-    $destPath = Join-Path $stageOffline $comp.filename
-    Copy-Item -LiteralPath $srcPath -Destination $destPath -Force
-  }
-
-  # 6. Build ZIP bundles
-  $portName = "FineDesk-v${ver}-Windows-x64-Portable.zip"
-  $offName  = "FineDesk-v${ver}-Windows-x64-Offline.zip"
-  $portPath = Join-Path $outDir $portName
-  $offPath  = Join-Path $outDir $offName
-  Remove-Item -LiteralPath $portPath, $offPath -Force -ErrorAction SilentlyContinue
-  [System.IO.Compression.ZipFile]::CreateFromDirectory($stagePortable, $portPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-  [System.IO.Compression.ZipFile]::CreateFromDirectory($stageOffline, $offPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-  Remove-Item -LiteralPath $stagePortable, $stageOffline -Recurse -Force
-
-  # 7. Write SHA256SUMS.txt & update existing RELEASE_NOTES hashes if present
+  # 4. Write SHA256SUMS.txt & update existing RELEASE_NOTES hash if present
   $hNsis = (Get-FileHash -LiteralPath $nsisDst -Algorithm SHA256).Hash.ToLowerInvariant()
-  $hOff  = (Get-FileHash -LiteralPath $offPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  $hPort = (Get-FileHash -LiteralPath $portPath -Algorithm SHA256).Hash.ToLowerInvariant()
-  $sumsText = "$hNsis  $nsisName`n$hOff  $offName`n$hPort  $portName`n"
+  $sumsText = "$hNsis  $nsisName`n"
   [System.IO.File]::WriteAllText((Join-Path $outDir 'SHA256SUMS.txt'), $sumsText, $utf8NoBom)
 
   $rnPath = Join-Path $outDir "RELEASE_NOTES_v${ver}.md"
   if (Test-Path -LiteralPath $rnPath) {
     $rn = [System.IO.File]::ReadAllText($rnPath, $utf8NoBom)
     $rn = [regex]::Replace($rn, "[0-9a-f]{64}  $([regex]::Escape($nsisName))", "$hNsis  $nsisName")
-    $rn = [regex]::Replace($rn, "[0-9a-f]{64}  $([regex]::Escape($offName))", "$hOff  $offName")
-    $rn = [regex]::Replace($rn, "[0-9a-f]{64}  $([regex]::Escape($portName))", "$hPort  $portName")
     [System.IO.File]::WriteAllText($rnPath, $rn, $utf8NoBom)
   }
 
-  # 8. Populate website/latest.json
+  # 5. Populate website/latest.json
   $effectiveNotes = if ([string]::IsNullOrWhiteSpace($Notes)) {
     "FineDesk v${ver}：详见 GitHub Release 更新日志。"
   } else {
@@ -197,7 +122,7 @@ FineDesk v$ver (GPL-3.0) — 使用说明
     -Notes $effectiveNotes
   if ($LASTEXITCODE -ne 0) { throw "generate-latest-manifest.ps1 failed" }
 
-  # 9. Mandatory final verification gate (runs AFTER latest.json update!)
+  # 6. Mandatory final verification gate (runs AFTER latest.json update!)
   $gateArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $repoRoot 'scripts\verify-release.ps1'), '-RequirePopulatedManifest')
   if ($SkipGateTests) { $gateArgs += '-SkipTests' }
   & powershell.exe @gateArgs

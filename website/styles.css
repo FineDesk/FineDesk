@@ -576,6 +576,11 @@ table.cmp td.hl {
   gap: 20px;
 }
 
+.dl-grid.single {
+  grid-template-columns: minmax(0, 620px);
+  justify-content: center;
+}
+
 .dl-card {
   background: var(--surface);
   border: 1px solid var(--border);

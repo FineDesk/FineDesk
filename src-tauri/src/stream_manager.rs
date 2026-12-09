@@ -216,9 +216,21 @@ async fn verify_host_reachable_before_launch(
 
     if require_bridge {
         if probe_remote_bridge(clean_ip).await.is_none() {
-            return Err(format!(
-                "暂无法连通对方主机（{clean_ip}），请确认对方已开机、保持 FineDesk 运行且双方网络畅通。"
-            ));
+            if tcp_port_reachable(clean_ip, 47989, 2500).await {
+                return Err(format!(
+                    "已连通对方主机（{clean_ip}），但 FineDesk 快连端口 47995 未放行（常见于对方 Windows 防火墙/杀软拦截或未运行 FineDesk）。请在对方电脑点击「一键放行端口」，或改用下方「获取 4 位配对码」。"
+                ));
+            }
+            let is_lan = classify_ip_kind(clean_ip) == "lan_direct";
+            return Err(if is_lan {
+                format!(
+                    "暂无法连通局域网主机（{clean_ip}）：47995 / 47989 端口均不可达。请确认对方已开机且 FineDesk 运行中，并排查防火墙/杀软拦截、Wi-Fi 隔离（AP 隔离）或本机代理 TUN 劫持内网段。"
+                )
+            } else {
+                format!(
+                    "暂无法连通对方主机（{clean_ip}）：47995 / 47989 端口均不可达。请确认对方已开机、保持 FineDesk 运行且双方跨外网畅通。"
+                )
+            });
         }
         if !tcp_port_reachable(clean_ip, 47989, 3000).await {
             return Err(format!(
@@ -226,9 +238,16 @@ async fn verify_host_reachable_before_launch(
             ));
         }
     } else if !tcp_port_reachable(clean_ip, 47989, 3500).await {
-        return Err(format!(
-            "暂无法连通主机（{clean_ip}），请确认办公室主机已开机、被控引擎正常运行且双方跨外网在线。"
-        ));
+        let is_lan = classify_ip_kind(clean_ip) == "lan_direct";
+        return Err(if is_lan {
+            format!(
+                "暂无法连通局域网主机（{clean_ip}）：画面引擎 47989 端口不可达。请确认对方已开启被控，并排查防火墙/杀软拦截、Wi-Fi 隔离或本机代理 TUN 劫持内网段。"
+            )
+        } else {
+            format!(
+                "暂无法连通主机（{clean_ip}），请确认办公室主机已开机、被控引擎正常运行且双方跨外网在线。"
+            )
+        });
     }
 
     Ok(())
@@ -444,8 +463,13 @@ pub async fn smart_connect_flow(
         });
     }
 
+    // Manual 4-digit PIN fallback when the user clicked "获取 4 位配对码" and remote :47995 bridge is unreachable:
+    // only verify Sunshine :47989 so fallback actually works instead of deadlocking on :47995!
+    let fallback_manual_pin =
+        ask_host_approval && !has_pwd && probe_remote_bridge(&host_ip).await.is_none();
+
     // Never spawn headless `Moonlight.exe pair` if host/mesh is unreachable (prevents native Moonlight error dialog!)
-    verify_host_reachable_before_launch(&host_ip, true).await?;
+    verify_host_reachable_before_launch(&host_ip, !fallback_manual_pin).await?;
 
     // Start pairing process with a fresh 4-digit PIN (hidden window so no external UI flashes)
     // Pre-write portable.dat + mdns=false BEFORE spawning Moonlight.exe pair so QMdnsEngine
@@ -465,7 +489,44 @@ pub async fn smart_connect_flow(
     let mut pair_child = pair_cmd
         .spawn()
         .map_err(|e| format!("启动画面引擎配对进程失败: {e}"))?;
-    let _pair_window_guard = suppress_pair_child_windows(pair_child.id());
+    let pair_window_guard = suppress_pair_child_windows(pair_child.id());
+
+    if fallback_manual_pin {
+        let app_bg = app.clone();
+        let runtime_bg = runtime_dir.clone();
+        let host_bg = host_ip.clone();
+        let card_bg = card.clone();
+        tauri::async_runtime::spawn(async move {
+            let _guard = pair_window_guard;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+            loop {
+                if is_host_paired_in_ini(&runtime_bg, &host_bg) {
+                    let _ = pair_child.kill();
+                    let _ = pair_child.wait();
+                    let _ = start_managed_stream(&app_bg, card_bg).await;
+                    return;
+                }
+                if let Ok(Some(_)) = pair_child.try_wait() {
+                    if is_host_paired_in_ini(&runtime_bg, &host_bg) {
+                        let _ = start_managed_stream(&app_bg, card_bg).await;
+                    } else {
+                        let _ = remove_host_from_moonlight_ini(&runtime_bg, &host_bg);
+                    }
+                    return;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    cleanup_aborted_pair_attempt(&mut pair_child, &runtime_bg, &host_bg);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        return Ok(SmartConnectResult::ManualPinFallback {
+            pin,
+            reason: "对方 FineDesk 快连端口（47995）未连通，已自动回退为原生 4 位配对码。请在对方被控端管理页面（https://localhost:47990）输入下方 4 位数字，输完后将自动进入桌面。".into(),
+        });
+    }
+    let _pair_window_guard = pair_window_guard;
 
     // Give remote handshake slightly more time over cross-internet WAN so Sunshine registers the pending challenge first
     let handshake_wait_ms = if classify_ip_kind(&host_ip) == "lan_direct" { 500 } else { 1100 };

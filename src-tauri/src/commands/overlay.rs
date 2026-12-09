@@ -7,7 +7,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use finedesk_core::engines::pairing_bridge::{
-    PAIRING_BRIDGE_PORT, RemoteTypeTextResponse, open_remote_mic_tcp_stream, send_remote_type_text,
+    PAIRING_BRIDGE_PORT, RemoteTypeTextResponse, open_remote_mic_tcp_stream,
+    send_remote_display_sync, send_remote_type_text,
 };
 use finedesk_core::platform::{self, StreamHotkey};
 
@@ -49,25 +50,67 @@ pub fn stop_remote_mic_passthrough(app: &AppHandle) {
     );
 }
 
+fn hotkey_monitor_index(hotkey: StreamHotkey) -> Option<u8> {
+    match hotkey {
+        StreamHotkey::SwitchMonitor1 => Some(1),
+        StreamHotkey::SwitchMonitor2 => Some(2),
+        StreamHotkey::SwitchMonitor3 => Some(3),
+        StreamHotkey::SwitchMonitor4 => Some(4),
+        StreamHotkey::SwitchMonitor5 => Some(5),
+        StreamHotkey::SwitchMonitor6 => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_resolution_label(label: &str) -> Option<(u32, u32)> {
+    let cleaned = label.trim().replace(['×', 'X'], "x");
+    let (w_str, h_str) = cleaned.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w >= 640 && h >= 480 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn trigger_overlay_hotkey(
     app: AppHandle,
     hotkey: StreamHotkey,
 ) -> Result<(), String> {
-    let (is_preview, target_pid) = {
+    let (is_preview, target_pid, sync_target) = {
         let state = app.state::<AppState>();
-        let preview = state
+        let sess_opt = state
             .active_session
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|s| s.is_preview_mode))
-            .unwrap_or(true);
-        let pid = state
+            .and_then(|g| g.clone());
+        let preview = sess_opt.as_ref().map(|s| s.is_preview_mode).unwrap_or(true);
+        let (pid, ephemeral_pwd) = state
             .managed_stream
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|p| p.pid));
-        (preview, pid)
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|p| (Some(p.pid), p.ephemeral_close_password.clone()))
+            })
+            .unwrap_or((None, None));
+        let sync = if !preview {
+            hotkey_monitor_index(hotkey)
+                .filter(|&idx| idx >= 2)
+                .and_then(|mon_idx| {
+                    let sess = sess_opt.as_ref()?;
+                    let (w, h) = parse_resolution_label(&sess.resolution_label)?;
+                    let pwd = ephemeral_pwd
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| load_peer_access_password(&sess.host_ip))?;
+                    Some((sess.host_ip.clone(), pwd, mon_idx, w, h, sess.fps))
+                })
+        } else {
+            None
+        };
+        (preview, pid, sync)
     };
 
     if hotkey == StreamHotkey::QuitStream {
@@ -77,6 +120,16 @@ pub async fn trigger_overlay_hotkey(
             stop_managed_stream(&app).await?;
         }
         return Ok(());
+    }
+
+    // Best-effort secondary monitor resolution match BEFORE Sunshine switches capture target,
+    // so Monitor 2..6 immediately render at 1:1 client resolution (e.g. 1080P instead of shrunk 2K).
+    if let Some((host_ip, pwd, mon_idx, w, h, fps)) = sync_target {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1200),
+            send_remote_display_sync(&host_ip, &pwd, mon_idx, w, h, fps),
+        )
+        .await;
     }
 
     if !is_preview {
@@ -403,4 +456,26 @@ async fn start_remote_mic_passthrough_inner(
     });
 
     Ok(initial_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_overlay_resolution_labels() {
+        assert_eq!(parse_resolution_label("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_resolution_label("2560×1440"), Some((2560, 1440)));
+        assert_eq!(parse_resolution_label(" 3840X2160 "), Some((3840, 2160)));
+        assert_eq!(parse_resolution_label("320x240"), None);
+        assert_eq!(parse_resolution_label("invalid"), None);
+    }
+
+    #[test]
+    fn maps_switch_monitor_hotkeys_to_indices() {
+        assert_eq!(hotkey_monitor_index(StreamHotkey::SwitchMonitor1), Some(1));
+        assert_eq!(hotkey_monitor_index(StreamHotkey::SwitchMonitor2), Some(2));
+        assert_eq!(hotkey_monitor_index(StreamHotkey::SwitchMonitor6), Some(6));
+        assert_eq!(hotkey_monitor_index(StreamHotkey::ToggleFullscreen), None);
+    }
 }

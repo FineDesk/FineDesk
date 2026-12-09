@@ -2,8 +2,8 @@
 .SYNOPSIS
   FineDesk Regression & Release Gate (`npm run gate`).
   Fails fast (non-zero exit code) on ANY regression across version sync, privacy hygiene,
-  compiled binary contracts, release bundle integrity, TypeScript, or Rust workspace tests.
-  Compatible with Windows PowerShell 5.1.
+  compiled binary contracts, single all-in-one installer integrity, license compliance,
+  TypeScript, or Rust workspace tests. Compatible with Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
 param(
@@ -13,7 +13,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
@@ -39,10 +38,10 @@ try {
   Write-Host "=== FineDesk Release & Regression Gate ===" -ForegroundColor Cyan
 
   # 1. Version consistency across Cargo.toml, package.json, tauri.conf.json, website/latest.json
-  $pkgJson   = Get-Content (Join-Path $repoRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $tauriJson = Get-Content (Join-Path $repoRoot 'src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $pkgJson    = Get-Content (Join-Path $repoRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $tauriJson  = Get-Content (Join-Path $repoRoot 'src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   $latestJson = Get-Content (Join-Path $repoRoot 'website\latest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $cargoText = Get-Content (Join-Path $repoRoot 'Cargo.toml') -Raw -Encoding UTF8
+  $cargoText  = Get-Content (Join-Path $repoRoot 'Cargo.toml') -Raw -Encoding UTF8
   $cargoVerMatch = [regex]::Match($cargoText, '(?m)^\s*version\s*=\s*"([^"]+)"')
   $cargoVer = if ($cargoVerMatch.Success) { $cargoVerMatch.Groups[1].Value } else { '<missing>' }
 
@@ -101,27 +100,27 @@ try {
     Fail "Release binary not found at $binPath (run 'npm run release:build' or 'npm run build:app' first)"
   }
 
-  # 5. Release artifacts & SHA256SUMS & website/latest.json verification
+  # 5. Single-installer release artifacts & SHA256SUMS & website/latest.json verification
   $artDir = Join-Path $repoRoot "release-artifacts\v$ver"
   if (Test-Path -LiteralPath $artDir -PathType Container) {
     $nsisName = "FineDesk_${ver}_x64-setup.exe"
-    $offName  = "FineDesk-v${ver}-Windows-x64-Offline.zip"
-    $portName = "FineDesk-v${ver}-Windows-x64-Portable.zip"
     $nsisPath = Join-Path $artDir $nsisName
-    $offPath  = Join-Path $artDir $offName
-    $portPath = Join-Path $artDir $portName
     $sumsPath = Join-Path $artDir 'SHA256SUMS.txt'
     $rnPath   = Join-Path $artDir "RELEASE_NOTES_v${ver}.md"
 
-    $allExist = (Test-Path $nsisPath) -and (Test-Path $offPath) -and (Test-Path $portPath) -and (Test-Path $sumsPath) -and (Test-Path $rnPath)
+    $allExist = (Test-Path $nsisPath) -and (Test-Path $sumsPath) -and (Test-Path $rnPath)
     Check $allExist `
-      "Release folder release-artifacts/v$ver contains all 5 required files" `
+      "Release folder release-artifacts/v$ver contains all 3 required files (setup.exe + SHA256SUMS + RELEASE_NOTES)" `
       "Release folder release-artifacts/v$ver is missing one or more required files"
 
+    $legacyZips = @(Get-ChildItem -LiteralPath $artDir -Filter 'FineDesk-*-Windows-x64-*.zip' -File -ErrorAction SilentlyContinue)
+    Check ($legacyZips.Count -eq 0) `
+      "Single-installer policy: 0 legacy Offline/Portable ZIP bundles in release-artifacts/v$ver" `
+      "Single-installer policy FAILED: found legacy ZIP(s): $(($legacyZips | ForEach-Object { $_.Name }) -join ', ')"
+
     if ($allExist) {
-      # Verify every line in SHA256SUMS.txt
-      $sumLines = Get-Content -LiteralPath $sumsPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-      $sumsOk = ($sumLines.Count -ge 3)
+      $sumLines = @(Get-Content -LiteralPath $sumsPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+      $sumsOk = ($sumLines.Count -eq 1)
       foreach ($line in $sumLines) {
         if ($line -match '^([0-9a-fA-F]{64})\s+(.+)$') {
           $expHash = $matches[1].ToLowerInvariant()
@@ -139,7 +138,7 @@ try {
           $sumsOk = $false; Fail "Malformed SHA256SUMS line: $line"
         }
       }
-      if ($sumsOk) { Pass "SHA256SUMS.txt verified byte-exact against all $($sumLines.Count) artifacts" }
+      if ($sumsOk) { Pass "SHA256SUMS.txt verified byte-exact against $nsisName" }
 
       # Verify NSIS installer is the full all-in-one offline installer (>80 MiB)
       $nsisItem = Get-Item -LiteralPath $nsisPath
@@ -159,48 +158,23 @@ try {
         Pass "website/latest.json is in safe empty-placeholder state"
       }
 
-      # Verify Portable ZIP contents (must contain .portable!)
-      $zPort = [System.IO.Compression.ZipFile]::OpenRead($portPath)
-      try {
-        $portEntries = @($zPort.Entries | ForEach-Object { $_.FullName })
-        $reqPort = @('.portable', 'FineDesk.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '使用说明.txt')
-        $missingPort = @($reqPort | Where-Object { $portEntries -notcontains $_ })
-        Check ($missingPort.Count -eq 0) `
-          "Portable ZIP layout valid (.portable + FineDesk.exe + licenses + readme)" `
-          "Portable ZIP missing entries: $($missingPort -join ', ')"
-      } finally { $zPort.Dispose() }
-
-      # Verify Offline ZIP contents (Portable + all 3 locked upstream installers with exact byte size)
+      # Verify upstream-cache contains exact locked open-source installers & NO bundled VB-CABLE
       $lock = Get-Content (Join-Path $repoRoot 'manifests\upstream-lock.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-      $zOff = [System.IO.Compression.ZipFile]::OpenRead($offPath)
-      try {
-        $offOk = $true
-        foreach ($req in @('.portable', 'FineDesk.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '使用说明.txt')) {
-          if ($null -eq $zOff.GetEntry($req)) { $offOk = $false; Fail "Offline ZIP missing $req" }
-        }
-        foreach ($prop in $lock.components.PSObject.Properties) {
-          $c = $prop.Value
-          $e = $zOff.GetEntry($c.filename)
-          if ($null -eq $e) {
-            $offOk = $false; Fail "Offline ZIP missing upstream installer: $($c.filename)"
-          } elseif ([int64]$e.Length -ne [int64]$c.size_bytes) {
-            $offOk = $false; Fail "Offline ZIP upstream size mismatch for $($c.filename): $($e.Length) vs $($c.size_bytes)"
-          }
-        }
-        $compCount = @($lock.components.PSObject.Properties).Count
-        $hasVbcable = $null -ne $zOff.GetEntry('VBCABLE_Driver_Pack46.zip')
-        if ($hasVbcable) {
-          $offOk = $false; Fail "License compliance FAILED: VBCABLE_Driver_Pack46.zip must NOT be bundled in public Offline ZIP"
-        }
-        if ($offOk) { Pass "Offline ZIP layout & $compCount locked open-source upstream installers verified (no bundled VB-CABLE)" }
-      } finally { $zOff.Dispose() }
-
-      # Verify upstream-cache only contains locked open-source installers (no VB-CABLE leaked into NSIS glob)
       $cacheDir = Join-Path $repoRoot 'release-artifacts\upstream-cache'
+      $cacheOk = $true
+      foreach ($prop in $lock.components.PSObject.Properties) {
+        $c = $prop.Value
+        $p = Join-Path $cacheDir $c.filename
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+          $cacheOk = $false; Fail "upstream-cache missing locked installer: $($c.filename)"
+        } elseif ((Get-Item -LiteralPath $p).Length -ne [int64]$c.size_bytes) {
+          $cacheOk = $false; Fail "upstream-cache size mismatch for $($c.filename)"
+        }
+      }
       $strayVbcable = Test-Path -LiteralPath (Join-Path $cacheDir 'VBCABLE_Driver_Pack46.zip')
-      Check (-not $strayVbcable) `
-        "License compliance: upstream-cache contains no bundled VB-CABLE archive" `
-        "License compliance FAILED: VBCABLE_Driver_Pack46.zip still present in release-artifacts/upstream-cache"
+      Check (-not $strayVbcable -and $cacheOk) `
+        "License compliance: upstream-cache contains exact $(@($lock.components.PSObject.Properties).Count) locked open-source engines and no bundled VB-CABLE" `
+        "License compliance FAILED: upstream-cache mismatch or VBCABLE_Driver_Pack46.zip leaked"
     }
   } else {
     Write-Host "[INFO] release-artifacts/v$ver not present yet; skipping bundle checks." -ForegroundColor Yellow

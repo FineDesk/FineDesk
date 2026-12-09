@@ -1,10 +1,12 @@
 <#
 .SYNOPSIS
   One-click deploy script for https://finedesk.cc static website on Cloudflare Pages.
-  Requires prior `wrangler login` (interactive Cloudflare OAuth in browser).
+  Always publishes to production branch `main` (never a preview alias).
+  Compatible with Windows PowerShell 5.1.
 #>
 param(
-  [string]$ProjectName = "finedesk-web"
+  [string]$ProjectName = "finedesk-web",
+  [string]$Branch = "main"
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,18 +31,19 @@ foreach ($vid in @("assets\finedesk-promo-v4.1.mp4", "assets\finedesk-guide-v1.1
 Push-Location $WorkerDir
 try {
   Write-Host "Checking Cloudflare Wrangler auth..." -ForegroundColor Cyan
-  cmd /c "npx --no-install wrangler whoami"
-  if ($LASTEXITCODE -ne 0) {
-    Write-Host "Opening browser for Cloudflare login..." -ForegroundColor Yellow
+  $whoamiOut = (cmd /c "npx --no-install wrangler whoami 2>&1") -join "`n"
+  Write-Host $whoamiOut
+  if ($LASTEXITCODE -ne 0 -or $whoamiOut -match 'You are not authenticated') {
+    Write-Host "Not authenticated; launching Cloudflare Wrangler login..." -ForegroundColor Yellow
     cmd /c "npx --no-install wrangler login"
     if ($LASTEXITCODE -ne 0) { throw "Wrangler login failed or was cancelled." }
   }
 
-  Write-Host "Deploying $WebsiteDir to Cloudflare Pages project '$ProjectName'..." -ForegroundColor Cyan
-  cmd /c "npx --no-install wrangler pages deploy `"$WebsiteDir`" --project-name $ProjectName"
+  Write-Host "Deploying $WebsiteDir to Cloudflare Pages project '$ProjectName' (production branch: $Branch)..." -ForegroundColor Cyan
+  cmd /c "npx --no-install wrangler pages deploy `"$WebsiteDir`" --project-name $ProjectName --branch $Branch --commit-dirty=true"
   if ($LASTEXITCODE -ne 0) { throw "Wrangler Pages deploy failed." }
 } finally {
   Pop-Location
 }
 
-Write-Host "`nDeploy succeeded! If not bound yet, bind custom domain 'finedesk.cc' (and 'www.finedesk.cc') in Cloudflare Dashboard -> Workers & Pages -> $ProjectName -> Custom domains." -ForegroundColor Green
+Write-Host "`nDeploy succeeded on production branch '$Branch'! Verify https://finedesk.cc and https://finedesk.cc/latest.json." -ForegroundColor Green

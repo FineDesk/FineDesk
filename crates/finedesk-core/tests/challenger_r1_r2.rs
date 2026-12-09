@@ -903,7 +903,7 @@ async fn r2_anti_downgrade_and_placeholder_sha256_block_install() {
     let mgr2 = UpdaterManager::new(cfg, None);
     let s2 = mgr2.check_for_update(true, |_| {}).await;
     assert_eq!(s2.stage, UpdateStage::Available);
-    assert_eq!(s2.latest_version.as_deref(), Some("0.2.0"));
+    assert_eq!(s2.latest_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert!(s2.package.is_none());
     assert!(!s2.one_click_supported);
     assert!(mgr2.download_update(|_| {}).await.is_err());

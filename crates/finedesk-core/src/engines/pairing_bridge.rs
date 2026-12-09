@@ -980,6 +980,9 @@ where
         }
         ("POST", "/v1/mutual-trust") => handle_mutual_trust_request(body, peer.ip(), &state),
         ("POST", "/v1/wol-relay") => handle_wol_relay_request(body, peer.ip(), &state).await,
+        ("POST", "/v1/display-sync") => {
+            handle_display_sync_request(body, peer.ip(), &state).await
+        }
         ("GET", "/v1/audio-status") => {
             let st = tokio::task::spawn_blocking(crate::platform::probe_audio_environment)
                 .await
@@ -1377,6 +1380,8 @@ async fn handle_session_close_request(
     };
 
     let close_res = close_active_sunshine_app(&u, &p).await;
+    // Immediately restore any temporarily resized secondary displays on stream end
+    let _ = tokio::task::spawn_blocking(crate::platform::restore_all_synced_displays).await;
     if let Some(inv) = temp_invite_opt {
         if inv.auto_revoke_on_disconnect {
             // Unpair guest certificate and destroy temporary invite immediately on disconnect
@@ -1610,6 +1615,168 @@ pub async fn poll_remote_pair_status(
 
 /// Ask a remote FineDesk host to cleanly close its paused/active Sunshine Desktop app via `:47995`
 /// (zero GUI window flash, unlike `Moonlight.exe quit`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplaySyncPayload {
+    pub access_password: String,
+    /// 1-based monitor index (`2..=6` to match resolution; `0` to restore all modified displays).
+    pub monitor_index: u8,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplaySyncResponse {
+    pub status: String,
+    pub changed: bool,
+    pub message: String,
+}
+
+async fn handle_display_sync_request(
+    body: &str,
+    peer_ip: IpAddr,
+    state: &PairingBridgeState,
+) -> (&'static str, String) {
+    let payload: DisplaySyncPayload = match serde_json::from_str(body) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                "400 Bad Request",
+                serde_json::to_string(&DisplaySyncResponse {
+                    status: "error".into(),
+                    changed: false,
+                    message: "无效的副屏分辨率同步请求格式".into(),
+                })
+                .unwrap_or_default(),
+            );
+        }
+    };
+
+    if state.is_rate_limited(peer_ip) {
+        return (
+            "429 Too Many Requests",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "rejected".into(),
+                changed: false,
+                message: "密码错误次数过多，请 1 分钟后再试".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    if matches!(
+        state.authenticate_password(&payload.access_password, peer_ip),
+        PasswordAuthKind::Invalid
+    ) {
+        state.record_auth_failure(peer_ip);
+        return (
+            "403 Forbidden",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "rejected".into(),
+                changed: false,
+                message: "连接密码校验未通过".into(),
+            })
+            .unwrap_or_default(),
+        );
+    }
+    state.clear_auth_failure(peer_ip);
+
+    if payload.monitor_index == 0 {
+        let restored = tokio::task::spawn_blocking(crate::platform::restore_all_synced_displays)
+            .await
+            .unwrap_or(0);
+        return (
+            "200 OK",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "ok".into(),
+                changed: restored > 0,
+                message: format!("已还原 {restored} 块副屏原始分辨率"),
+            })
+            .unwrap_or_default(),
+        );
+    }
+
+    let mon_idx = payload.monitor_index;
+    let w = payload.width;
+    let h = payload.height;
+    let fps = payload.target_fps;
+    match tokio::task::spawn_blocking(move || {
+        crate::platform::sync_secondary_display_mode(mon_idx, w, h, fps)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => (
+            "200 OK",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "ok".into(),
+                changed: outcome.changed,
+                message: outcome.message,
+            })
+            .unwrap_or_default(),
+        ),
+        Ok(Err(err)) => (
+            "200 OK",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "skipped".into(),
+                changed: false,
+                message: err,
+            })
+            .unwrap_or_default(),
+        ),
+        Err(err) => (
+            "500 Internal Server Error",
+            serde_json::to_string(&DisplaySyncResponse {
+                status: "error".into(),
+                changed: false,
+                message: format!("副屏同步任务异常: {err}"),
+            })
+            .unwrap_or_default(),
+        ),
+    }
+}
+
+/// Request remote FineDesk host (`:47995/v1/display-sync`) to temporarily match secondary monitor
+/// `monitor_index` to the active stream resolution (or `monitor_index = 0` to restore all).
+pub async fn send_remote_display_sync(
+    host_ip: &str,
+    access_password: &str,
+    monitor_index: u8,
+    width: u32,
+    height: u32,
+    target_fps: u32,
+) -> Result<DisplaySyncResponse, String> {
+    let client = build_bridge_client(2)?;
+    let url = format!(
+        "http://{}:{}/v1/display-sync",
+        host_ip.trim(),
+        PAIRING_BRIDGE_PORT
+    );
+    let body = serde_json::to_string(&DisplaySyncPayload {
+        access_password: access_password.trim().to_string(),
+        monitor_index,
+        width,
+        height,
+        target_fps,
+    })
+    .map_err(|e| format!("序列化副屏同步请求失败: {e}"))?;
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("发送副屏分辨率同步请求失败: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取副屏同步响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("对端拒绝副屏同步: HTTP {status}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("解析副屏同步响应失败: {e}"))
+}
+
 pub async fn send_remote_session_close(host_ip: &str, access_password: &str) -> Result<(), String> {
     let client = build_bridge_client(3)?;
     let url = format!(

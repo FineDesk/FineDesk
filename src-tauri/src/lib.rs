@@ -345,6 +345,7 @@ pub fn trigger_clean_app_exit(app: &AppHandle) {
             let _ = proc.child.kill();
         }
     }
+    let _ = finedesk_core::platform::restore_all_synced_displays();
     release_daemon_bridge_sync(app);
     app.exit(0);
 }
@@ -668,6 +669,7 @@ pub fn run() {
                 let mut paused_since: Option<Instant> = None;
                 let mut last_auto_close: Option<Instant> = None;
                 let mut invite_idle_since: Option<Instant> = None;
+                let mut display_sync_idle_since: Option<Instant> = None;
                 let mut ticker = tokio::time::interval(Duration::from_millis(1500));
                 loop {
                     ticker.tick().await;
@@ -696,6 +698,23 @@ pub fn run() {
                         probe_sunshine_serverinfo_busy(),
                     );
                     let active_streaming = udp_active.unwrap_or(false);
+
+                    // Auto-restore any temporarily resized secondary monitors if stream went idle
+                    // (safety net when client disconnects abruptly without calling /v1/session-close).
+                    if active_streaming {
+                        display_sync_idle_since = None;
+                    } else if finedesk_core::platform::has_synced_displays() {
+                        let since = *display_sync_idle_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(3) {
+                            let _ = tokio::task::spawn_blocking(
+                                finedesk_core::platform::restore_all_synced_displays,
+                            )
+                            .await;
+                            display_sync_idle_since = None;
+                        }
+                    } else {
+                        display_sync_idle_since = None;
+                    }
 
                     // Temporary assistance lifecycle tracking
                     if let Some(inv) = active_invite {

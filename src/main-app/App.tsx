@@ -1018,7 +1018,15 @@ export default function App() {
     Boolean(report?.profile.sunshine.all_required_ports_open) &&
     (Boolean(tailscaleOnline) || lanModeReady);
 
-  const hostFullyReady = Boolean(hostReady && hostPairing?.sunshine_bound);
+  const hostFirewallMissing = Boolean(
+    hostOverview &&
+      (!hostOverview.pairing_bridge_fw_ready ||
+        (lanModeReady &&
+          !tailscaleOnline &&
+          hostOverview.pairing_bridge_fw_scope === "tailscale_only")),
+  );
+
+  const hostFullyReady = Boolean(hostReady && hostPairing?.sunshine_bound && !hostFirewallMissing);
 
   const blockingAlert = useMemo<
     {
@@ -4035,9 +4043,11 @@ export default function App() {
                 ? "本机正在远程连接中"
                 : hostFullyReady
                   ? "本机可被远程连接"
-                  : hostReady
-                    ? "本机已就绪 · 点击右侧启用免密快连"
-                    : "本机尚未开启允许被远程控制"}
+                  : hostReady && hostPairing?.sunshine_bound && hostFirewallMissing
+                    ? "本机已就绪 · 内网快连端口 47995 尚未放行"
+                    : hostReady
+                      ? "本机已就绪 · 点击右侧启用免密快连"
+                      : "本机尚未开启允许被远程控制"}
             </div>
             <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
               {report
@@ -4056,6 +4066,15 @@ export default function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          {hostReady && hostPairing?.sunshine_bound && hostFirewallMissing && (
+            <button
+              onClick={() => void openHostEnableModal()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 shadow-2xs transition hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              一键放行端口
+            </button>
+          )}
           <button
             onClick={() => void handleOpenShareModal()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-blue-500/40 dark:hover:text-sky-300"

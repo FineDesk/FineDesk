@@ -68,6 +68,75 @@ pub fn count_active_displays() -> u8 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DisplaySyncResult {
+    pub changed: bool,
+    pub device_name: Option<String>,
+    pub applied_width: Option<u32>,
+    pub applied_height: Option<u32>,
+    pub applied_refresh_hz: Option<u32>,
+    pub message: String,
+}
+
+pub fn sync_secondary_display_mode(
+    monitor_index: u8,
+    target_width: u32,
+    target_height: u32,
+    target_fps: u32,
+) -> Result<DisplaySyncResult, String> {
+    #[cfg(windows)]
+    {
+        windows::display::sync_secondary_display_mode(
+            monitor_index,
+            target_width,
+            target_height,
+            target_fps,
+        )
+        .map(|o| DisplaySyncResult {
+            changed: o.changed,
+            device_name: o.device_name,
+            applied_width: o.applied_width,
+            applied_height: o.applied_height,
+            applied_refresh_hz: o.applied_refresh_hz,
+            message: o.message,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor_index, target_width, target_height, target_fps);
+        Ok(DisplaySyncResult {
+            changed: false,
+            device_name: None,
+            applied_width: None,
+            applied_height: None,
+            applied_refresh_hz: None,
+            message: "当前平台暂不支持副屏分辨率自动匹配".into(),
+        })
+    }
+}
+
+pub fn restore_all_synced_displays() -> usize {
+    #[cfg(windows)]
+    {
+        windows::display::restore_all_synced_displays()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn has_synced_displays() -> bool {
+    #[cfg(windows)]
+    {
+        windows::display::has_synced_displays()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub async fn probe_sunshine_service() -> SunshineServiceStatus {
     #[cfg(windows)]
     {

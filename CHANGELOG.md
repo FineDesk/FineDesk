@@ -2,6 +2,24 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
+## [0.2.1] - 2026-12-09
+
+### Added
+- **Multi-Monitor Resolution Auto-Sync & Auto-Restore on Disconnect**:
+  - Switching to secondary monitors (Monitor 2–6) via the floating overlay bar now sends an authenticated `/v1/display-sync` request to temporarily match the secondary display to the active stream resolution (e.g., `1920x1080`) at the highest supported refresh rate `<= target_fps`, without writing to the Windows registry (`dwflags = 0`) and while adjusting adjacent monitor coordinates to prevent cursor gaps.
+  - Primary monitor remains managed by Sunshine's own Display Device lifecycle (zero conflict).
+  - Modified secondary displays automatically restore to their original resolution, refresh rate, and position immediately on `/v1/session-close`, on host-side 3-second stream-idle detection, or on clean app exit.
+
+### Fixed
+- **4-Digit PIN Fallback Deadlock**: Clicking「获取 4 位配对码」when `:47995` is unreachable now checks only Sunshine `:47989` and launches the native 4-digit PIN fallback with background pairing completion instead of erroneously failing on `:47995`.
+- **Host Firewall Readiness Indicator & Actionable Error Messages**:
+  - Bottom status bar no longer displays a misleading green "ready" dot when TCP `47995` firewall rule is missing or Tailscale-only in LAN mode, and surfaces a one-click「一键放行端口」button.
+  - Connection preflight now clearly differentiates between unreachable LAN hosts (AP isolation / proxy TUN hijack) and blocked `47995` firewall rules.
+- **Website Deployment Branch Guard**: `scripts/publish-website.ps1` now explicitly deploys to production branch `--branch main` and inspects `wrangler whoami` text instead of exit code alone.
+
+### Changed
+- **Single Official All-in-One Installer Policy**: Removed redundant `Offline.zip` and `Portable.zip` bundles from `build-release.ps1`, `verify-release.ps1`, GitHub Releases, and `https://finedesk.cc` — shipping one verified `FineDesk_<ver>_x64-setup.exe` with built-in open-source engines, firewall setup, lock-screen daemon, and one-click SHA-256 auto-updates.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

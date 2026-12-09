@@ -1,19 +1,19 @@
 {
     "schema_version":  1,
-    "version":  "0.2.0",
-    "tag":  "v0.2.0",
-    "published_at":  "2026-12-07T16:07:02Z",
-    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.0",
-    "notes":  "FineDesk v0.2.0：一步到位全量离线安装版、锁屏自启守护服务（FineDeskService）、一键 SHA-256 自动更新、远程开机（WoL）、8 位码双向自动互信与 2D 动态码率矩阵。",
+    "version":  "0.2.1",
+    "tag":  "v0.2.1",
+    "published_at":  "2026-12-09T04:02:56Z",
+    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.1",
+    "notes":  "FineDesk v0.2.1：多屏切换副屏分辨率自动跟随与断开自动还原、修复 4 位配对码回退与内网防火墙状态检测、精简为唯一官方全量离线安装包。",
     "mandatory":  false,
     "platforms":  {
                       "windows-x86_64":  {
-                                             "installer_url":  "https://github.com/FineDesk/FineDesk/releases/download/v0.2.0/FineDesk_0.2.0_x64-setup.exe",
+                                             "installer_url":  "https://github.com/FineDesk/FineDesk/releases/download/v0.2.1/FineDesk_0.2.1_x64-setup.exe",
                                              "mirror_urls":  [
 
                                                              ],
-                                             "sha256":  "840aece625ce0ce818c3c9a65400000c46e24e6b399a907f1b2fcd7ad910eeba",
-                                             "size_bytes":  104575242,
+                                             "sha256":  "c0f798b8e375727743dea8068ed8e03f54b156ff0f03aeda59444fc7cea9025f",
+                                             "size_bytes":  104593815,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"
