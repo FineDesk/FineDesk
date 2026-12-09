@@ -34,6 +34,9 @@ pub const FRESH_INSTALL_MARKER_FILE: &str = ".last-install-ts";
 /// Per-user consumed timestamp stored in `%APPDATA%\FineDesk\` so each install triggers once.
 pub const FRESH_INSTALL_CONSUMED_FILE: &str = ".last-shown-install-ts";
 pub const FRESH_INSTALL_AUTO_SHOW_WINDOW_SECS: u64 = 90;
+/// Maximum idle duration (seconds) waiting for headers or the next streamed chunk before
+/// abandoning a stalled mirror and failing over to the next candidate URL.
+pub const DOWNLOAD_CHUNK_STALL_TIMEOUT_SECS: u64 = 15;
 
 pub fn write_fresh_install_marker(install_dir: &Path) -> Result<u64, String> {
     let ts = unix_now_secs();
@@ -980,14 +983,100 @@ fn build_available_snapshot(
     }
 }
 
-/// Check for updates using Primary GitHub Releases and falling back to `finedesk.cc/latest.json`
-/// while enforcing strict anti-downgrade & SHA-256 integrity guards (`SPEC.md` §4.1).
+fn merge_accelerated_package_urls(
+    gh_pkg: &UpdatePackageSpec,
+    m_pkg: &UpdatePackageSpec,
+    allow_loopback_http: bool,
+) -> Option<UpdatePackageSpec> {
+    if !gh_pkg.sha256.eq_ignore_ascii_case(&m_pkg.sha256)
+        || !gh_pkg
+            .installer_kind
+            .eq_ignore_ascii_case(&m_pkg.installer_kind)
+    {
+        return None;
+    }
+
+    let mut ordered = Vec::new();
+    for cand in std::iter::once(&m_pkg.installer_url)
+        .chain(m_pkg.mirror_urls.iter())
+        .chain(std::iter::once(&gh_pkg.installer_url))
+        .chain(gh_pkg.mirror_urls.iter())
+    {
+        let trimmed = cand.trim();
+        if is_allowed_update_url(trimmed, allow_loopback_http)
+            && !ordered.iter().any(|u: &String| u == trimmed)
+        {
+            ordered.push(trimmed.to_string());
+        }
+    }
+    let primary_url = ordered.first()?.clone();
+    let mirror_urls = ordered.into_iter().skip(1).collect();
+
+    Some(UpdatePackageSpec {
+        installer_url: primary_url,
+        mirror_urls,
+        sha256: gh_pkg.sha256.trim().to_ascii_lowercase(),
+        size_bytes: if m_pkg.size_bytes > 0 {
+            m_pkg.size_bytes
+        } else {
+            gh_pkg.size_bytes
+        },
+        installer_kind: gh_pkg.installer_kind.clone(),
+        silent_args: if !m_pkg.silent_args.is_empty() {
+            m_pkg.silent_args.clone()
+        } else {
+            gh_pkg.silent_args.clone()
+        },
+        file_name: gh_pkg.file_name.clone().or_else(|| m_pkg.file_name.clone()),
+    })
+}
+
+fn build_up_to_date_snapshot(
+    config: &UpdateCheckConfig,
+    latest_version: String,
+    source: &str,
+    release_url: String,
+    release_notes: Option<String>,
+    published_at: Option<String>,
+    dismissed_version: Option<&str>,
+) -> UpdateStateSnapshot {
+    UpdateStateSnapshot {
+        stage: UpdateStage::UpToDate,
+        current_version: config.current_version.clone(),
+        latest_version: Some(latest_version),
+        update_available: false,
+        mandatory: false,
+        source: Some(source.to_string()),
+        release_url,
+        release_notes,
+        published_at,
+        package: None,
+        is_portable: config.is_portable,
+        requires_service_stop: config.service_installed,
+        one_click_supported: false,
+        downloaded_bytes: 0,
+        total_bytes: None,
+        verified_installer_path: None,
+        verified_sha256: None,
+        detail: format!("当前已是最新版本 v{}", config.current_version),
+        error: None,
+        badge_visible: false,
+        popup_visible: false,
+        dismissed_version: dismissed_version.map(str::to_string),
+        checked_at_unix: Some(unix_now_secs()),
+    }
+}
+
+/// Check for updates by querying GitHub Releases and `finedesk.cc/latest.json` in parallel,
+/// enforcing strict anti-downgrade & SHA-256 integrity guards (`SPEC.md` §4.1), and promoting
+/// fast CDN download URLs (`dl.finedesk.cc`) ahead of GitHub direct links whenever both sources
+/// agree on the exact same version and SHA-256 digest.
 pub async fn check_update_with_fallback(
     config: &UpdateCheckConfig,
     dismissed_version: Option<&str>,
     manual: bool,
 ) -> UpdateStateSnapshot {
-    let client = match build_http_client(
+    let manifest_client = match build_http_client(
         &config.current_version,
         config.request_timeout_secs,
         config.allow_loopback_http,
@@ -1003,68 +1092,91 @@ pub async fn check_update_with_fallback(
             };
         }
     };
+    let gh_timeout_secs = config.request_timeout_secs.min(4).max(2);
+    let gh_client = match build_http_client(
+        &config.current_version,
+        gh_timeout_secs,
+        config.allow_loopback_http,
+    ) {
+        Ok(c) => c,
+        Err(_) => manifest_client.clone(),
+    };
 
-    let primary_res = try_fetch_github_release(&client, config).await;
+    let (primary_res, manifest_res) = tokio::join!(
+        try_fetch_github_release(&gh_client, config),
+        try_fetch_accelerated_manifest(&manifest_client, config),
+    );
 
-    match primary_res {
-        Ok((v_primary, gh_url, gh_notes, gh_pub_at, gh_pkg)) => {
-            if !is_newer_semver(&config.current_version, &v_primary) {
-                return UpdateStateSnapshot {
-                    stage: UpdateStage::UpToDate,
-                    current_version: config.current_version.clone(),
-                    latest_version: Some(v_primary),
-                    update_available: false,
-                    mandatory: false,
-                    source: Some("github_release".to_string()),
-                    release_url: gh_url,
-                    release_notes: gh_notes,
-                    published_at: gh_pub_at,
-                    package: None,
-                    is_portable: config.is_portable,
-                    requires_service_stop: config.service_installed,
-                    one_click_supported: false,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    verified_installer_path: None,
-                    verified_sha256: None,
-                    detail: format!("当前已是最新版本 v{}", config.current_version),
-                    error: None,
-                    badge_visible: false,
-                    popup_visible: false,
-                    dismissed_version: dismissed_version.map(str::to_string),
-                    checked_at_unix: Some(unix_now_secs()),
-                };
-            }
-
-            // Primary reported a newer version `v_primary`.
-            if gh_pkg.is_some() {
-                return build_available_snapshot(
+    match (primary_res, manifest_res) {
+        (
+            Ok((v_primary, gh_url, gh_notes, gh_pub_at, gh_pkg)),
+            Ok((v_manifest, m_url, m_notes, m_pub_at, m_mandatory, m_pkg)),
+        ) => match compare_semver(&v_manifest, &v_primary) {
+            Some(Ordering::Greater) => {
+                if !is_newer_semver(&config.current_version, &v_manifest) {
+                    return build_up_to_date_snapshot(
+                        config,
+                        v_manifest,
+                        "accelerated_manifest",
+                        m_url,
+                        m_notes,
+                        m_pub_at,
+                        dismissed_version,
+                    );
+                }
+                build_available_snapshot(
                     config,
-                    v_primary,
-                    "github_release",
-                    gh_url,
-                    gh_notes,
-                    gh_pub_at,
-                    false,
-                    gh_pkg,
+                    v_manifest,
+                    "accelerated_manifest",
+                    m_url,
+                    m_notes.or(gh_notes),
+                    m_pub_at.or(gh_pub_at),
+                    m_mandatory,
+                    m_pkg,
                     dismissed_version,
                     manual,
-                );
+                )
             }
-
-            // Primary lacked a valid UpdatePackageSpec -> consult `latest.json` ONLY with strict
-            // anti-downgrade guard: NEVER downgrade `v_primary` to an older `v_manifest`.
-            if let Ok((v_manifest, m_url, m_notes, m_pub_at, m_mandatory, m_pkg)) =
-                try_fetch_accelerated_manifest(&client, config).await
-            {
-                let manifest_ge_primary =
-                    matches!(compare_semver(&v_manifest, &v_primary), Some(Ordering::Greater | Ordering::Equal));
-                if manifest_ge_primary && m_pkg.is_some() {
-                    let chosen_url = if m_url != config.fallback_release_page_url {
-                        m_url
-                    } else {
-                        gh_url
-                    };
+            Some(Ordering::Equal) => {
+                if !is_newer_semver(&config.current_version, &v_primary) {
+                    return build_up_to_date_snapshot(
+                        config,
+                        v_primary,
+                        "accelerated_manifest",
+                        if m_url != config.fallback_release_page_url {
+                            m_url
+                        } else {
+                            gh_url
+                        },
+                        m_notes.or(gh_notes),
+                        m_pub_at.or(gh_pub_at),
+                        dismissed_version,
+                    );
+                }
+                let chosen_url = if m_url != config.fallback_release_page_url {
+                    m_url
+                } else {
+                    gh_url
+                };
+                if let (Some(g_pkg), Some(acc_pkg)) = (&gh_pkg, &m_pkg) {
+                    if let Some(merged) =
+                        merge_accelerated_package_urls(g_pkg, acc_pkg, config.allow_loopback_http)
+                    {
+                        return build_available_snapshot(
+                            config,
+                            v_primary,
+                            "accelerated_manifest",
+                            chosen_url,
+                            m_notes.or(gh_notes),
+                            m_pub_at.or(gh_pub_at),
+                            m_mandatory,
+                            Some(merged),
+                            dismissed_version,
+                            manual,
+                        );
+                    }
+                }
+                if m_pkg.is_some() {
                     return build_available_snapshot(
                         config,
                         v_manifest,
@@ -1078,10 +1190,58 @@ pub async fn check_update_with_fallback(
                         manual,
                     );
                 }
+                build_available_snapshot(
+                    config,
+                    v_primary,
+                    "github_release",
+                    chosen_url,
+                    gh_notes,
+                    gh_pub_at,
+                    false,
+                    gh_pkg,
+                    dismissed_version,
+                    manual,
+                )
             }
-
-            // Either `latest.json` failed, was older (`v_manifest < v_primary`), or lacked a valid package:
-            // Keep Primary's newer version with `package: None` so notification works while one-click install is blocked.
+            _ => {
+                // Strict anti-downgrade: `v_primary > v_manifest`, never downgrade to manifest.
+                if !is_newer_semver(&config.current_version, &v_primary) {
+                    return build_up_to_date_snapshot(
+                        config,
+                        v_primary,
+                        "github_release",
+                        gh_url,
+                        gh_notes,
+                        gh_pub_at,
+                        dismissed_version,
+                    );
+                }
+                build_available_snapshot(
+                    config,
+                    v_primary,
+                    "github_release",
+                    gh_url,
+                    gh_notes,
+                    gh_pub_at,
+                    false,
+                    gh_pkg,
+                    dismissed_version,
+                    manual,
+                )
+            }
+        },
+        (Ok((v_primary, gh_url, gh_notes, gh_pub_at, gh_pkg)), Err(_)) => {
+            if !is_newer_semver(&config.current_version, &v_primary) {
+                return build_up_to_date_snapshot(
+                    config,
+                    v_primary,
+                    "github_release",
+                    gh_url,
+                    gh_notes,
+                    gh_pub_at,
+                    dismissed_version,
+                );
+            }
             build_available_snapshot(
                 config,
                 v_primary,
@@ -1090,68 +1250,46 @@ pub async fn check_update_with_fallback(
                 gh_notes,
                 gh_pub_at,
                 false,
-                None,
+                gh_pkg,
                 dismissed_version,
                 manual,
             )
         }
-        Err(primary_err) => {
-            // Primary failed -> fall back to accelerated `latest.json`.
-            match try_fetch_accelerated_manifest(&client, config).await {
-                Ok((v_manifest, m_url, m_notes, m_pub_at, m_mandatory, m_pkg)) => {
-                    if !is_newer_semver(&config.current_version, &v_manifest) {
-                        return UpdateStateSnapshot {
-                            stage: UpdateStage::UpToDate,
-                            current_version: config.current_version.clone(),
-                            latest_version: Some(v_manifest),
-                            update_available: false,
-                            mandatory: false,
-                            source: Some("accelerated_manifest".to_string()),
-                            release_url: m_url,
-                            release_notes: m_notes,
-                            published_at: m_pub_at,
-                            package: None,
-                            is_portable: config.is_portable,
-                            requires_service_stop: config.service_installed,
-                            one_click_supported: false,
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            verified_installer_path: None,
-                            verified_sha256: None,
-                            detail: format!("当前已是最新版本 v{}", config.current_version),
-                            error: None,
-                            badge_visible: false,
-                            popup_visible: false,
-                            dismissed_version: dismissed_version.map(str::to_string),
-                            checked_at_unix: Some(unix_now_secs()),
-                        };
-                    }
-
-                    build_available_snapshot(
-                        config,
-                        v_manifest,
-                        "accelerated_manifest",
-                        m_url,
-                        m_notes,
-                        m_pub_at,
-                        m_mandatory,
-                        m_pkg,
-                        dismissed_version,
-                        manual,
-                    )
-                }
-                Err(fallback_err) => {
-                    let msg = format!(
-                        "检查更新失败（主源：{primary_err}；加速源：{fallback_err}）"
-                    );
-                    UpdateStateSnapshot {
-                        stage: UpdateStage::Error,
-                        error: Some(msg.clone()),
-                        detail: msg,
-                        checked_at_unix: Some(unix_now_secs()),
-                        ..UpdateStateSnapshot::idle(config, dismissed_version.map(str::to_string))
-                    }
-                }
+        (Err(_), Ok((v_manifest, m_url, m_notes, m_pub_at, m_mandatory, m_pkg))) => {
+            if !is_newer_semver(&config.current_version, &v_manifest) {
+                return build_up_to_date_snapshot(
+                    config,
+                    v_manifest,
+                    "accelerated_manifest",
+                    m_url,
+                    m_notes,
+                    m_pub_at,
+                    dismissed_version,
+                );
+            }
+            build_available_snapshot(
+                config,
+                v_manifest,
+                "accelerated_manifest",
+                m_url,
+                m_notes,
+                m_pub_at,
+                m_mandatory,
+                m_pkg,
+                dismissed_version,
+                manual,
+            )
+        }
+        (Err(primary_err), Err(fallback_err)) => {
+            let msg = format!(
+                "检查更新失败（主源：{primary_err}；加速源：{fallback_err}）"
+            );
+            UpdateStateSnapshot {
+                stage: UpdateStage::Error,
+                error: Some(msg.clone()),
+                detail: msg,
+                checked_at_unix: Some(unix_now_secs()),
+                ..UpdateStateSnapshot::idle(config, dismissed_version.map(str::to_string))
             }
         }
     }
@@ -1270,15 +1408,26 @@ where
     let mut downloaded_bytes = 0u64;
     let mut total_bytes = expected_total;
     let mut download_succeeded = false;
+    let chunk_stall_timeout = Duration::from_secs(
+        DOWNLOAD_CHUNK_STALL_TIMEOUT_SECS.min(config.download_timeout_secs.max(2)),
+    );
 
     for url in &candidate_urls {
         let _ = fs::remove_file(&part_path);
         on_progress(UpdateStage::Downloading, 0, total_bytes);
 
-        let mut resp = match client.get(url).send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let mut resp = match tokio::time::timeout(chunk_stall_timeout, client.get(url).send()).await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 last_download_err = format!("下载连接失败（{url}）：{e}");
+                continue;
+            }
+            Err(_) => {
+                last_download_err = format!(
+                    "下载响应超时（{}s 无响应，已跳过 {url}）",
+                    chunk_stall_timeout.as_secs()
+                );
                 continue;
             }
         };
@@ -1302,8 +1451,8 @@ where
         let mut stream_ok = true;
 
         loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
+            match tokio::time::timeout(chunk_stall_timeout, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
                     if let Err(e) = out.write_all(&chunk).await {
                         last_download_err = format!("写入更新临时文件失败：{e}");
                         stream_ok = false;
@@ -1317,9 +1466,17 @@ where
                         on_progress(UpdateStage::Downloading, downloaded_bytes, total_bytes);
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     last_download_err = format!("下载中途断流（{url}）：{e}");
+                    stream_ok = false;
+                    break;
+                }
+                Err(_) => {
+                    last_download_err = format!(
+                        "下载停滞超时（{}s 无数据，已跳过 {url}）",
+                        chunk_stall_timeout.as_secs()
+                    );
                     stream_ok = false;
                     break;
                 }
@@ -3007,5 +3164,154 @@ mod tests {
         assert!(!install_dir.join(FRESH_INSTALL_MARKER_FILE).exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn parallel_check_promotes_accelerated_cdn_url_ahead_of_github_when_sha_matches() {
+        let tmp = test_temp_dir("promote_cdn");
+        let payload = b"official-v0.2.3-installer-bytes".to_vec();
+        let sha = sha256_hex_bytes(&payload);
+        let base_holder = Arc::new(Mutex::new(String::new()));
+        let bh = base_holder.clone();
+        let sha_c = sha.clone();
+        let len = payload.len();
+
+        let (base_url, server_handle) = spawn_mock_http_server(Arc::new(move |path| {
+            let base = bh.lock().unwrap().clone();
+            match path {
+                "/releases/latest" => {
+                    let body = serde_json::json!({
+                        "tag_name": "v0.2.3",
+                        "html_url": "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.3",
+                        "assets": [
+                            {
+                                "name": "FineDesk_0.2.3_x64-setup.exe",
+                                "browser_download_url": format!("{base}/github/FineDesk_0.2.3_x64-setup.exe"),
+                                "size": len
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": format!("{base}/github/SHA256SUMS.txt"),
+                                "size": 95
+                            }
+                        ]
+                    });
+                    (200, "application/json".into(), body.to_string().into_bytes())
+                }
+                "/github/SHA256SUMS.txt" => (
+                    200,
+                    "text/plain".into(),
+                    format!("{sha_c}  FineDesk_0.2.3_x64-setup.exe\n").into_bytes(),
+                ),
+                "/latest.json" => {
+                    let manifest = serde_json::json!({
+                        "schema_version": 1,
+                        "version": "0.2.3",
+                        "platforms": {
+                            "windows-x86_64": {
+                                "installer_url": format!("{base}/cdn/FineDesk_0.2.3_x64-setup.exe"),
+                                "mirror_urls": [],
+                                "sha256": sha_c,
+                                "size_bytes": len,
+                                "installer_kind": "nsis_exe",
+                                "silent_args": ["/S"]
+                            }
+                        }
+                    });
+                    (200, "application/json".into(), manifest.to_string().into_bytes())
+                }
+                _ => (404, "text/plain".into(), b"404".to_vec()),
+            }
+        }))
+        .await;
+        *base_holder.lock().unwrap() = base_url.clone();
+
+        let cfg = test_config(&base_url, tmp.clone());
+        let snap = check_update_with_fallback(&cfg, None, true).await;
+        assert_eq!(snap.stage, UpdateStage::Available);
+        assert_eq!(snap.source.as_deref(), Some("accelerated_manifest"));
+        let pkg = snap.package.expect("merged package expected");
+        assert_eq!(
+            pkg.installer_url,
+            format!("{base_url}/cdn/FineDesk_0.2.3_x64-setup.exe"),
+            "accelerated CDN URL must be promoted ahead of GitHub"
+        );
+        assert_eq!(
+            pkg.mirror_urls,
+            vec![format!("{base_url}/github/FineDesk_0.2.3_x64-setup.exe")],
+            "GitHub URL must remain as automatic fallback mirror"
+        );
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn download_stalled_primary_times_out_and_fails_over_to_mirror() {
+        let tmp = test_temp_dir("stall_failover");
+        let payload = b"fast-mirror-verified-payload-v023".to_vec();
+        let sha = sha256_hex_bytes(&payload);
+        let payload_c = payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let server_handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = payload_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    if path == "/stalled.exe" {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(b"partial-chunk").await;
+                        let _ = sock.flush().await;
+                        // Stall without closing so only per-chunk timeout can break it
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    } else if path == "/fast.exe" {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&p).await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = test_config(&base_url, tmp.clone());
+        cfg.download_timeout_secs = 2; // chunk_stall_timeout = 2s in test
+        let pkg = UpdatePackageSpec {
+            installer_url: format!("{base_url}/stalled.exe"),
+            mirror_urls: vec![format!("{base_url}/fast.exe")],
+            sha256: sha.clone(),
+            size_bytes: payload.len() as u64,
+            installer_kind: "nsis_exe".into(),
+            silent_args: vec!["/S".into()],
+            file_name: Some("FineDesk_0.2.3_x64-setup.exe".into()),
+        };
+
+        let verified = download_and_verify_update(&cfg, &pkg, |_, _, _| {})
+            .await
+            .expect("should fail over from stalled primary to fast mirror");
+        assert_eq!(verified.sha256, sha);
+        assert_eq!(verified.size_bytes, payload.len() as u64);
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

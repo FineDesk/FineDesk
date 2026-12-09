@@ -480,11 +480,11 @@ export function UpdateModal({
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => void onOpenReleasePage(state.release_url)}
+                onClick={() => void onOpenReleasePage("https://finedesk.cc/#download")}
                 className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                手动下载
+                官网手动下载
               </button>
               {state.one_click_supported && state.package ? (
                 <button

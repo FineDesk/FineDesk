@@ -2,6 +2,14 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
+## [0.2.3] - 2026-12-09
+
+### Fixed
+- **Fast Domestic CDN Priority & Anti-Stall Auto-Failover for One-Click Updates**:
+  - `check_update_with_fallback` now queries GitHub Releases (capped at 4s) and `https://finedesk.cc/latest.json` in parallel, and automatically promotes the verified accelerated CDN URL (`https://dl.finedesk.cc/...`) ahead of GitHub direct download links whenever both sources match on version and SHA-256 — fixing the China issue where `api.github.com` responded but `release-assets.githubusercontent.com` stalled.
+  - Added a 15-second per-chunk and response-header stall timeout (`DOWNLOAD_CHUNK_STALL_TIMEOUT_SECS = 15`) inside `download_and_verify_update`, so any stalled mirror immediately fails over to the next candidate URL instead of hanging for 5 minutes.
+  - Updated the error modal manual fallback button to open `https://finedesk.cc/#download` (domestic reachable).
+
 ## [0.2.2] - 2026-12-09
 
 ### Fixed

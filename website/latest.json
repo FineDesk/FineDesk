@@ -1,19 +1,19 @@
 {
     "schema_version":  1,
-    "version":  "0.2.2",
-    "tag":  "v0.2.2",
-    "published_at":  "2026-12-09T04:35:53Z",
-    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.2",
-    "notes":  "FineDesk v0.2.2：一键自动更新完成后直接弹出新版主窗口（不再缩进托盘），并统一无服务场景的自动重启体验。",
+    "version":  "0.2.3",
+    "tag":  "v0.2.3",
+    "published_at":  "2026-12-09T04:46:17Z",
+    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.3",
+    "notes":  "FineDesk v0.2.3：自动更新强制优先走 dl.finedesk.cc 加速通道下载，新增 15 秒停流自动切源保护，彻底解决国内更新卡死或极慢问题。",
     "mandatory":  false,
     "platforms":  {
                       "windows-x86_64":  {
-                                             "installer_url":  "https://dl.finedesk.cc/v0.2.2/FineDesk_0.2.2_x64-setup.exe",
+                                             "installer_url":  "https://dl.finedesk.cc/v0.2.3/FineDesk_0.2.3_x64-setup.exe",
                                              "mirror_urls":  [
-                                                                 "https://github.com/FineDesk/FineDesk/releases/download/v0.2.2/FineDesk_0.2.2_x64-setup.exe"
+                                                                 "https://github.com/FineDesk/FineDesk/releases/download/v0.2.3/FineDesk_0.2.3_x64-setup.exe"
                                                              ],
-                                             "sha256":  "239078d3e1dba82b8c290197e37b33d85ae5053a632c8c353e1ce1e03cf52918",
-                                             "size_bytes":  104604959,
+                                             "sha256":  "de30935238cd9996ad0cbb19e34da8f0096422a8820856163b122f722fa080f5",
+                                             "size_bytes":  104602429,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"
