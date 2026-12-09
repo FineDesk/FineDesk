@@ -27,6 +27,60 @@ pub const DEFAULT_UPDATE_MANIFEST_URL: &str = match option_env!("FINEDESK_UPDATE
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Sentinel filename written into `$INSTDIR` during NSIS `POSTINSTALL` (`--install-service-silent`)
+/// so the very first launch within 90 seconds of an upgrade pops open the visible main window
+/// even if an older updater (`v0.2.1`) relaunched the new binary with `--minimized`.
+pub const FRESH_INSTALL_MARKER_FILE: &str = ".last-install-ts";
+/// Per-user consumed timestamp stored in `%APPDATA%\FineDesk\` so each install triggers once.
+pub const FRESH_INSTALL_CONSUMED_FILE: &str = ".last-shown-install-ts";
+pub const FRESH_INSTALL_AUTO_SHOW_WINDOW_SECS: u64 = 90;
+
+pub fn write_fresh_install_marker(install_dir: &Path) -> Result<u64, String> {
+    let ts = unix_now_secs();
+    let path = install_dir.join(FRESH_INSTALL_MARKER_FILE);
+    fs::write(&path, format!("{ts}\n"))
+        .map_err(|e| format!("写入安装完成时间戳标记失败: {e}"))?;
+    Ok(ts)
+}
+
+pub fn remove_fresh_install_marker(install_dir: &Path) {
+    let _ = fs::remove_file(install_dir.join(FRESH_INSTALL_MARKER_FILE));
+}
+
+pub fn consume_fresh_install_auto_show_at(
+    install_dir: &Path,
+    user_config_dir: &Path,
+    now_unix_secs: u64,
+) -> bool {
+    let marker_path = install_dir.join(FRESH_INSTALL_MARKER_FILE);
+    let Ok(raw_marker) = fs::read_to_string(&marker_path) else {
+        return false;
+    };
+    let Ok(install_ts) = raw_marker.trim().parse::<u64>() else {
+        return false;
+    };
+
+    let consumed_path = user_config_dir.join(FRESH_INSTALL_CONSUMED_FILE);
+    let prev_consumed = fs::read_to_string(&consumed_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if prev_consumed == Some(install_ts) {
+        return false;
+    }
+
+    if let Some(parent) = consumed_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&consumed_path, format!("{install_ts}\n"));
+
+    now_unix_secs >= install_ts
+        && now_unix_secs.saturating_sub(install_ts) <= FRESH_INSTALL_AUTO_SHOW_WINDOW_SECS
+}
+
+pub fn consume_fresh_install_auto_show(install_dir: &Path, user_config_dir: &Path) -> bool {
+    consume_fresh_install_auto_show_at(install_dir, user_config_dir, unix_now_secs())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateCheckResult {
     pub current_version: String,
@@ -289,32 +343,80 @@ pub trait InstallerLauncher: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemInstallerLauncher;
 
+pub fn build_elevated_update_plan_json(
+    req: &InstallerLaunchRequest,
+    out_path: &Path,
+    manage_service: bool,
+) -> serde_json::Value {
+    let silent_args = if req.silent_args.is_empty() {
+        if req.installer_kind.eq_ignore_ascii_case("msi") {
+            vec!["/qn".to_string(), "/norestart".to_string()]
+        } else {
+            vec!["/S".to_string()]
+        }
+    } else {
+        req.silent_args.clone()
+    };
+
+    serde_json::json!({
+        "sync_refresh_rate": false,
+        "use_nvenc": false,
+        "restart_sunshine_service": false,
+        "enable_scoped_rdp_100_64": false,
+        "enable_pairing_bridge_fw_100_64": false,
+        "status_output_path": out_path.to_string_lossy().into_owned(),
+        "elevated_update_install": {
+            "installer_path": req.installer_path.to_string_lossy().into_owned(),
+            "expected_sha256": req.expected_sha256,
+            "silent_args": silent_args,
+            "wait_for_pid": req.current_pid,
+            "stop_service_before_install": manage_service,
+            "start_service_after_install": manage_service,
+            "relaunch_exe_path": req.relaunch_exe_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn launch_detached_update_plan(
+    req: &InstallerLaunchRequest,
+    manage_service: bool,
+) -> Result<(), String> {
+    if !req.installer_path.is_file() {
+        return Err(format!("安装包不存在: {}", req.installer_path.display()));
+    }
+    let tmp = std::env::temp_dir();
+    let stamp = unix_now_secs();
+    let plan_path = tmp.join(format!(
+        "finedesk_update_plan_{}_{}.json",
+        req.current_pid, stamp
+    ));
+    let out_path = tmp.join(format!(
+        "finedesk_update_out_{}_{}.json",
+        req.current_pid, stamp
+    ));
+
+    let plan_json = build_elevated_update_plan_json(req, &out_path, manage_service);
+    let serialized = serde_json::to_string_pretty(&plan_json)
+        .map_err(|e| format!("序列化提权更新计划失败: {e}"))?;
+    fs::write(&plan_path, serialized).map_err(|e| format!("写入提权更新计划失败: {e}"))?;
+
+    if let Err(err) = crate::platform::windows::uac::launch_detached_self_elevated(&plan_path) {
+        let _ = fs::remove_file(&plan_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl InstallerLauncher for SystemInstallerLauncher {
     fn launch_direct_installer(&self, req: &InstallerLaunchRequest) -> Result<(), String> {
         #[cfg(windows)]
         {
-            if !req.installer_path.is_file() {
-                return Err(format!(
-                    "安装包不存在: {}",
-                    req.installer_path.display()
-                ));
-            }
-            let effective_args = if req.silent_args.is_empty() {
-                if req.installer_kind.eq_ignore_ascii_case("msi") {
-                    vec!["/qn".to_string(), "/norestart".to_string()]
-                } else {
-                    vec!["/S".to_string()]
-                }
-            } else {
-                req.silent_args.clone()
-            };
-            let (program, full_args) =
-                crate::platform::windows::uac::build_installer_command_spec(
-                    &req.installer_path,
-                    &effective_args,
-                );
-            crate::platform::windows::uac::launch_program_elevated(&program, &full_args)?;
-            Ok(())
+            // Run through the detached `%TEMP%` elevated updater helper even when
+            // `FineDeskService` is absent so we cleanly wait for the old GUI PID to exit,
+            // run the silent installer without file-lock races, and automatically pop open
+            // the updated FineDesk main window afterward.
+            launch_detached_update_plan(req, false)
         }
         #[cfg(not(windows))]
         {
@@ -326,57 +428,7 @@ impl InstallerLauncher for SystemInstallerLauncher {
     fn launch_elevated_service_installer(&self, req: &InstallerLaunchRequest) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let tmp = std::env::temp_dir();
-            let stamp = unix_now_secs();
-            let plan_path = tmp.join(format!(
-                "finedesk_update_plan_{}_{}.json",
-                req.current_pid, stamp
-            ));
-            let out_path = tmp.join(format!(
-                "finedesk_update_out_{}_{}.json",
-                req.current_pid, stamp
-            ));
-
-            let silent_args = if req.silent_args.is_empty() {
-                if req.installer_kind.eq_ignore_ascii_case("msi") {
-                    vec!["/qn".to_string(), "/norestart".to_string()]
-                } else {
-                    vec!["/S".to_string()]
-                }
-            } else {
-                req.silent_args.clone()
-            };
-
-            let plan_json = serde_json::json!({
-                "sync_refresh_rate": false,
-                "use_nvenc": false,
-                "restart_sunshine_service": false,
-                "enable_scoped_rdp_100_64": false,
-                "enable_pairing_bridge_fw_100_64": false,
-                "status_output_path": out_path.to_string_lossy().into_owned(),
-                "elevated_update_install": {
-                    "installer_path": req.installer_path.to_string_lossy().into_owned(),
-                    "expected_sha256": req.expected_sha256,
-                    "silent_args": silent_args,
-                    "wait_for_pid": req.current_pid,
-                    "stop_service_before_install": true,
-                    "start_service_after_install": true,
-                    "relaunch_exe_path": req.relaunch_exe_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                }
-            });
-
-            let serialized = serde_json::to_string_pretty(&plan_json)
-                .map_err(|e| format!("序列化提权更新计划失败: {e}"))?;
-            fs::write(&plan_path, serialized)
-                .map_err(|e| format!("写入提权更新计划失败: {e}"))?;
-
-            if let Err(err) =
-                crate::platform::windows::uac::launch_detached_self_elevated(&plan_path)
-            {
-                let _ = fs::remove_file(&plan_path);
-                return Err(err);
-            }
-            Ok(())
+            launch_detached_update_plan(req, true)
         }
         #[cfg(not(windows))]
         {
@@ -1471,7 +1523,7 @@ pub fn execute_verified_update_install(
             mode: InstallExecutionMode::ElevatedServiceUpdateExit,
             should_exit_app: true,
             staging_path: None,
-            message: "已启动管理员提权更新流程：将先停止 FineDeskService 服务、完成静默安装并自动重启服务与托盘。".to_string(),
+            message: "已启动管理员提权更新流程：将先停止 FineDeskService 服务、完成静默安装并自动重启服务与新版主窗口。".to_string(),
         })
     } else {
         launcher.launch_direct_installer(&req)?;
@@ -1479,7 +1531,7 @@ pub fn execute_verified_update_install(
             mode: InstallExecutionMode::DirectSilentExit,
             should_exit_app: true,
             staging_path: None,
-            message: "已启动已校验静默安装程序，FineDesk 即将退出以完成升级。".to_string(),
+            message: "已启动已校验静默安装程序，FineDesk 即将退出，升级完成后将自动重新打开新版主窗口。".to_string(),
         })
     }
 }
@@ -2884,5 +2936,76 @@ mod tests {
 
         server_handle.abort();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_elevated_update_plan_sets_relaunch_and_wait_pid_for_service_and_direct_modes() {
+        let req = InstallerLaunchRequest {
+            installer_path: PathBuf::from(r"D:\Updates\FineDesk_0.2.2_x64-setup.exe"),
+            expected_sha256: "b".repeat(64),
+            installer_kind: "nsis_exe".into(),
+            silent_args: Vec::new(),
+            requires_service_stop: false,
+            is_portable: false,
+            staging_dir: None,
+            release_url: "https://finedesk.cc".into(),
+            current_pid: 4321,
+            relaunch_exe_path: Some(PathBuf::from(r"D:\FineDeskApp\finedesk-app.exe")),
+        };
+        let out_path = Path::new(r"C:\Temp\out.json");
+
+        let direct_plan = build_elevated_update_plan_json(&req, out_path, false);
+        let direct_upd = &direct_plan["elevated_update_install"];
+        assert_eq!(direct_upd["wait_for_pid"], 4321);
+        assert_eq!(direct_upd["stop_service_before_install"], false);
+        assert_eq!(direct_upd["start_service_after_install"], false);
+        assert_eq!(direct_upd["silent_args"], serde_json::json!(["/S"]));
+        assert_eq!(
+            direct_upd["relaunch_exe_path"],
+            r"D:\FineDeskApp\finedesk-app.exe"
+        );
+
+        let svc_plan = build_elevated_update_plan_json(&req, out_path, true);
+        let svc_upd = &svc_plan["elevated_update_install"];
+        assert_eq!(svc_upd["wait_for_pid"], 4321);
+        assert_eq!(svc_upd["stop_service_before_install"], true);
+        assert_eq!(svc_upd["start_service_after_install"], true);
+        assert_eq!(
+            svc_upd["relaunch_exe_path"],
+            r"D:\FineDeskApp\finedesk-app.exe"
+        );
+    }
+
+    #[test]
+    fn fresh_install_marker_shows_window_once_within_window_and_respects_boot_minimized() {
+        let root = test_temp_dir("fresh_install_marker");
+        let install_dir = root.join("install");
+        let user_dir = root.join("user");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+
+        // No marker -> stay minimized
+        assert!(!consume_fresh_install_auto_show_at(&install_dir, &user_dir, 1_800_000_000));
+
+        // Fresh install written at t=1_800_000_000
+        fs::write(install_dir.join(FRESH_INSTALL_MARKER_FILE), "1800000000\n").unwrap();
+
+        // First launch 5 seconds later -> pops visible main window once
+        assert!(consume_fresh_install_auto_show_at(&install_dir, &user_dir, 1_800_000_005));
+        // Second launch 10 seconds later -> already consumed, stays minimized
+        assert!(!consume_fresh_install_auto_show_at(&install_dir, &user_dir, 1_800_000_010));
+
+        // Next upgrade writes a newer timestamp -> triggers once again if within 90s
+        fs::write(install_dir.join(FRESH_INSTALL_MARKER_FILE), "1800001000\n").unwrap();
+        assert!(!consume_fresh_install_auto_show_at(&install_dir, &user_dir, 1_800_001_500));
+
+        // Subsequent fresh upgrade within 90s -> triggers
+        fs::write(install_dir.join(FRESH_INSTALL_MARKER_FILE), "1800002000\n").unwrap();
+        assert!(consume_fresh_install_auto_show_at(&install_dir, &user_dir, 1_800_002_020));
+
+        remove_fresh_install_marker(&install_dir);
+        assert!(!install_dir.join(FRESH_INSTALL_MARKER_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

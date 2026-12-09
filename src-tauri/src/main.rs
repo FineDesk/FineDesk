@@ -310,8 +310,15 @@ fn main() {
             }
 
             let ok = exe_res
-                .and_then(|exe| apply_service_action(ServiceInstallAction::InstallAndStart, &exe))
+                .as_ref()
+                .map_err(|e| e.clone())
+                .and_then(|exe| apply_service_action(ServiceInstallAction::InstallAndStart, exe))
                 .is_ok();
+            if let Ok(ref exe) = exe_res {
+                if let Some(install_dir) = exe.parent() {
+                    let _ = finedesk_core::engines::updater::write_fresh_install_marker(install_dir);
+                }
+            }
             std::process::exit(if ok { 0 } else { 1 });
         }
         #[cfg(not(windows))]
@@ -323,8 +330,13 @@ fn main() {
             use finedesk_core::platform::windows::service_manager::{
                 ServiceInstallAction, apply_service_action,
             };
-            let ok = std::env::current_exe()
-                .map_err(|e| e.to_string())
+            let exe_res = std::env::current_exe().map_err(|e| e.to_string());
+            if let Ok(ref exe) = exe_res {
+                if let Some(install_dir) = exe.parent() {
+                    finedesk_core::engines::updater::remove_fresh_install_marker(install_dir);
+                }
+            }
+            let ok = exe_res
                 .and_then(|exe| apply_service_action(ServiceInstallAction::Uninstall, &exe))
                 .is_ok();
             std::process::exit(if ok { 0 } else { 1 });

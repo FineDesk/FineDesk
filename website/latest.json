@@ -1,19 +1,19 @@
 {
     "schema_version":  1,
-    "version":  "0.2.1",
-    "tag":  "v0.2.1",
-    "published_at":  "2026-12-09T04:02:56Z",
-    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.1",
-    "notes":  "FineDesk v0.2.1：多屏切换副屏分辨率自动跟随与断开自动还原、修复 4 位配对码回退与内网防火墙状态检测、精简为唯一官方全量离线安装包。",
+    "version":  "0.2.2",
+    "tag":  "v0.2.2",
+    "published_at":  "2026-12-09T04:26:11Z",
+    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.2",
+    "notes":  "FineDesk v0.2.2：一键自动更新完成后直接弹出新版主窗口（不再缩进托盘），并统一无服务场景的自动重启体验。",
     "mandatory":  false,
     "platforms":  {
                       "windows-x86_64":  {
-                                             "installer_url":  "https://github.com/FineDesk/FineDesk/releases/download/v0.2.1/FineDesk_0.2.1_x64-setup.exe",
+                                             "installer_url":  "https://github.com/FineDesk/FineDesk/releases/download/v0.2.2/FineDesk_0.2.2_x64-setup.exe",
                                              "mirror_urls":  [
 
                                                              ],
-                                             "sha256":  "c0f798b8e375727743dea8068ed8e03f54b156ff0f03aeda59444fc7cea9025f",
-                                             "size_bytes":  104593815,
+                                             "sha256":  "239078d3e1dba82b8c290197e37b33d85ae5053a632c8c353e1ce1e03cf52918",
+                                             "size_bytes":  104604959,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"

@@ -15,10 +15,12 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    STARTUPINFOW, WaitForSingleObject,
+    STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
+};
 use windows::core::{PCWSTR, w};
 
 use super::service_manager::{
@@ -1513,28 +1515,29 @@ where
     }
 
     // 5. Restart FineDeskService if requested
+    let mut all_ok = true;
     if spec.start_service_after_install {
         match start_service() {
             Ok(()) => logs.push("已重新启动 FineDeskService 守护服务".into()),
             Err(e) => {
+                all_ok = false;
                 logs.push(format!("升级后重启 FineDeskService 失败: {e}"));
-                return (false, logs);
             }
         }
     }
 
-    // 6. Relaunch Tray UI (`--minimized`) if requested
+    // 6. Relaunch updated FineDesk main window visibly (even if service restart warned)
     if let Some(ref relaunch) = spec.relaunch_exe_path {
         let p = Path::new(relaunch.trim());
         if !relaunch.trim().is_empty() {
             match relaunch_app(p) {
-                Ok(()) => logs.push(format!("已拉起新版 FineDesk: {}", p.display())),
+                Ok(()) => logs.push(format!("已拉起新版 FineDesk 主窗口: {}", p.display())),
                 Err(e) => logs.push(format!("拉起新版 FineDesk 提示: {e}")),
             }
         }
     }
 
-    (true, logs)
+    (all_ok, logs)
 }
 
 pub fn build_installer_command_spec(installer_path: &Path, args: &[String]) -> (String, Vec<String>) {
@@ -1548,6 +1551,17 @@ pub fn build_installer_command_spec(installer_path: &Path, args: &[String]) -> (
         ("msiexec.exe".to_string(), full_args)
     } else {
         (installer_path.to_string_lossy().into_owned(), args.to_vec())
+    }
+}
+
+/// Format the command line passed to `CreateProcessWithTokenW` when relaunching FineDesk
+/// after an update. An empty `arg` launches the visible main window directly (no `--minimized`).
+pub fn format_relaunch_command_line(exe_path: &Path, arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        format!("\"{}\"", exe_path.to_string_lossy())
+    } else {
+        format!("\"{}\" {trimmed}", exe_path.to_string_lossy())
     }
 }
 
@@ -1635,14 +1649,18 @@ fn try_relaunch_de_elevated_via_shell_token(exe_path: &Path, arg: &str) -> Resul
     }
 
     let exe_w = to_wide_null(&exe_path.to_string_lossy());
-    let mut cmd_w = to_wide_null(&format!("\"{}\" {arg}", exe_path.to_string_lossy()));
+    let mut cmd_w = to_wide_null(&format_relaunch_command_line(exe_path, arg));
     let cwd_w = exe_path
         .parent()
         .map(|p| to_wide_null(&p.to_string_lossy()));
     let cwd_ptr = cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
+    // Explicitly pass SW_SHOWNORMAL so the relaunched GUI never inherits the hidden
+    // startup state (`SW_HIDE`) of the detached elevated updater helper.
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_SHOWNORMAL.0 as u16,
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
@@ -1652,7 +1670,7 @@ fn try_relaunch_de_elevated_via_shell_token(exe_path: &Path, arg: &str) -> Resul
             0,
             exe_w.as_ptr(),
             cmd_w.as_mut_ptr(),
-            CREATE_NO_WINDOW,
+            0,
             std::ptr::null(),
             cwd_ptr,
             &si,
@@ -1700,12 +1718,12 @@ fn execute_elevated_update_install(spec: &ElevatedUpdateInstall) -> (bool, Vec<S
             if !relaunch.is_file() {
                 return Err(format!("可执行文件不存在: {}", relaunch.display()));
             }
-            if try_relaunch_de_elevated_via_shell_token(relaunch, "--minimized").is_ok() {
+            // Launch the updated main window visibly (without `--minimized`) under the
+            // interactive desktop user's standard token, falling back to direct spawn.
+            if try_relaunch_de_elevated_via_shell_token(relaunch, "").is_ok() {
                 return Ok(());
             }
             Command::new(relaunch)
-                .arg("--minimized")
-                .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("启动新版应用失败: {e}"))
@@ -1966,5 +1984,71 @@ mod tests {
         );
 
         assert_eq!(format_shell_execute_args(&["/S".to_string()]), "/S");
+    }
+
+    #[test]
+    fn format_relaunch_command_line_opens_visible_window_when_arg_empty() {
+        let exe = Path::new(r"D:\FineDeskApp\finedesk-app.exe");
+        assert_eq!(
+            format_relaunch_command_line(exe, ""),
+            r#""D:\FineDeskApp\finedesk-app.exe""#
+        );
+        assert_eq!(
+            format_relaunch_command_line(exe, "   "),
+            r#""D:\FineDeskApp\finedesk-app.exe""#
+        );
+        assert_eq!(
+            format_relaunch_command_line(exe, "--minimized"),
+            r#""D:\FineDeskApp\finedesk-app.exe" --minimized"#
+        );
+    }
+
+    #[test]
+    fn elevated_update_install_still_relaunches_main_window_if_service_restart_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "finedesk_uac_relaunch_on_svc_err_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let installer = tmp.join("setup.exe");
+        let payload = b"synthetic-finedesk-installer-bytes-v022";
+        fs::write(&installer, payload).unwrap();
+
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let good_sha = hex::encode(hasher.finalize());
+
+        let mut relaunched = None;
+        let spec = ElevatedUpdateInstall {
+            installer_path: installer.to_string_lossy().into_owned(),
+            expected_sha256: good_sha,
+            silent_args: vec!["/S".into()],
+            wait_for_pid: Some(777),
+            stop_service_before_install: true,
+            start_service_after_install: true,
+            relaunch_exe_path: Some(r"D:\FineDeskApp\finedesk-app.exe".into()),
+        };
+        let (ok, logs) = execute_elevated_update_install_with(
+            &spec,
+            |_, _| {},
+            || Ok(()),
+            |_, _| Ok(0),
+            || Err("mock service start warning".into()),
+            |p| {
+                relaunched = Some(p.to_path_buf());
+                Ok(())
+            },
+        );
+
+        assert!(!ok, "service restart warning should still surface as ok=false");
+        assert_eq!(
+            relaunched.as_deref(),
+            Some(Path::new(r"D:\FineDeskApp\finedesk-app.exe")),
+            "updated FineDesk main window must still relaunch after installer succeeds"
+        );
+        assert!(logs.iter().any(|l| l.contains("已拉起新版 FineDesk 主窗口")));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

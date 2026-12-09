@@ -352,9 +352,21 @@ pub fn trigger_clean_app_exit(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let start_minimized = std::env::args().any(|a| {
+    let mut start_minimized = std::env::args().any(|a| {
         a.eq_ignore_ascii_case("--minimized") || a.eq_ignore_ascii_case("--autostart")
     });
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let fresh_install = finedesk_core::engines::updater::consume_fresh_install_auto_show(
+            &exe_dir,
+            &state::resolve_config_data_dir(),
+        );
+        if start_minimized && fresh_install {
+            start_minimized = false;
+        }
+    }
 
     let Some(_single_instance_guard) =
         finedesk_core::platform::acquire_single_instance_or_focus_existing(!start_minimized)

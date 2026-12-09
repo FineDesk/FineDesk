@@ -2,6 +2,14 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
+## [0.2.2] - 2026-12-09
+
+### Fixed
+- **Automatic Main Window Relaunch After One-Click Update**:
+  - Updated the elevated updater helper (`uac.rs`) to relaunch the newly installed FineDesk main window visibly (without `--minimized`, with explicit `SW_SHOWNORMAL` startup info) instead of silently collapsing into the system tray.
+  - Unified the non-service update path (`launch_direct_installer`) onto the same detached `%TEMP%` elevated updater helper so both service and non-service installations cleanly wait for exit, upgrade silently without Restart Manager self-lock, and automatically pop open the new main window.
+  - Added a one-time 90-second post-install auto-show marker (`.last-install-ts` written during `POSTINSTALL`, consumed per-user in `%APPDATA%\FineDesk\.last-shown-install-ts`, and cleaned on uninstall) so upgrading directly from `v0.2.1` to `v0.2.2` also immediately opens the new main window while preserving silent `--minimized` Windows boot autostart.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
