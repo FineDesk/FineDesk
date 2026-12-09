@@ -1,19 +1,19 @@
 {
     "schema_version":  1,
-    "version":  "0.2.3",
-    "tag":  "v0.2.3",
-    "published_at":  "2026-12-09T04:46:17Z",
-    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.3",
-    "notes":  "FineDesk v0.2.3：自动更新强制优先走 dl.finedesk.cc 加速通道下载，新增 15 秒停流自动切源保护，彻底解决国内更新卡死或极慢问题。",
+    "version":  "0.2.4",
+    "tag":  "v0.2.4",
+    "published_at":  "2026-12-09T05:24:13Z",
+    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.4",
+    "notes":  "FineDesk v0.2.4：新用户全新安装自动补装 Sunshine 并静默绑定免密授权（开箱自动绿灯），主界面底栏直达「一键开启被控」按钮。",
     "mandatory":  false,
     "platforms":  {
                       "windows-x86_64":  {
-                                             "installer_url":  "https://dl.finedesk.cc/v0.2.3/FineDesk_0.2.3_x64-setup.exe",
+                                             "installer_url":  "https://dl.finedesk.cc/v0.2.4/FineDesk_0.2.4_x64-setup.exe",
                                              "mirror_urls":  [
-                                                                 "https://github.com/FineDesk/FineDesk/releases/download/v0.2.3/FineDesk_0.2.3_x64-setup.exe"
+                                                                 "https://github.com/FineDesk/FineDesk/releases/download/v0.2.4/FineDesk_0.2.4_x64-setup.exe"
                                                              ],
-                                             "sha256":  "de30935238cd9996ad0cbb19e34da8f0096422a8820856163b122f722fa080f5",
-                                             "size_bytes":  104602429,
+                                             "sha256":  "3a2d5181777b386ac24c8ac133cfe210b54a8988cbea4b866773f90839e894c3",
+                                             "size_bytes":  104604304,
                                              "installer_kind":  "nsis_exe",
                                              "silent_args":  [
                                                                  "/S"

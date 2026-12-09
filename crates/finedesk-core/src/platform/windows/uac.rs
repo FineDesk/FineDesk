@@ -111,6 +111,11 @@ pub struct EngineTrayStatus {
     pub all_hidden: bool,
 }
 
+/// Returns `true` strictly when the real Windows SCM `SunshineService` is registered.
+pub fn is_sunshine_service_registered() -> bool {
+    read_sunshine_image_path_from_registry().is_some()
+}
+
 /// Inspect whether Sunshine and Tailscale tray icons are already silenced on this machine.
 pub fn probe_engine_tray_status() -> EngineTrayStatus {
     let conf_path = resolve_sunshine_conf_after_install(None);
@@ -608,25 +613,63 @@ fn run_msi_silent_install(msi_path: &str, extra_props: &[&str]) -> Result<i32, S
     if !Path::new(msi_path).is_file() {
         return Err(format!("安装包不存在: {msi_path}"));
     }
-    let mut cmd = Command::new("msiexec.exe");
-    cmd.arg("/i")
-        .arg(msi_path)
-        .arg("/qn")
-        .arg("/norestart");
-    for prop in extra_props {
-        cmd.arg(prop);
+    // Retry briefly on 1618 (ERROR_INSTALL_ALREADY_RUNNING) when Windows Update or another
+    // MSI holds the Windows Installer mutex during NSIS POSTINSTALL.
+    for attempt in 0..4u32 {
+        let mut cmd = Command::new("msiexec.exe");
+        cmd.arg("/i")
+            .arg(msi_path)
+            .arg("/qn")
+            .arg("/norestart");
+        for prop in extra_props {
+            cmd.arg(prop);
+        }
+        let status = cmd
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("启动 msiexec 静默安装失败: {e}"))?;
+        let code = status.code().unwrap_or(-1);
+        // 0 = success, 3010 = success (reboot recommended)
+        if code == 0 || code == 3010 {
+            return Ok(code);
+        }
+        if code == 1618 && attempt < 3 {
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        return Err(format!("msiexec 静默安装返回错误码 {code}"));
     }
-    let status = cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("启动 msiexec 静默安装失败: {e}"))?;
-    let code = status.code().unwrap_or(-1);
-    // 0 = success, 3010 = success (reboot recommended)
-    if code == 0 || code == 3010 {
-        Ok(code)
-    } else {
-        Err(format!("msiexec 静默安装返回错误码 {code}"))
+    Err("msiexec 静默安装重试超时（错误码 1618）".to_string())
+}
+
+/// If Sunshine binaries exist after MSI install (or from a prior partial install where MSI
+/// skipped `CA_SunshineInstallSilent` because `NOT Installed` was false), ensure `SunshineService`
+/// and its firewall rules are explicitly registered via Sunshine's official scripts.
+fn ensure_sunshine_service_registered_fallback() -> Vec<String> {
+    let mut logs = Vec::new();
+    if is_sunshine_service_registered() {
+        return logs;
     }
+    let install_bat = Path::new(r"C:\Program Files\Sunshine\scripts\install-service.bat");
+    if install_bat.is_file() {
+        let _ = Command::new("cmd.exe")
+            .args(["/C", &install_bat.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let fw_bat = Path::new(r"C:\Program Files\Sunshine\scripts\add-firewall-rule.bat");
+        if fw_bat.is_file() {
+            let _ = Command::new("cmd.exe")
+                .args(["/C", &fw_bat.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        if is_sunshine_service_registered() {
+            logs.push("已通过官方脚本兜底注册 SunshineService 系统服务与防火墙规则".into());
+        } else {
+            logs.push("警告：执行 Sunshine 服务注册脚本后仍未检测到 SunshineService".into());
+        }
+    }
+    logs
 }
 
 pub const DETACHED_UPDATER_HELPER_PREFIX: &str = "finedesk_updater_helper_";
@@ -841,6 +884,7 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
         match run_msi_silent_install(msi_path, &[]) {
             Ok(code) => {
                 sunshine_touched = true;
+                logs.extend(ensure_sunshine_service_registered_fallback());
                 configure_service_autostart_and_recovery("SunshineService");
                 logs.push(format!("已静默安装超清被控引擎服务并启用开机自动启动（退出码 {code}）"));
             }
@@ -1151,7 +1195,8 @@ pub fn execute_elevated_plan(plan_path: &Path) -> ElevatedApplyResult {
 
     // 7. Strictly scoped FineDesk pairing & P2P file-transfer bridge rule (TCP 47995)
     //    Allows Tailscale (100.64.0.0/10) and optionally RFC1918 private LAN ONLY — never public internet.
-    if all_ok && plan.enable_pairing_bridge_fw_100_64 {
+    //    Always run when requested (even if an optional MSI step warned) so LAN pairing is never left blocked.
+    if plan.enable_pairing_bridge_fw_100_64 {
         let _ = Command::new("netsh")
             .args([
                 "advfirewall",

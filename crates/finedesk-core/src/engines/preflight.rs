@@ -166,15 +166,19 @@ pub async fn run_host_preflight() -> PreflightReport {
                 sunshine.ports_open
             )
         },
-        detail: format!(
-            "真实配置路径：{}",
-            sunshine
-                .real_config_path
-                .as_deref()
-                .unwrap_or(r"C:\Program Files\Sunshine\config\sunshine.conf")
-        ),
+        detail: if !sunshine.installed {
+            "尚未安装本机被控引擎（SunshineService），开启后可被其他设备远程控制。".into()
+        } else {
+            format!(
+                "真实配置路径：{}",
+                sunshine
+                    .real_config_path
+                    .as_deref()
+                    .unwrap_or(r"C:\Program Files\Sunshine\config\sunshine.conf")
+            )
+        },
         remediation: if !sunshine.installed {
-            Some("在被控端部署向导中安装 Sunshine v2026.914.233613 并写入高画质配置。".into())
+            Some("点击右侧「一键安装并开启」，将自动离线安装内置 Sunshine 并完成高画质配置与免密授权。".into())
         } else {
             None
         },

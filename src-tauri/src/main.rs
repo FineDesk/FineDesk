@@ -236,15 +236,19 @@ fn main() {
                 ServiceInstallAction, apply_service_action,
             };
             use finedesk_core::platform::windows::uac::{
-                ElevatedApplyPlan, execute_elevated_plan, probe_engine_tray_status,
+                ElevatedApplyPlan, execute_elevated_plan, is_sunshine_service_registered,
+                probe_engine_tray_status,
             };
 
             let exe_res = std::env::current_exe().map_err(|e| e.to_string());
             if let Ok(ref exe) = exe_res {
                 if let Some(installers_dir) = exe.parent().map(|d| d.join("installers")) {
                     let tray_status = probe_engine_tray_status();
+                    // Strictly check the real Windows SCM `SunshineService` (not leftover sunshine.conf
+                    // or stale binaries from a prior uninstall) so fresh/repaired PCs always get SunshineService.
+                    let sunshine_svc_installed = is_sunshine_service_registered();
 
-                    let sunshine_msi = if !tray_status.sunshine_installed {
+                    let sunshine_msi = if !sunshine_svc_installed {
                         load_sunshine_component().ok().and_then(|comp| {
                             let cand = installers_dir.join(&comp.filename);
                             let expected = comp.sha256.as_deref()?;
@@ -285,7 +289,7 @@ fn main() {
                     let tmp = std::env::temp_dir();
                     let pid = std::process::id();
                     let plan_path = tmp.join(format!("finedesk_postinstall_plan_{pid}.json"));
-                    let out_path = tmp.join(format!("finedesk_postinstall_out_{pid}.json"));
+                    let out_path = tmp.join("finedesk_postinstall_last.json");
 
                     let plan = ElevatedApplyPlan {
                         install_sunshine_msi_path: sunshine_msi,
@@ -303,7 +307,6 @@ fn main() {
                     if let Ok(raw) = serde_json::to_string_pretty(&plan) {
                         if std::fs::write(&plan_path, raw).is_ok() {
                             let _ = execute_elevated_plan(&plan_path);
-                            let _ = std::fs::remove_file(&out_path);
                         }
                     }
                 }

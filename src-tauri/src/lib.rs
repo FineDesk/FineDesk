@@ -643,7 +643,13 @@ pub fn run() {
                 if state.pairing_bridge.get_config().sunshine_bound() {
                     return;
                 }
-                for attempt in 0..5 {
+                // Freshly installed Sunshine takes ~15-25s on first boot to probe GPU encoders
+                // before opening HTTPS :47990; retry up to 60s (30 x 2s) so new installs
+                // automatically bind DPAPI credentials and flip to green without manual clicks.
+                for attempt in 0..30 {
+                    if state.app_quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
                     match probe_sunshine_auth_state().await {
                         SunshineAuthState::Uninitialized => {
                             if let Ok((u, p)) = auto_initialize_sunshine_credentials().await {
@@ -663,8 +669,8 @@ pub fn run() {
                             }
                             break;
                         }
-                        SunshineAuthState::Unreachable if attempt < 4 => {
-                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                        SunshineAuthState::Unreachable if attempt < 29 => {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                         _ => break,
                     }

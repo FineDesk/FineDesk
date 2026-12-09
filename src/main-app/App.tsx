@@ -783,6 +783,7 @@ export default function App() {
       setHostPairing(ev.payload);
       setCustomHostPwd(ev.payload.access_password);
       void getHostSetupOverview().then(setHostOverview).catch(() => {});
+      void runPreflight().then(setReport).catch(() => {});
     });
     const unlistenSetupProgress = listen<HostSetupProgressEvent>("host://setup-progress", (ev) => {
       setHostSetupProgress(ev.payload);
@@ -1018,6 +1019,11 @@ export default function App() {
     Boolean(report?.profile.sunshine.all_required_ports_open) &&
     (Boolean(tailscaleOnline) || lanModeReady);
 
+  const hostWarmingUp =
+    Boolean(report?.profile.sunshine.installed) &&
+    !Boolean(report?.profile.sunshine.all_required_ports_open) &&
+    (Boolean(tailscaleOnline) || lanModeReady);
+
   const hostFirewallMissing = Boolean(
     hostOverview &&
       (!hostOverview.pairing_bridge_fw_ready ||
@@ -1027,6 +1033,25 @@ export default function App() {
   );
 
   const hostFullyReady = Boolean(hostReady && hostPairing?.sunshine_bound && !hostFirewallMissing);
+
+  // Auto-poll preflight & pairing status while freshly installed Sunshine is warming up GPU
+  // encoders (~10-25s) so brand-new users watch the status dot flip smoothly to green with 0 clicks.
+  useEffect(() => {
+    if (!hostWarmingUp) return;
+    let ticks = 0;
+    const timer = window.setInterval(() => {
+      ticks += 1;
+      void Promise.all([
+        runPreflight().then(setReport).catch(() => {}),
+        getHostPairingStatus().then(setHostPairing).catch(() => {}),
+        getHostSetupOverview().then(setHostOverview).catch(() => {}),
+      ]);
+      if (ticks >= 15) {
+        window.clearInterval(timer);
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hostWarmingUp]);
 
   const blockingAlert = useMemo<
     {
@@ -3736,6 +3761,15 @@ export default function App() {
                             </p>
                           )}
                         </div>
+                        {item.id === "sunshine_service" && item.severity !== "pass" && (
+                          <button
+                            type="button"
+                            onClick={() => void openHostEnableModal()}
+                            className="shrink-0 rounded-xl bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-blue-500"
+                          >
+                            一键安装并开启
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -4032,9 +4066,11 @@ export default function App() {
                 ? "animate-pulse bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.55)]"
                 : hostFullyReady
                   ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]"
-                  : hostReady
-                    ? "bg-sky-500"
-                    : "bg-amber-400"
+                  : hostWarmingUp
+                    ? "animate-pulse bg-sky-500"
+                    : hostReady
+                      ? "bg-sky-500"
+                      : "bg-amber-400"
             }`}
           />
           <div className="min-w-0">
@@ -4043,11 +4079,13 @@ export default function App() {
                 ? "本机正在远程连接中"
                 : hostFullyReady
                   ? "本机可被远程连接"
-                  : hostReady && hostPairing?.sunshine_bound && hostFirewallMissing
-                    ? "本机已就绪 · 内网快连端口 47995 尚未放行"
-                    : hostReady
-                      ? "本机已就绪 · 点击右侧启用免密快连"
-                      : "本机尚未开启允许被远程控制"}
+                  : hostWarmingUp
+                    ? "正在启动本机被控引擎（约 10–20 秒自动就绪）…"
+                    : hostReady && hostPairing?.sunshine_bound && hostFirewallMissing
+                      ? "本机已就绪 · 内网快连端口 47995 尚未放行"
+                      : hostReady
+                        ? "本机已就绪 · 点击右侧启用免密快连"
+                        : "本机尚未开启允许被远程控制"}
             </div>
             <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
               {report
@@ -4066,13 +4104,17 @@ export default function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {hostReady && hostPairing?.sunshine_bound && hostFirewallMissing && (
+          {!hostFullyReady && !hostWarmingUp && (
             <button
               onClick={() => void openHostEnableModal()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 shadow-2xs transition hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              一键放行端口
+              {hostReady && hostPairing?.sunshine_bound && hostFirewallMissing
+                ? "一键放行端口"
+                : hostReady
+                  ? "一键绑定授权"
+                  : "一键开启被控"}
             </button>
           )}
           <button

@@ -2,6 +2,16 @@
 
 All notable changes to **FineDesk** are documented in this file.
 
+## [0.2.4] - 2026-12-09
+
+### Fixed
+- **Zero-Friction New-User Onboarding & Out-of-the-Box Host Readiness**:
+  - `POSTINSTALL` (`--install-service-silent`) now strictly verifies the real Windows SCM `SunshineService` registration (`is_sunshine_service_registered`) instead of being fooled by leftover `sunshine.conf` / binaries from prior installs.
+  - Added 4x retry backoff on Windows Installer busy code `1618`, automatic `install-service.bat` + `add-firewall-rule.bat` fallback registration if MSI skips `CA_SunshineInstallSilent`, persistent diagnostic output at `%TEMP%\finedesk_postinstall_last.json`, and unconditional TCP `47995` firewall rule application.
+  - Extended first-boot background Sunshine DPAPI auto-binding window from 6s (`4 × 1.5s`) to **60s (`30 × 2s`)** so freshly installed Sunshine completes its 15–25s GPU encoder probe and binds automatically with zero user clicks.
+  - Added smooth blue pulsing warmup indicator + 3s auto-polling (`hostWarmingUp`) and `runPreflight()` refresh on `host://pairing-updated` so brand-new installs flip to green automatically.
+  - Surfaced direct inline one-click action buttons (**「一键开启被控」 / 「一键绑定授权」 / 「一键放行端口」**) right on the main bottom status bar and the Sunshine diagnostics card, and removed obsolete `"被控端部署向导"` copy.
+
 ## [0.2.3] - 2026-12-09
 
 ### Fixed
