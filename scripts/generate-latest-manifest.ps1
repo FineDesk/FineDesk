@@ -57,22 +57,28 @@ if ($sha256.Length -ne 64) {
   throw "Unexpected SHA-256 length: $($sha256.Length)"
 }
 
+$githubAssetUrl = "https://github.com/FineDesk/FineDesk/releases/download/$tag/$($item.Name)"
 $effectiveInstallerUrl = $InstallerUrl.Trim()
 if ([string]::IsNullOrWhiteSpace($effectiveInstallerUrl)) {
-  $effectiveInstallerUrl = "https://github.com/FineDesk/FineDesk/releases/download/$tag/$($item.Name)"
+  $effectiveInstallerUrl = "https://dl.finedesk.cc/$tag/$($item.Name)"
 }
 if (-not $effectiveInstallerUrl.StartsWith("https://")) {
   throw "InstallerUrl must use https:// (got: $effectiveInstallerUrl)"
 }
 
 $mirrors = New-Object System.Collections.Generic.List[string]
+if ($MirrorUrl.Count -eq 0 -and $effectiveInstallerUrl -ne $githubAssetUrl) {
+  $mirrors.Add($githubAssetUrl)
+}
 foreach ($m in $MirrorUrl) {
   if (-not [string]::IsNullOrWhiteSpace($m)) {
     $trimmedMirror = $m.Trim()
     if (-not $trimmedMirror.StartsWith("https://")) {
       throw "MirrorUrl must use https:// (got: $trimmedMirror)"
     }
-    $mirrors.Add($trimmedMirror)
+    if (-not $mirrors.Contains($trimmedMirror)) {
+      $mirrors.Add($trimmedMirror)
+    }
   }
 }
 
