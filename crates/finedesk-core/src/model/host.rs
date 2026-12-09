@@ -52,6 +52,13 @@ pub struct ProxyAuditStatus {
     pub proxy_process_detected: Vec<String>,
     pub tailscale_dns_ip: Option<String>,
     pub fake_ip_hijack_detected: bool,
+    /// True when a proxy TUN adapter (`198.18.0.0/15`, or `172.18-19.0.0/16` while a proxy runs)
+    /// owns an active default IPv4 route (`0.0.0.0/0` or `0.0.0.0/1`), capturing Tailscale's
+    /// outer WAN UDP packets and causing sticky mouse / high latency.
+    #[serde(default)]
+    pub tun_route_hijack_detected: bool,
+    #[serde(default)]
+    pub tun_interface_ip: Option<String>,
     pub recommended_rules_snippet: String,
 }
 

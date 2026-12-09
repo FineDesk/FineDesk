@@ -119,7 +119,7 @@ pub async fn run_host_preflight() -> PreflightReport {
         title: "代理软件 TUN / Fake-IP 避让体检".into(),
         severity: if proxy.fake_ip_hijack_detected {
             CheckSeverity::Fail
-        } else if !proxy.proxy_process_detected.is_empty() {
+        } else if proxy.tun_route_hijack_detected || !proxy.proxy_process_detected.is_empty() {
             CheckSeverity::Warn
         } else {
             CheckSeverity::Pass
@@ -129,17 +129,28 @@ pub async fn run_host_preflight() -> PreflightReport {
                 "检测到 tailscale.com 被 Fake-IP ({}) 劫持！",
                 proxy.tailscale_dns_ip.as_deref().unwrap_or("198.18.x.x")
             )
+        } else if proxy.tun_route_hijack_detected {
+            format!(
+                "检测到代理 TUN 虚拟网卡 ({}) 正在接管默认路由，会劫持远程桌面直连流量导致卡顿！",
+                proxy.tun_interface_ip.as_deref().unwrap_or("198.18.x.x")
+            )
         } else if !proxy.proxy_process_detected.is_empty() {
             format!(
-                "运行中的代理进程：{}",
+                "运行中的代理进程：{}（当前未接管 TUN 默认路由）",
                 proxy.proxy_process_detected.join(", ")
             )
         } else {
             "未检测到 Clash/Mihomo TUN 冲突或 Fake-IP 劫持".into()
         },
-        detail: "开启 TUN 模式时必须将 tailscaled.exe / sunshine.exe 设为 DIRECT，排除 100.64.0.0/10 路由，并将 +.tailscale.com 加入 fake-ip-filter。".into(),
-        remediation: if proxy.fake_ip_hijack_detected || !proxy.proxy_process_detected.is_empty() {
-            Some("可在「高级诊断」页一键复制推荐代理避让规则到客户端覆写配置。".into())
+        detail: if proxy.tun_route_hijack_detected {
+            "代理 TUN 模式会把 Tailscale 加密 UDP 视频流绕进用户态代理转发，极易造成鼠标发粘、延迟飙升和掉帧。建议关闭代理 TUN（仅保留系统代理）或在代理规则中为 tailscaled.exe 放行 DIRECT。".into()
+        } else {
+            "开启 TUN 模式时必须将 tailscaled.exe / sunshine.exe 设为 DIRECT，排除 100.64.0.0/10 路由，并将 +.tailscale.com 加入 fake-ip-filter。".into()
+        },
+        remediation: if proxy.fake_ip_hijack_detected || proxy.tun_route_hijack_detected {
+            Some("建议在代理软件中关闭 TUN 模式（改用系统代理），或在「高级诊断」页一键复制代理避让规则。".into())
+        } else if !proxy.proxy_process_detected.is_empty() {
+            Some("如后续开启代理 TUN 模式，请在「高级诊断」页一键复制推荐代理避让规则。".into())
         } else {
             None
         },

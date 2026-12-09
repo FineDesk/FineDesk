@@ -14,9 +14,11 @@ use finedesk_core::engines::installer::{
     inspect_moonlight_runtime, load_moonlight_component,
 };
 use finedesk_core::engines::moonlight::{
-    build_pair_launch_spec, build_stream_launch_spec, ensure_portable_base_config,
-    ensure_portable_config, is_host_paired_in_ini, remove_host_from_moonlight_ini,
+    build_list_launch_spec, build_pair_launch_spec, build_stream_launch_spec,
+    ensure_portable_base_config, ensure_portable_config, is_host_paired_in_ini,
+    remove_host_from_moonlight_ini, remove_host_or_uuid_from_moonlight_ini,
 };
+use finedesk_core::engines::sunshine_api::fetch_remote_sunshine_uuid;
 use finedesk_core::engines::negotiator::{
     NetworkTransportClass, classify_network_transport, negotiate_stream_config_with_network,
 };
@@ -414,6 +416,119 @@ pub(crate) async fn resolve_connect_credential(raw_input: &str) -> Result<String
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePairCheck {
+    Paired,
+    NotPaired,
+    Unreachable,
+}
+
+/// Verify REAL mTLS pairing status directly against the remote Sunshine host using headless
+/// `Moonlight.exe list <host_ip>` (~200ms, zero GUI window). Prevents stale/corrupt `Moonlight.ini`
+/// `srvcert=` entries (or reinstalled Sunshine / dual-IP UUID collisions) from ever launching a
+/// stream window that pops up "Computer X is not paired".
+async fn verify_host_truly_paired_live(
+    runtime_dir: &std::path::Path,
+    host_ip: &str,
+) -> LivePairCheck {
+    let spec = build_list_launch_spec(runtime_dir, host_ip);
+    let ip_owned = host_ip.trim().to_string();
+    let probe = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::task::spawn_blocking(move || -> Option<bool> {
+            let mut cmd = Command::new(&spec.executable);
+            cmd.current_dir(&spec.working_dir)
+                .args(&spec.args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let out = cmd.output().ok()?;
+            Some(out.status.success())
+        }),
+    )
+    .await;
+
+    match probe {
+        Ok(Ok(Some(true))) => LivePairCheck::Paired,
+        Ok(Ok(Some(false))) => {
+            if tcp_port_reachable(&ip_owned, 47989, 1500).await {
+                LivePairCheck::NotPaired
+            } else {
+                LivePairCheck::Unreachable
+            }
+        }
+        _ => {
+            if tcp_port_reachable(&ip_owned, 47989, 1500).await {
+                LivePairCheck::NotPaired
+            } else {
+                LivePairCheck::Unreachable
+            }
+        }
+    }
+}
+
+/// Remove any cached `[hosts]` entry matching either `host_ip` OR the remote Sunshine server's
+/// `<uniqueid>` (so a previous LAN IP entry like `192.168.x.x` never collides with a new
+/// Tailscale IP entry like `100.x.x.x` for the exact same physical PC).
+async fn scrub_host_and_uuid_from_moonlight_ini(runtime_dir: &std::path::Path, host_ip: &str) {
+    let remote_uuid = fetch_remote_sunshine_uuid(host_ip).await;
+    let _ = remove_host_or_uuid_from_moonlight_ini(runtime_dir, host_ip, remote_uuid.as_deref());
+}
+
+/// Wait for a spawned `Moonlight.exe pair` child to finish saving certificates AND confirm via
+/// live `Moonlight.exe list <host_ip>` that remote Sunshine genuinely accepts our client cert.
+async fn wait_until_pair_child_verified(
+    pair_child: &mut std::process::Child,
+    runtime_dir: &std::path::Path,
+    host_ip: &str,
+    max_wait: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let mut ini_seen_at: Option<tokio::time::Instant> = None;
+
+    loop {
+        if let Ok(Some(_status)) = pair_child.try_wait() {
+            break;
+        }
+        if is_host_paired_in_ini(runtime_dir, host_ip) {
+            let first = *ini_seen_at.get_or_insert_with(tokio::time::Instant::now);
+            // Allow Moonlight.exe up to 2.5s after writing srvcert= to finish final pairchallenge
+            // & exit cleanly before terminating a lingering Qt event loop.
+            if first.elapsed() >= Duration::from_millis(2500) {
+                let _ = pair_child.kill();
+                let _ = pair_child.wait();
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            cleanup_aborted_pair_attempt(pair_child, runtime_dir, host_ip);
+            scrub_host_and_uuid_from_moonlight_ini(runtime_dir, host_ip).await;
+            return Err("等待本地完成安全配对超时，请重试。".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Live end-to-end verification against remote Sunshine (up to 2 attempts for INI flush settle)
+    for attempt in 0..2 {
+        if verify_host_truly_paired_live(runtime_dir, host_ip).await == LivePairCheck::Paired {
+            return Ok(());
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+        }
+    }
+
+    scrub_host_and_uuid_from_moonlight_ini(runtime_dir, host_ip).await;
+    Err("配对已由对方批准，但远端主机尚未确认加密证书，已自动清理旧缓存，请再点击一次重试。".to_string())
+}
+
 /// 4) If unpaired -> uses ToDesk-style password, 8-digit short code, or one-click host approval over Tailscale,
 ///    waits for pairing completion, then seamlessly enters fullscreen desktop!
 pub async fn smart_connect_flow(
@@ -435,12 +550,24 @@ pub async fn smart_connect_flow(
     };
 
     if explicit_secret.is_none() && !ask_host_approval && is_host_paired_in_ini(&runtime_dir, &host_ip) {
-        let cfg = start_managed_stream(app, card).await?;
-        return Ok(SmartConnectResult::Connected { config: cfg });
+        match verify_host_truly_paired_live(&runtime_dir, &host_ip).await {
+            LivePairCheck::Paired => {
+                let cfg = start_managed_stream(app, card).await?;
+                return Ok(SmartConnectResult::Connected { config: cfg });
+            }
+            LivePairCheck::Unreachable => {
+                verify_host_reachable_before_launch(&host_ip, false).await?;
+            }
+            LivePairCheck::NotPaired => {
+                // Stale/broken Moonlight.ini cache (e.g. host reinstalled Sunshine or LAN/Tailscale
+                // dual-IP UUID collision): scrub cleanly and fall through to silent auto-repair!
+                scrub_host_and_uuid_from_moonlight_ini(&runtime_dir, &host_ip).await;
+            }
+        }
     }
     if explicit_secret.is_some() || ask_host_approval {
-        // Explicit re-auth or fresh pairing: scrub any stale/dirty host entry from Moonlight.ini first
-        let _ = remove_host_from_moonlight_ini(&runtime_dir, &host_ip);
+        // Explicit re-auth or fresh pairing: scrub any stale/dirty host entry (IP + UUID) first
+        scrub_host_and_uuid_from_moonlight_ini(&runtime_dir, &host_ip).await;
     }
 
     // Auto-use previously saved DPAPI password (e.g. from imported FD-SHARE exclusive code)
@@ -471,10 +598,20 @@ pub async fn smart_connect_flow(
     // Never spawn headless `Moonlight.exe pair` if host/mesh is unreachable (prevents native Moonlight error dialog!)
     verify_host_reachable_before_launch(&host_ip, !fallback_manual_pin).await?;
 
+    // If remote Sunshine ALREADY trusts our client cert (e.g. previously paired over LAN IP
+    // and now connecting via Tailscale IP of the same physical PC), skip `Moonlight.exe pair`
+    // (which would otherwise exit early with "already paired") and enter desktop directly!
+    if !ask_host_approval
+        && verify_host_truly_paired_live(&runtime_dir, &host_ip).await == LivePairCheck::Paired
+    {
+        let cfg = start_managed_stream(app, card).await?;
+        return Ok(SmartConnectResult::Connected { config: cfg });
+    }
+
     // Start pairing process with a fresh 4-digit PIN (hidden window so no external UI flashes)
-    // Pre-write portable.dat + mdns=false BEFORE spawning Moonlight.exe pair so QMdnsEngine
-    // never opens multicast UDP 5353 and avoids triggering Windows Firewall popups.
+    // Pre-write portable.dat + mdns=false AND scrub any stale IP/UUID entry BEFORE spawning Moonlight.exe pair
     let _ = ensure_portable_base_config(&runtime_dir);
+    scrub_host_and_uuid_from_moonlight_ini(&runtime_dir, &host_ip).await;
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &host_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -621,38 +758,8 @@ async fn wait_for_pair_child_and_connect(
 ) -> Result<SmartConnectResult, String> {
     let runtime_dir = default_moonlight_runtime_dir();
     let host_ip = card.tailscale_ip.trim().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-    loop {
-        // Moonlight v6.2.0 writes `1\srvcert=` to Moonlight.ini as soon as `pairchallenge` finishes,
-        // even if its Qt background event loop takes extra seconds (or stays alive due to mDNS).
-        if is_host_paired_in_ini(&runtime_dir, &host_ip) {
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            if pair_child.try_wait().ok().flatten().is_none() {
-                let _ = pair_child.kill();
-                let _ = pair_child.wait();
-            }
-            break;
-        }
-        match pair_child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() && !is_host_paired_in_ini(&runtime_dir, &host_ip) {
-                    return Err("配对已由对方批准，但本地保存配对证书失败，请重试一次。".to_string());
-                }
-                break;
-            }
-            Ok(None) => {
-                if tokio::time::Instant::now() >= deadline {
-                    cleanup_aborted_pair_attempt(pair_child, &runtime_dir, &host_ip);
-                    return Err("等待本地完成安全配对超时，请重试。".to_string());
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(e) => return Err(format!("检测配对进程状态失败: {e}")),
-        }
-    }
-
-    // Small settle delay for Moonlight.ini flush
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_until_pair_child_verified(pair_child, &runtime_dir, &host_ip, Duration::from_secs(18))
+        .await?;
     let cfg = start_managed_stream(app, card).await?;
     Ok(SmartConnectResult::Connected { config: cfg })
 }
@@ -1390,7 +1497,8 @@ pub async fn connect_via_temp_invite_flow(
         wol_channel_id: None,
     };
 
-    let already_paired = is_host_paired_in_ini(&runtime_dir, &best_ip);
+    let already_paired = is_host_paired_in_ini(&runtime_dir, &best_ip)
+        && verify_host_truly_paired_live(&runtime_dir, &best_ip).await == LivePairCheck::Paired;
     if already_paired {
         // Validate the temporary invite on Host first so expired/revoked codes are rejected immediately
         send_remote_invite_redeem(&best_ip, &my_name, &payload.temp_password).await?;
@@ -1406,7 +1514,7 @@ pub async fn connect_via_temp_invite_flow(
     // Fresh guest pairing using the ephemeral temp password (never persisted to peer-secrets.json)
     verify_host_reachable_before_launch(&best_ip, true).await?;
     let _ = ensure_portable_base_config(&runtime_dir);
-    let _ = remove_host_from_moonlight_ini(&runtime_dir, &best_ip);
+    scrub_host_and_uuid_from_moonlight_ini(&runtime_dir, &best_ip).await;
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &best_ip, Some(&pin));
     let mut pair_cmd = Command::new(&pair_spec.executable);
@@ -1438,34 +1546,13 @@ pub async fn connect_via_temp_invite_flow(
 
     match bridge_res {
         Ok(resp) if resp.status == "approved" => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-            loop {
-                if is_host_paired_in_ini(&runtime_dir, &best_ip) {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    if pair_child.try_wait().ok().flatten().is_none() {
-                        let _ = pair_child.kill();
-                        let _ = pair_child.wait();
-                    }
-                    break;
-                }
-                match pair_child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() && !is_host_paired_in_ini(&runtime_dir, &best_ip) {
-                            return Err("临时配对已通过，但本地保存证书失败，请重试一次。".to_string());
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            let _ = pair_child.kill();
-                            return Err("等待本地临时配对完成超时，请重试。".to_string());
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    Err(e) => return Err(format!("检测临时配对进程失败: {e}")),
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_until_pair_child_verified(
+                &mut pair_child,
+                &runtime_dir,
+                &best_ip,
+                Duration::from_secs(18),
+            )
+            .await?;
             start_managed_stream_with_options(
                 app,
                 card,
@@ -1561,14 +1648,19 @@ pub async fn silent_pair_with_password(
     let clean_ip = host_ip.trim().to_string();
     let clean_pwd = access_password.trim().to_string();
 
-    if force_repair {
-        let _ = remove_host_from_moonlight_ini(&runtime_dir, &clean_ip);
-    } else if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+    verify_host_reachable_before_launch(&clean_ip, true).await?;
+    let _ = ensure_portable_base_config(&runtime_dir);
+
+    // If remote Sunshine ALREADY trusts our client cert over mTLS (e.g. previously paired via LAN
+    // IP and now connecting via Tailscale IP of the same PC), skip redundant PIN handshake so
+    // `Moonlight.exe pair` never exits early with "already paired".
+    if verify_host_truly_paired_live(&runtime_dir, &clean_ip).await == LivePairCheck::Paired {
         return Ok(());
     }
 
-    verify_host_reachable_before_launch(&clean_ip, true).await?;
-    let _ = ensure_portable_base_config(&runtime_dir);
+    if force_repair || is_host_paired_in_ini(&runtime_dir, &clean_ip) {
+        scrub_host_and_uuid_from_moonlight_ini(&runtime_dir, &clean_ip).await;
+    }
 
     let pin = generate_four_digit_pin();
     let pair_spec = build_pair_launch_spec(&runtime_dir, &clean_ip, Some(&pin));
@@ -1605,28 +1697,13 @@ pub async fn silent_pair_with_password(
 
     match resp {
         Ok(r) if r.status == "approved" => {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-            loop {
-                if is_host_paired_in_ini(&runtime_dir, &clean_ip) {
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    if pair_child.try_wait().ok().flatten().is_none() {
-                        let _ = pair_child.kill();
-                        let _ = pair_child.wait();
-                    }
-                    return Ok(());
-                }
-                if let Ok(Some(st)) = pair_child.try_wait() {
-                    if st.success() || is_host_paired_in_ini(&runtime_dir, &clean_ip) {
-                        return Ok(());
-                    }
-                    return Err("对方已批准配对，但本地保存配对证书失败".into());
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &clean_ip);
-                    return Err("等待本地保存配对证书超时".into());
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            wait_until_pair_child_verified(
+                &mut pair_child,
+                &runtime_dir,
+                &clean_ip,
+                Duration::from_secs(18),
+            )
+            .await
         }
         Ok(r) => {
             cleanup_aborted_pair_attempt(&mut pair_child, &runtime_dir, &clean_ip);

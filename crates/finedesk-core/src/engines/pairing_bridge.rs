@@ -857,91 +857,123 @@ where
     G: Fn(IncomingFileReceived) + Send + Sync + 'static,
     H: Fn(IncomingChatMessage) + Send + Sync + 'static,
 {
-    // 1. Read HTTP header block cleanly until `\r\n\r\n` (handles split packets & preserves body bytes)
+    const MAX_KEEPALIVE_REQUESTS: usize = 128;
+    let _ = stream.set_nodelay(true);
+
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        if n == 0 {
+    let mut handled_count: usize = 0;
+
+    loop {
+        handled_count += 1;
+        let header_timeout = if handled_count == 1 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(15)
+        };
+
+        // 1. Read HTTP header block cleanly until `\r\n\r\n` (handles split packets & keep-alive reuse)
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&raw_buf) {
+                break pos;
+            }
+            if raw_buf.len() > MAX_HTTP_HEADER_BYTES {
+                return Ok(());
+            }
+            let n = tokio::time::timeout(header_timeout, stream.read(&mut tmp))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                return Ok(());
+            }
+            raw_buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let head_str = String::from_utf8_lossy(&raw_buf[..header_end]).into_owned();
+        let body_start = header_end + 4;
+
+        let mut lines = head_str.lines();
+        let first_line = lines.next().unwrap_or("");
+        let mut req_tokens = first_line.split_whitespace();
+        let method = req_tokens.next().unwrap_or("").to_string();
+        let path_and_query = req_tokens.next().unwrap_or("").to_string();
+        let http_version = req_tokens.next().unwrap_or("HTTP/1.1");
+
+        let mut headers: HashMap<String, String> = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        // 2. Streaming binary file upload route (O(1) RAM, direct to disk + SHA256 verify)
+        if method == "POST" && path_and_query == "/v1/file-upload" {
+            let leftover_body = &raw_buf[body_start..];
+            handle_streaming_file_upload(
+                stream,
+                leftover_body,
+                &headers,
+                peer,
+                &state,
+                on_file_received.as_ref(),
+            )
+            .await;
             return Ok(());
         }
-        raw_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_header_end(&raw_buf) {
-            break pos;
-        }
-        if raw_buf.len() > MAX_HTTP_HEADER_BYTES {
+
+        // 2a. Streaming binary file/folder download route (Remote -> Client, Permanent auth ONLY)
+        if method == "POST" && path_and_query == "/v1/file-download" {
+            handle_streaming_file_download(stream, &headers, peer, &state).await;
             return Ok(());
         }
-    };
 
-    let head_str = String::from_utf8_lossy(&raw_buf[..header_end]);
-    let leftover_body = &raw_buf[header_end + 4..];
-
-    let mut lines = head_str.lines();
-    let first_line = lines.next().unwrap_or("");
-    let mut req_tokens = first_line.split_whitespace();
-    let method = req_tokens.next().unwrap_or("").to_string();
-    let path_and_query = req_tokens.next().unwrap_or("").to_string();
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        // 2b. Real-time client->host virtual microphone PCM passthrough stream (Route A)
+        if method == "POST" && path_and_query == "/v1/mic-stream" {
+            let leftover_body = &raw_buf[body_start..];
+            handle_streaming_mic_passthrough(stream, leftover_body, &headers, peer, &state).await;
+            return Ok(());
         }
-    }
 
-    // 2. Streaming binary file upload route (O(1) RAM, direct to disk + SHA256 verify)
-    if method == "POST" && path_and_query == "/v1/file-upload" {
-        handle_streaming_file_upload(
-            stream,
-            leftover_body,
-            &headers,
-            peer,
-            &state,
-            on_file_received.as_ref(),
-        )
-        .await;
-        return Ok(());
-    }
-
-    // 2a. Streaming binary file/folder download route (Remote -> Client, Permanent auth ONLY)
-    if method == "POST" && path_and_query == "/v1/file-download" {
-        handle_streaming_file_download(stream, &headers, peer, &state).await;
-        return Ok(());
-    }
-
-    // 2b. Real-time client->host virtual microphone PCM passthrough stream (Route A)
-    if method == "POST" && path_and_query == "/v1/mic-stream" {
-        handle_streaming_mic_passthrough(stream, leftover_body, &headers, peer, &state).await;
-        return Ok(());
-    }
-
-    // 3. Standard JSON endpoints (finish reading Content-Length if fragmented)
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_JSON_BODY_BYTES);
-    let mut body_bytes = leftover_body.to_vec();
-    while body_bytes.len() < content_len {
-        let remaining = content_len - body_bytes.len();
-        let to_read = remaining.min(tmp.len());
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp[..to_read]))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        if n == 0 {
-            break;
+        // 3. Standard JSON endpoints (finish reading exact Content-Length & preserve any trailing bytes)
+        let raw_content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let oversized_body = raw_content_len > MAX_JSON_BODY_BYTES;
+        let content_len = raw_content_len.min(MAX_JSON_BODY_BYTES);
+        while raw_buf.len() < body_start + content_len {
+            let remaining = (body_start + content_len) - raw_buf.len();
+            let to_read = remaining.min(tmp.len());
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp[..to_read]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            raw_buf.extend_from_slice(&tmp[..n]);
         }
-        body_bytes.extend_from_slice(&tmp[..n]);
-    }
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let body = body_str.trim();
+        let body_end = (body_start + content_len).min(raw_buf.len());
+        let body_bytes = raw_buf[body_start..body_end].to_vec();
+        raw_buf = raw_buf[body_end..].to_vec();
 
-    let (status_line, resp_json) = match (method.as_str(), path_and_query.as_str()) {
+        let conn_hdr = headers
+            .get("connection")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let keep_alive = !oversized_body
+            && handled_count < MAX_KEEPALIVE_REQUESTS
+            && if http_version.eq_ignore_ascii_case("HTTP/1.0") {
+                conn_hdr.contains("keep-alive")
+            } else {
+                !conn_hdr.contains("close")
+            };
+
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let body = body_str.trim();
+
+        let (status_line, resp_json) = match (method.as_str(), path_and_query.as_str()) {
         ("GET", "/v1/ping") => {
             let cfg = state.get_config();
             let has_invite = state.get_temp_invite().is_some();
@@ -1031,12 +1063,22 @@ where
         ),
     };
 
-    let http_resp = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
-        resp_json.len()
-    );
-    let _ = stream.write_all(http_resp.as_bytes()).await;
-    let _ = stream.flush().await;
+        let conn_resp_header = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=128"
+        } else {
+            "Connection: close"
+        };
+        let http_resp = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{conn_resp_header}\r\n\r\n{resp_json}",
+            resp_json.len()
+        );
+        if stream.write_all(http_resp.as_bytes()).await.is_err()
+            || stream.flush().await.is_err()
+            || !keep_alive
+        {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -1530,6 +1572,27 @@ fn build_bridge_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("创建内网配对客户端失败: {e}"))
+}
+
+/// Shared pooled HTTP client for high-frequency clipboard polling (`push`/`pull`),
+/// keeping a single warm HTTP/1.1 keep-alive TCP socket per remote host instead of
+/// churning dozens of `TIME_WAIT` short sockets every minute.
+fn shared_clipboard_bridge_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(12))
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(4))
+                .build()
+                .map_err(|e| format!("创建剪贴板长连接客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 pub async fn probe_remote_bridge(host_ip: &str) -> Option<BridgePingInfo> {
@@ -2403,7 +2466,7 @@ pub async fn push_remote_clipboard_on_port(
     access_password: &str,
     text: &str,
 ) -> Result<ClipboardPushResponse, String> {
-    let client = build_bridge_client(4)?;
+    let client = shared_clipboard_bridge_client()?;
     let url = format!("http://{}:{}/v1/clipboard-push", host_ip.trim(), port);
     let body = serde_json::to_string(&ClipboardPushPayload {
         access_password: access_password.trim().to_string(),
@@ -2442,7 +2505,7 @@ pub async fn pull_remote_clipboard_on_port(
     access_password: &str,
     since_seq: u32,
 ) -> Result<ClipboardPullResponse, String> {
-    let client = build_bridge_client(4)?;
+    let client = shared_clipboard_bridge_client()?;
     let url = format!("http://{}:{}/v1/clipboard-pull", host_ip.trim(), port);
     let body = serde_json::to_string(&ClipboardPullPayload {
         access_password: access_password.trim().to_string(),
@@ -2651,8 +2714,14 @@ pub fn open_remote_mic_tcp_stream(
     access_password: &str,
 ) -> Result<std::net::TcpStream, String> {
     use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
     let addr = format!("{}:{}", host_ip.trim(), port);
-    let mut tcp = std::net::TcpStream::connect(&addr)
+    let sock_addr = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("解析被控端音频地址失败（{addr}）：{e}"))?
+        .next()
+        .ok_or_else(|| format!("无法解析被控端音频地址（{addr}）"))?;
+    let mut tcp = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
         .map_err(|e| format!("无法连接被控端 FineDesk 音频通道（{addr}）：{e}"))?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(6)));
@@ -3634,6 +3703,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pulled.status, "ok");
+
+        // 6b. Verify HTTP/1.1 Keep-Alive handles multiple sequential clipboard pulls on a single raw TCP socket
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut ka = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            let payload = r#"{"access_password":"999888","since_seq":0}"#;
+            let req = format!(
+                "POST /v1/clipboard-pull HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            for _ in 0..3 {
+                ka.write_all(req.as_bytes()).await.unwrap();
+                ka.flush().await.unwrap();
+                let mut resp = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = ka.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "keep-alive socket closed unexpectedly");
+                    resp.extend_from_slice(&buf[..n]);
+                    if let Some(hend) = find_header_end(&resp) {
+                        let head = String::from_utf8_lossy(&resp[..hend]);
+                        assert!(head.contains("200 OK"));
+                        assert!(head.to_ascii_lowercase().contains("connection: keep-alive"));
+                        let clen: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if resp.len() >= hend + 4 + clen {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         // 7. Real-time virtual mic stream endpoint rejects wrong password & accepts valid auth handshake
         let bad_mic = tokio::task::spawn_blocking(move || {

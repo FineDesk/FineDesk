@@ -324,6 +324,27 @@ pub async fn start_remote_mic_passthrough_auto(app: AppHandle, expected_pid: u32
     let _ = start_remote_mic_passthrough_inner(app, Some(expected_pid), true).await;
 }
 
+fn is_permanent_mic_error(err: &str) -> bool {
+    err.contains("VIRTUAL_MIC_MISSING")
+        || err.contains("连接密码不正确")
+        || err.contains("密码错误次数过多")
+        || err.contains("版本较旧")
+        || err.contains("未检测到音频输入")
+        || err.contains("没有可用的麦克风")
+        || err.contains("初始化录音")
+}
+
+fn sleep_interruptible(total: Duration, stop: &AtomicBool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < total {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
 fn is_expected_stream_alive(app: &AppHandle, expected_pid: Option<u32>) -> bool {
     let Some(target) = expected_pid else {
         return true;
@@ -413,25 +434,109 @@ async fn start_remote_mic_passthrough_inner(
 
     let app_bg = app.clone();
     let worker_stop = stop_flag.clone();
+    let reconnect_host = host_ip.clone();
+    let reconnect_pwd = password.clone();
+    let watch_pid = expected_pid.or(stream_pid);
     std::thread::spawn(move || {
+        const MAX_RECONNECT_ATTEMPTS: usize = 10;
         let mut last_emit = Instant::now();
-        let res = platform::run_client_mic_capture(worker_stop.clone(), |frame, level| {
-            tcp.write_all(frame)
-                .map_err(|e| format!("麦克风实时音频通道中断: {e}"))?;
-            if last_emit.elapsed() >= Duration::from_millis(160) {
-                last_emit = Instant::now();
-                let _ = app_bg.emit_to(
-                    OVERLAY_LABEL,
-                    "overlay://mic-state",
-                    MicPassthroughState {
-                        active: true,
-                        level,
-                        error: None,
-                    },
-                );
+        let mut final_err: Option<String> = None;
+
+        'mic_session: while !worker_stop.load(Ordering::SeqCst) {
+            let res = platform::run_client_mic_capture(worker_stop.clone(), |frame, level| {
+                tcp.write_all(frame)
+                    .map_err(|e| format!("麦克风实时音频通道中断: {e}"))?;
+                if last_emit.elapsed() >= Duration::from_millis(160) {
+                    last_emit = Instant::now();
+                    let _ = app_bg.emit_to(
+                        OVERLAY_LABEL,
+                        "overlay://mic-state",
+                        MicPassthroughState {
+                            active: true,
+                            level,
+                            error: None,
+                        },
+                    );
+                }
+                Ok(())
+            });
+
+            if worker_stop.load(Ordering::SeqCst) {
+                break;
             }
-            Ok(())
-        });
+
+            let err = match res {
+                Ok(()) => break,
+                Err(e) => e,
+            };
+
+            if !is_expected_stream_alive(&app_bg, watch_pid) {
+                break;
+            }
+            if is_permanent_mic_error(&err) {
+                final_err = Some(err);
+                break;
+            }
+
+            // Transient WAN blip broke `/v1/mic-stream`: keep mic logically active and auto-reconnect
+            // seamlessly (the host's generation-token preemption safely replaces the stale socket
+            // without flapping Windows' default microphone).
+            let _ = app_bg.emit_to(
+                OVERLAY_LABEL,
+                "overlay://mic-state",
+                MicPassthroughState {
+                    active: true,
+                    level: 0,
+                    error: Some("网络短暂波动，正在自动重连麦克风…".into()),
+                },
+            );
+
+            let mut reconnected = false;
+            for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
+                let backoff_ms = match attempt {
+                    1 => 700,
+                    2 => 1400,
+                    3 => 2000,
+                    _ => 3000,
+                };
+                if sleep_interruptible(Duration::from_millis(backoff_ms), &worker_stop) {
+                    break 'mic_session;
+                }
+                if !is_expected_stream_alive(&app_bg, watch_pid) {
+                    break 'mic_session;
+                }
+                match open_remote_mic_tcp_stream(
+                    &reconnect_host,
+                    PAIRING_BRIDGE_PORT,
+                    &reconnect_pwd,
+                ) {
+                    Ok(new_tcp) => {
+                        tcp = new_tcp;
+                        reconnected = true;
+                        let _ = app_bg.emit_to(
+                            OVERLAY_LABEL,
+                            "overlay://mic-state",
+                            MicPassthroughState {
+                                active: true,
+                                level: 0,
+                                error: None,
+                            },
+                        );
+                        break;
+                    }
+                    Err(e) if is_permanent_mic_error(&e) => {
+                        final_err = Some(e);
+                        break 'mic_session;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            if !reconnected {
+                final_err = Some("网络波动导致麦克风断开，已自动重连多次未果，请点击麦克风图标重试。".into());
+                break;
+            }
+        }
 
         let stopped_intentionally = worker_stop.swap(true, Ordering::SeqCst);
         if let Ok(mut g) = ACTIVE_CLIENT_MIC_STOP.lock() {
@@ -442,7 +547,7 @@ async fn start_remote_mic_passthrough_inner(
         let err_msg = if stopped_intentionally {
             None
         } else {
-            res.err()
+            final_err
         };
         let _ = app_bg.emit_to(
             OVERLAY_LABEL,
@@ -477,5 +582,14 @@ mod tests {
         assert_eq!(hotkey_monitor_index(StreamHotkey::SwitchMonitor2), Some(2));
         assert_eq!(hotkey_monitor_index(StreamHotkey::SwitchMonitor6), Some(6));
         assert_eq!(hotkey_monitor_index(StreamHotkey::ToggleFullscreen), None);
+    }
+
+    #[test]
+    fn classifies_permanent_vs_transient_mic_errors() {
+        assert!(is_permanent_mic_error("VIRTUAL_MIC_MISSING: 缺少虚拟声卡"));
+        assert!(is_permanent_mic_error("连接密码不正确，无法建立麦克风通道"));
+        assert!(is_permanent_mic_error("被控端 FineDesk 版本较旧"));
+        assert!(!is_permanent_mic_error("麦克风实时音频通道中断: broken pipe"));
+        assert!(!is_permanent_mic_error("无法连接被控端 FineDesk 音频通道: timed out"));
     }
 }

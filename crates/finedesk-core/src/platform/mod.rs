@@ -167,6 +167,8 @@ pub fn probe_proxy_environment() -> ProxyAuditStatus {
             proxy_process_detected: vec![],
             tailscale_dns_ip: None,
             fake_ip_hijack_detected: false,
+            tun_route_hijack_detected: false,
+            tun_interface_ip: None,
             recommended_rules_snippet: RECOMMENDED_CLASH_SNIPPET.to_string(),
         }
     }

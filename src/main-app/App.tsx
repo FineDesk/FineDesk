@@ -1078,6 +1078,14 @@ export default function App() {
         tone: "warn",
       };
     }
+    if (report.profile.proxy.tun_route_hijack_detected) {
+      return {
+        text: `检测到代理软件开启了 TUN 全局网卡（${report.profile.proxy.tun_interface_ip || "198.18.x.x"}），会劫持远程直连导致鼠标发粘和卡顿，建议关闭 TUN（改用系统代理）。`,
+        actionLabel: "查看处理",
+        actionType: "diagnostics",
+        tone: "warn",
+      };
+    }
     if (!report.profile.tailscale.installed) {
       if (primaryLanIp) {
         return {

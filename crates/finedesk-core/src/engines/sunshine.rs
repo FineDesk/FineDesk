@@ -80,8 +80,10 @@ pub fn merge_optimal_sunshine_conf(
 
     if opts.use_nvenc {
         desired.insert("encoder", "nvenc".into());
-        desired.insert("nvenc_preset", "4".into());
-        desired.insert("nvenc_twopass", "full_res".into());
+        // P2 + quarter_res two-pass keeps HEVC 4:4:4 text razor-sharp while cutting burst encode
+        // latency on sudden screen redraws compared to P4 + full_res.
+        desired.insert("nvenc_preset", "2".into());
+        desired.insert("nvenc_twopass", "quarter_res".into());
         desired.insert("nvenc_spatial_aq", "enabled".into());
     }
 
@@ -263,7 +265,8 @@ mod tests {
         assert!(merged.contains("stream_audio = enabled"));
         assert!(merged.contains("system_tray = disabled"));
         assert!(merged.contains("dd_configuration_option = verify_only"));
-        assert!(merged.contains("nvenc_twopass = full_res"));
+        assert!(merged.contains("nvenc_preset = 2"));
+        assert!(merged.contains("nvenc_twopass = quarter_res"));
         assert!(diff.iter().any(|d| d == "hevc_mode: 3 -> 0"));
     }
 

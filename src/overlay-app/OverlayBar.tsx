@@ -64,6 +64,8 @@ export default function OverlayBar() {
       if (event.payload.error) {
         setMicTip(event.payload.error);
         window.setTimeout(() => setMicTip(null), 5000);
+      } else if (event.payload.active) {
+        setMicTip(null);
       }
     });
 

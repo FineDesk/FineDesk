@@ -185,6 +185,14 @@ pub fn build_stream_launch_spec(
         cfg.fps.to_string(),
         "--bitrate".to_string(),
         cfg.bitrate_kbps.to_string(),
+    ];
+
+    if let Some(ps) = cfg.packet_size.filter(|&v| (512..=1392).contains(&v)) {
+        args.push("--packet-size".to_string());
+        args.push(ps.to_string());
+    }
+
+    args.extend([
         "--display-mode".to_string(),
         cfg.window_mode.moonlight_cli_arg().to_string(),
         "--audio-config".to_string(),
@@ -205,7 +213,7 @@ pub fn build_stream_launch_spec(
         } else {
             "never".to_string()
         },
-    ];
+    ]);
 
     args.push(if cfg.yuv444 { "--yuv444" } else { "--no-yuv444" }.into());
     args.push(if cfg.game_opts { "--game-optimization" } else { "--no-game-optimization" }.into());
@@ -247,6 +255,16 @@ pub fn build_quit_launch_spec(moonlight_dir: &Path, host: &str) -> MoonlightLaun
         executable: moonlight_dir.join("Moonlight.exe"),
         working_dir: moonlight_dir.to_path_buf(),
         args: vec!["quit".to_string(), host.trim().to_string()],
+    }
+}
+
+/// Build headless `Moonlight.exe list <host>` spec to verify live mTLS pairing status
+/// directly against remote Sunshine (returns exit code 0 only when genuinely paired).
+pub fn build_list_launch_spec(moonlight_dir: &Path, host: &str) -> MoonlightLaunchSpec {
+    MoonlightLaunchSpec {
+        executable: moonlight_dir.join("Moonlight.exe"),
+        working_dir: moonlight_dir.to_path_buf(),
+        args: vec!["list".to_string(), host.trim().to_string()],
     }
 }
 
@@ -309,22 +327,38 @@ pub fn is_host_paired_in_ini(moonlight_dir: &Path, host: &str) -> bool {
 /// `[General]` client certificates/keys and all other paired hosts.
 /// Used after a temporary assistance session ends so zero residual pairing stays on disk.
 pub fn remove_host_from_moonlight_ini(moonlight_dir: &Path, host: &str) -> Result<bool, String> {
+    remove_host_or_uuid_from_moonlight_ini(moonlight_dir, host, None)
+}
+
+/// Remove any `[hosts]` entry matching either `host` (IP) OR `remote_uuid` (Sunshine `uniqueid`).
+/// Prevents stale dual-IP collisions when the same physical host was previously cached under a
+/// LAN IP (`192.168.x.x`) and is now being repaired under a Tailscale IP (`100.x.x.x`).
+pub fn remove_host_or_uuid_from_moonlight_ini(
+    moonlight_dir: &Path,
+    host: &str,
+    remote_uuid: Option<&str>,
+) -> Result<bool, String> {
     let needle = host.trim();
-    if needle.is_empty() {
+    let uuid_needle = remote_uuid.map(str::trim).filter(|s| !s.is_empty());
+    if needle.is_empty() && uuid_needle.is_none() {
         return Ok(false);
     }
     let ini = portable_ini_path(moonlight_dir);
     let Ok(existing) = fs::read_to_string(&ini) else {
         return Ok(false);
     };
-    let (updated, removed) = strip_host_from_ini_content(&existing, needle);
+    let (updated, removed) = strip_host_from_ini_content(&existing, needle, uuid_needle);
     if removed {
-        fs::write(&ini, updated).map_err(|e| format!("清理临时协助配置失败: {e}"))?;
+        fs::write(&ini, updated).map_err(|e| format!("清理主机配对缓存失败: {e}"))?;
     }
     Ok(removed)
 }
 
-fn strip_host_from_ini_content(content: &str, needle: &str) -> (String, bool) {
+fn strip_host_from_ini_content(
+    content: &str,
+    needle: &str,
+    uuid_needle: Option<&str>,
+) -> (String, bool) {
     let mut before_hosts: Vec<String> = Vec::new();
     let mut hosts_lines: Vec<String> = Vec::new();
     let mut after_hosts: Vec<String> = Vec::new();
@@ -378,11 +412,16 @@ fn strip_host_from_ini_content(content: &str, needle: &str) -> (String, bool) {
                         order.push(idx_s.clone());
                     }
                     let rest_field = rest.trim().to_ascii_lowercase();
-                    if matches!(
-                        rest_field.as_str(),
-                        "manualaddress" | "localaddress" | "remoteaddress" | "ipv6address"
-                    ) && rhs.trim().eq_ignore_ascii_case(needle)
-                    {
+                    let ip_matches = !needle.is_empty()
+                        && matches!(
+                            rest_field.as_str(),
+                            "manualaddress" | "localaddress" | "remoteaddress" | "ipv6address"
+                        )
+                        && rhs.trim().eq_ignore_ascii_case(needle);
+                    let uuid_matches = uuid_needle.is_some_and(|u| {
+                        rest_field == "uuid" && rhs.trim().eq_ignore_ascii_case(u)
+                    });
+                    if ip_matches || uuid_matches {
                         matched_indices.insert(idx_s.clone());
                     }
                     grouped
@@ -489,7 +528,8 @@ size=1
             absolute_mouse: true,
             capture_sys_keys_fullscreen: true,
             vsync: true,
-            frame_pacing: true,
+            frame_pacing: false,
+            packet_size: None,
             adjustments_notes: vec![],
         };
         let merged = merge_general_section(existing, &render_moonlight_ini(&cfg));
@@ -532,7 +572,8 @@ size=1
             absolute_mouse: true,
             capture_sys_keys_fullscreen: true,
             vsync: true,
-            frame_pacing: true,
+            frame_pacing: false,
+            packet_size: Some(1024),
             adjustments_notes: vec![],
         };
         let spec = build_stream_launch_spec(dir, &cfg);
@@ -543,6 +584,8 @@ size=1
         assert!(spec.args.contains(&"--audio-config".to_string()));
         assert!(spec.args.contains(&"stereo".to_string()));
         assert!(spec.args.contains(&"--no-mute-on-focus-loss".to_string()));
+        assert!(spec.args.contains(&"--no-frame-pacing".to_string()));
+        assert!(spec.args.windows(2).any(|w| w == ["--packet-size", "1024"]));
     }
 
     #[test]
@@ -569,7 +612,7 @@ size=2
 [gcmapping]
 size=0
 ";
-        let (updated, removed) = strip_host_from_ini_content(existing, "192.168.1.88");
+        let (updated, removed) = strip_host_from_ini_content(existing, "192.168.1.88", None);
         assert!(removed);
         assert!(updated.contains("certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)"));
         assert!(updated.contains("size=1"));
@@ -581,8 +624,39 @@ size=0
         assert!(updated.contains("[gcmapping]"));
 
         // Removing a non-existent host returns false cleanly
-        let (_, removed_again) = strip_host_from_ini_content(&updated, "192.168.1.88");
+        let (_, removed_again) = strip_host_from_ini_content(&updated, "192.168.1.88", None);
         assert!(!removed_again);
+    }
+
+    #[test]
+    fn removes_dual_ip_stale_entries_sharing_same_sunshine_uuid() {
+        let existing = "\
+[General]
+certificate=@ByteArray(-----BEGIN CERTIFICATE-----CLIENT_CERT)
+key=@ByteArray(-----BEGIN PRIVATE KEY-----CLIENT_KEY)
+
+[hosts]
+size=2
+1\\hostname=OfficePC
+1\\uuid=AAAA-1111-BBBB-2222
+1\\manualaddress=192.168.10.29
+1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----STALE_CERT)
+2\\hostname=OtherPC
+2\\uuid=CCCC-3333-DDDD-4444
+2\\manualaddress=100.64.2.99
+2\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----OTHER_CERT)
+";
+        let (updated, removed) = strip_host_from_ini_content(
+            existing,
+            "100.64.2.119",
+            Some("aaaa-1111-bbbb-2222"),
+        );
+        assert!(removed);
+        assert!(!updated.contains("192.168.10.29"));
+        assert!(!updated.contains("STALE_CERT"));
+        assert!(updated.contains("size=1"));
+        assert!(updated.contains("1\\hostname=OtherPC"));
+        assert!(updated.contains("1\\manualaddress=100.64.2.99"));
     }
 
     #[test]

@@ -100,5 +100,10 @@ pub struct StreamLaunchConfig {
     pub capture_sys_keys_fullscreen: bool,
     pub vsync: bool,
     pub frame_pacing: bool,
+    /// Optional UDP video payload packet size override passed via `--packet-size <bytes>`.
+    /// Tailscale WireGuard tunnels have a 1280-byte MTU, so locking to `1024` avoids 100% IP
+    /// fragmentation of Moonlight's default 1392-byte packets and prevents ghosting/flicker on loss.
+    #[serde(default)]
+    pub packet_size: Option<u32>,
     pub adjustments_notes: Vec<String>,
 }

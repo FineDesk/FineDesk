@@ -51,6 +51,8 @@ export interface ProxyAuditStatus {
   proxy_process_detected: string[];
   tailscale_dns_ip: string | null;
   fake_ip_hijack_detected: boolean;
+  tun_route_hijack_detected?: boolean;
+  tun_interface_ip?: string | null;
   recommended_rules_snippet: string;
 }
 
@@ -148,6 +150,7 @@ export interface StreamLaunchConfig {
   capture_sys_keys_fullscreen: boolean;
   vsync: boolean;
   frame_pacing: boolean;
+  packet_size?: number | null;
   adjustments_notes: string[];
 }
 

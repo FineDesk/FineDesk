@@ -1,23 +1,23 @@
 {
-    "schema_version":  1,
-    "version":  "0.2.4",
-    "tag":  "v0.2.4",
-    "published_at":  "2026-12-09T05:24:13Z",
-    "release_url":  "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.4",
-    "notes":  "FineDesk v0.2.4：新用户全新安装自动补装 Sunshine 并静默绑定免密授权（开箱自动绿灯），主界面底栏直达「一键开启被控」按钮。",
-    "mandatory":  false,
-    "platforms":  {
-                      "windows-x86_64":  {
-                                             "installer_url":  "https://dl.finedesk.cc/v0.2.4/FineDesk_0.2.4_x64-setup.exe",
-                                             "mirror_urls":  [
-                                                                 "https://github.com/FineDesk/FineDesk/releases/download/v0.2.4/FineDesk_0.2.4_x64-setup.exe"
-                                                             ],
-                                             "sha256":  "3a2d5181777b386ac24c8ac133cfe210b54a8988cbea4b866773f90839e894c3",
-                                             "size_bytes":  104604304,
-                                             "installer_kind":  "nsis_exe",
-                                             "silent_args":  [
-                                                                 "/S"
-                                                             ]
-                                         }
-                  }
+  "schema_version": 1,
+  "version": "0.2.5",
+  "tag": "v0.2.5",
+  "published_at": "2026-12-09T15:17:40Z",
+  "release_url": "https://github.com/FineDesk/FineDesk/releases/tag/v0.2.5",
+  "notes": "FineDesk v0.2.5：发起连接前实测远端真实配对状态并自动清理双 IP/UUID 冲突（消灭「尚未配对」弹窗）、跨网锁定 1024B 不分片小包抗重影、关闭默认 frame-pacing 降低鼠标发粘、虚拟麦克风断线自动重连、剪贴板 Keep-Alive 长连接复用与代理 TUN 劫持提醒。",
+  "mandatory": false,
+  "platforms": {
+    "windows-x86_64": {
+      "installer_url": "https://dl.finedesk.cc/v0.2.5/FineDesk_0.2.5_x64-setup.exe",
+      "mirror_urls": [
+        "https://github.com/FineDesk/FineDesk/releases/download/v0.2.5/FineDesk_0.2.5_x64-setup.exe"
+      ],
+      "sha256": "95b006728f4f3a3963e8bd81b1da0a843e53d21bc8476fff91fa90c151746129",
+      "size_bytes": 104607570,
+      "installer_kind": "nsis_exe",
+      "silent_args": [
+        "/S"
+      ]
+    }
+  }
 }

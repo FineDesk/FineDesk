@@ -134,6 +134,44 @@ fn format_local_reqwest_error(err: &reqwest::Error) -> String {
     }
 }
 
+/// Extract a simple XML element value such as `<uniqueid>...</uniqueid>` from Sunshine `/serverinfo`.
+pub fn extract_serverinfo_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Fetch the remote Sunshine server's `<uniqueid>` via its unauthenticated HTTP `:47989/serverinfo`
+/// endpoint so stale `Moonlight.ini` entries for the same physical host (e.g. an older LAN IP
+/// vs a newer Tailscale IP) can be scrubbed cleanly by UUID before re-pairing.
+pub async fn fetch_remote_sunshine_uuid(host_ip: &str) -> Option<String> {
+    let clean = host_ip.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let url = format!("http://{clean}:47989/serverinfo");
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let xml = resp.text().await.ok()?;
+    extract_serverinfo_xml_tag(&xml, "uniqueid")
+}
+
 /// Probe whether local Sunshine is unreachable, brand-new (`302 /welcome`), or already configured (`401`).
 pub async fn probe_sunshine_auth_state() -> SunshineAuthState {
     probe_sunshine_auth_state_at(SUNSHINE_LOCAL_BASE).await
@@ -782,6 +820,16 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn extracts_uniqueid_from_sunshine_serverinfo_xml() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>OfficePC</hostname><uniqueid>F64B020F-65FB-5509-5B0B-5E76C75FF8E8</uniqueid><PairStatus>0</PairStatus></root>"#;
+        assert_eq!(
+            extract_serverinfo_xml_tag(xml, "uniqueid").as_deref(),
+            Some("F64B020F-65FB-5509-5B0B-5E76C75FF8E8")
+        );
+        assert_eq!(extract_serverinfo_xml_tag(xml, "missing"), None);
+    }
 
     #[test]
     fn matches_pending_pairing_by_tailscale_ip_first() {

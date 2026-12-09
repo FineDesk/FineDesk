@@ -60,6 +60,21 @@ pub fn resolution_bucket_label(bucket: ResolutionBucket) -> &'static str {
     }
 }
 
+pub const TAILSCALE_SAFE_PACKET_SIZE_BYTES: u32 = 1024;
+
+/// Returns true if `host_ip` lies inside Tailscale's CGNAT WireGuard range (`100.64.0.0/10`),
+/// where the tunnel interface MTU is 1280 bytes even on same-LAN P2P paths.
+pub fn is_tailscale_cgnat_ip(host_ip: &str) -> bool {
+    host_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .is_some_and(|ip| {
+            let o = ip.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        })
+}
+
 /// Classify whether a target IP + optional live ping result represents a high-speed LAN path.
 /// - Any RFC1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`) or loopback -> `LanHighSpeed`
 /// - `connection_kind == "lan_direct"` -> `LanHighSpeed`
@@ -260,6 +275,21 @@ pub fn negotiate_stream_config_with_network(
         WindowMode::BorderlessFullscreen
     };
 
+    // Tailscale's Wintun interface uses a 1280B MTU even on same-LAN 100.x.x.x P2P links.
+    // Moonlight's default 1392B UDP payload fragments every video packet into 2 IP fragments;
+    // pinning to 1024B eliminates fragmentation and drastically cuts loss-induced text ghosting.
+    let uses_tailscale_or_wan = network_class == NetworkTransportClass::WanCrossNetwork
+        || is_tailscale_cgnat_ip(&card.tailscale_ip);
+    let packet_size = if uses_tailscale_or_wan {
+        notes.push(format!(
+            "已启用跨网抗分片小包（{}B）与低延迟直出，降低波动时的鼠标发粘与文字重影。",
+            TAILSCALE_SAFE_PACKET_SIZE_BYTES
+        ));
+        Some(TAILSCALE_SAFE_PACKET_SIZE_BYTES)
+    } else {
+        None
+    };
+
     StreamLaunchConfig {
         host: card.tailscale_ip.trim().to_string(),
         app: if card.app_name.trim().is_empty() {
@@ -279,7 +309,10 @@ pub fn negotiate_stream_config_with_network(
         absolute_mouse: true,
         capture_sys_keys_fullscreen: true,
         vsync: true,
-        frame_pacing: true,
+        // Disable Moonlight's frame-pacing queue for desktop office usage so transient 20-40ms
+        // WAN jitter never stretches into multi-second syrupy/sticky mouse lag.
+        frame_pacing: false,
+        packet_size,
         adjustments_notes: notes,
     }
 }
@@ -481,5 +514,43 @@ mod tests {
             classify_network_transport("100.64.10.16", Some("derp_relay"), Some(2)),
             NetworkTransportClass::WanCrossNetwork
         );
+    }
+
+    #[test]
+    fn pins_1024_packet_size_for_tailscale_and_wan_and_disables_frame_pacing() {
+        // Direct LAN RFC1918 keeps default MTU (None) while disabling sticky frame-pacing
+        let lan_card = sample_card("192.168.10.20", 60_000, true);
+        let lan_cfg = negotiate_stream_config_with_network(
+            &lan_card,
+            &[],
+            Some((1920, 1080)),
+            Some(120),
+            NetworkTransportClass::LanHighSpeed,
+        );
+        assert_eq!(lan_cfg.packet_size, None);
+        assert!(!lan_cfg.frame_pacing);
+
+        // Tailscale IP (even on same-LAN low RTT) still crosses 1280B Wintun MTU -> 1024B
+        let ts_lan_card = sample_card("100.64.2.10", 60_000, true);
+        let ts_lan_cfg = negotiate_stream_config_with_network(
+            &ts_lan_card,
+            &[],
+            Some((1920, 1080)),
+            Some(120),
+            NetworkTransportClass::LanHighSpeed,
+        );
+        assert_eq!(ts_lan_cfg.packet_size, Some(TAILSCALE_SAFE_PACKET_SIZE_BYTES));
+        assert!(!ts_lan_cfg.frame_pacing);
+
+        // WAN cross-network also pins 1024B
+        let wan_cfg = negotiate_stream_config_with_network(
+            &ts_lan_card,
+            &[],
+            Some((1920, 1080)),
+            Some(120),
+            NetworkTransportClass::WanCrossNetwork,
+        );
+        assert_eq!(wan_cfg.packet_size, Some(TAILSCALE_SAFE_PACKET_SIZE_BYTES));
+        assert!(!wan_cfg.frame_pacing);
     }
 }
